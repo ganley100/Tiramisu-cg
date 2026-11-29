@@ -1041,7 +1041,8 @@ void draw_controller_footer(const std::vector<std::pair<wchar_t, const wchar_t*>
 // square tiles (nearly touching; the selected one larger, always first),
 // then its title, details and actions. Shared by drawing and hit-testing.
 struct home_layout {
-  float x0, row_y, big, tile_sm, gap;
+  float x0, row_y, big, tile_sm, gap;  // big / tile_sm: tile WIDTHS
+  float aspect = 1.0f;                 // tile height / width: 1 square, 1.5 poster
   float title_y, meta_y;
   float btn_y, btn_h;
   float info_y;
@@ -1059,6 +1060,21 @@ inline home_layout home_layout_get(float dy = 0.0f) {
   l.btn_y = sy(498.0f) + dy;
   l.btn_h = sy(54.0f);
   l.info_y = sy(598.0f) + dy;
+  return l;
+}
+// Library: tall 600x900 posters (2:3) in the same touching row, so every
+// version of a game (current, Beta, Legacy, GFWL) shows its poster.
+inline home_layout library_layout_get() {
+  home_layout l = home_layout_get(sy(40.0f));
+  l.aspect = 1.5f;
+  l.big = sy(200.0f);      // 200 x 300
+  l.tile_sm = sy(140.0f);  // 140 x 210
+  const float below = l.row_y + l.big * l.aspect + sy(16.0f);
+  const float shift = below - l.title_y;
+  l.title_y += shift;
+  l.meta_y += shift;
+  l.btn_y += shift;
+  l.info_y += shift;
   return l;
 }
 // x of the tile at position `pos` of the row when `sel_pos` is selected
@@ -1152,29 +1168,36 @@ void draw_game_row(const home_layout& H, const std::vector<int>& view, bool libr
       const float tx = home_tile_x(H, pos, sel_pos);
       if (tx > g_w) break;
       const float ts = is_sel ? H.big : H.tile_sm;
+      const float th = ts * H.aspect;  // poster tiles are taller than wide
       const float ty = H.row_y;
-      const bool hov = !is_sel && ptr_in(tx, ty, ts, ts);
+      const bool hov = !is_sel && ptr_in(tx, ty, ts, th);
       const float rad = sc(4.0f);
       anim_scope ta(anim_clk, 0.20f + (float)(pos - sel_pos) * 0.05f, 0.40f, 0.0f, sy(30.0f),
-                    0.94f, tx + ts * 0.5f, ty + ts * 0.5f);
+                    0.94f, tx + ts * 0.5f, ty + th * 0.5f);
       if (!ta.visible) continue;
-      ID2D1Bitmap* square = get_square_bitmap(g_games[i].key_utf8);
-      ID2D1Bitmap* cover = square ? nullptr : get_cover_bitmap(g_games[i].key_utf8);
-      if (square) {
-        draw_clipped_cover(square, tx, ty, ts, ts, rad, 1.0f, false);
-      } else if (cover) {
-        draw_clipped_cover(cover, tx, ty, ts, ts, rad, 1.0f, false, true);
+      const bool poster = H.aspect > 1.01f;
+      // posters prefer the 600x900 cover, squares the SteamGridDB square;
+      // each falls back to the other (cropped) when it is missing
+      ID2D1Bitmap* first = poster ? get_cover_bitmap(g_games[i].key_utf8)
+                                  : get_square_bitmap(g_games[i].key_utf8);
+      ID2D1Bitmap* other = first ? nullptr
+                                 : (poster ? get_square_bitmap(g_games[i].key_utf8)
+                                           : get_cover_bitmap(g_games[i].key_utf8));
+      if (first) {
+        draw_clipped_cover(first, tx, ty, ts, th, rad, 1.0f, false);
+      } else if (other) {
+        draw_clipped_cover(other, tx, ty, ts, th, rad, 1.0f, false, !poster);
       } else {
-        fill_rrect(tx, ty, ts, ts, rad, g_br_glass2);
-        text_out_line(g_f_body, tx + sx(8.0f), ty, ts - sx(16.0f), ts,
+        fill_rrect(tx, ty, ts, th, rad, g_br_glass2);
+        text_out_line(g_f_body, tx + sx(8.0f), ty, ts - sx(16.0f), th,
                       g_games[i].name.c_str(), g_br_white, DWRITE_TEXT_ALIGNMENT_CENTER,
                       DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
       }
       // badges bottom-right (platform for emulated games, USB for drive games)
       float bx = tx + ts - sx(54.0f);
       auto badge = [&](const wchar_t* txt) {
-        fill_rrect(bx, ty + ts - sy(30.0f), sx(46.0f), sy(22.0f), sy(11.0f), g_br_glass2);
-        text_out_line(g_f_btn, bx, ty + ts - sy(30.0f), sx(46.0f), sy(22.0f), txt, g_br_accent,
+        fill_rrect(bx, ty + th - sy(30.0f), sx(46.0f), sy(22.0f), sy(11.0f), g_br_glass2);
+        text_out_line(g_f_btn, bx, ty + th - sy(30.0f), sx(46.0f), sy(22.0f), txt, g_br_accent,
                       DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         bx -= sx(52.0f);
       };
@@ -1182,7 +1205,8 @@ void draw_game_row(const home_layout& H, const std::vector<int>& view, bool libr
       if (g_games[i].is_external) badge(L"USB");
       if (!g_games[i].version_tag.empty()) {
         // version tag top-left, sized to its text ("Legacy", "GFWL", "Beta")
-        const float vw = sx(18.0f) + sx(11.0f) * (float)std::min<size_t>(g_games[i].version_tag.size(), 18);
+        const float vw = std::min(ts - sx(16.0f),
+            sx(18.0f) + sx(11.0f) * (float)std::min<size_t>(g_games[i].version_tag.size(), 18));
         fill_rrect(tx + sx(8.0f), ty + sy(8.0f), vw, sy(24.0f), sy(12.0f), g_br_glass2);
         text_out_line(g_f_btn, tx + sx(8.0f), ty + sy(8.0f), vw, sy(24.0f),
                       g_games[i].version_tag.c_str(), g_br_accent, DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -1192,14 +1216,14 @@ void draw_game_row(const home_layout& H, const std::vector<int>& view, bool libr
         ID2D1SolidColorBrush* glow = nullptr;
         g_ctx->CreateSolidColorBrush(D2D1::ColorF(0.90f, 0.87f, 0.86f, 0.30f), &glow);
         if (glow) {
-          stroke_rrect(tx - sc(7.0f), ty - sc(7.0f), ts + sc(14.0f), ts + sc(14.0f),
+          stroke_rrect(tx - sc(7.0f), ty - sc(7.0f), ts + sc(14.0f), th + sc(14.0f),
                        rad + sc(7.0f), glow, sc(6.0f));
           glow->Release();
         }
-        stroke_rrect(tx - sc(3.5f), ty - sc(3.5f), ts + sc(7.0f), ts + sc(7.0f), rad + sc(3.0f),
+        stroke_rrect(tx - sc(3.5f), ty - sc(3.5f), ts + sc(7.0f), th + sc(7.0f), rad + sc(3.0f),
                      g_br_white, sc(3.0f));
       } else if (hov) {
-        stroke_rrect(tx, ty, ts, ts, rad, g_br_border_hi, sc(1.5f));
+        stroke_rrect(tx, ty, ts, th, rad, g_br_border_hi, sc(1.5f));
       }
     }
   }
@@ -1500,7 +1524,7 @@ void draw_library_screen() {
                   L"Use LAN Transfer, a USB drive, or Steam to add one.", g_br_dim,
                   DWRITE_TEXT_ALIGNMENT_CENTER);
   } else {
-    draw_game_row(home_layout_get(sy(40.0f)), view, true);
+    draw_game_row(library_layout_get(), view, true);
   }
   draw_controller_footer({{L'A', L"Play"},
                           {L'X', L"Switch Exe"},
@@ -2763,7 +2787,7 @@ ui_click ui_hit_test(int x, int y) {
       const float tx = home_tile_x(H, pos, sel_pos);
       if (tx > g_w) break;
       const float ts = (pos == sel_pos) ? H.big : H.tile_sm;
-      if (hits(tx, H.row_y, ts, ts))
+      if (hits(tx, H.row_y, ts, ts * H.aspect))
         return (pos == sel_pos) ? ui_click{ui_click_type::play, view[pos]}
                                 : ui_click{ui_click_type::select_game, view[pos]};
     }
@@ -2838,7 +2862,7 @@ ui_click ui_hit_test(int x, int y) {
     // games collection: the PS4-style row (draw_library_screen)
     const std::vector<int> view = lib_view();
     if (!view.empty()) {
-      const ui_click c = row_hit(home_layout_get(sy(40.0f)), view, true);
+      const ui_click c = row_hit(library_layout_get(), view, true);
       if (c.type != ui_click_type::none) return c;
     }
   } else if (g_screen == UI_STEAM) {

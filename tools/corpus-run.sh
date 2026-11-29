@@ -40,7 +40,7 @@ mkdir -p "$cobj"
 clang++ -std=c++17 -O2 -Wall -no-pie -Ithird_party/mono/usr/include/mono-2.0 \
   tests/test_corpus_run.cpp tests/corpus_ucrt_wrappers.c \
   src/trt/dynamic_api.cpp src/trt/engine_synthesizer.cpp \
-  src/trt/x86_exec.cpp src/trt/x86_jit.cpp src/trt/x86_bridge.cpp src/trt/x86_heap.cpp \
+  src/trt/x86_exec.cpp src/trt/x86_jit.cpp src/trt/x86_bridge.cpp src/trt/x86_heap.cpp src/trt/x86_com.cpp \
   src/trt/pe_loader.cpp src/trt/module_table.cpp src/trt/apiset.cpp \
   src/trt/thunk.cpp src/trt/vfs.cpp src/trt/iso.cpp src/trt/images.cpp src/trt/pe_exports.cpp src/trt/bridge_d3d.cpp src/trt/bridge_d3d12.cpp src/trt/bridge_reg.cpp \
   src/trt/bridge_mem.cpp src/trt/bridge_membudget.cpp src/trt/bridge_esram.cpp src/trt/bridge_thread.cpp src/trt/bridge_sys.cpp \
