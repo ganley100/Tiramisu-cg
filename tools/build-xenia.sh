@@ -96,7 +96,10 @@ PY
 INCLUDES=(-I "$SHIM" -I src -I . -I third_party -I third_party/fmt/include
           -I third_party/utfcpp/source -I third_party/xbyak
           -I third_party/disruptorplus/include -I third_party/llvm/include
-          -I third_party/capstone/include)
+          -I third_party/capstone/include -I third_party/zstd/lib
+          -I third_party/zarchive/include -I third_party/zlib-ng
+          -I third_party/pugixml/src -I third_party/rapidjson/include
+          -I third_party/imgui -I third_party/tomlplusplus/include)
 DEFINES=(_UNICODE UNICODE WIN32 _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE
          NDEBUG USE_CPP17 FMT_HEADER_ONLY)
 EXCLUDE='_test|_posix|_linux|_android|_mac|_gnulinux|console_app_main_|main_init_|_x11|_gtk'
@@ -137,11 +140,14 @@ declare -A MODULES=(
   [base]="base"
   [cpu]="cpu cpu/backend cpu/compiler cpu/compiler/passes cpu/hir cpu/ppc"
   [cpu-backend-x64]="cpu/backend/x64"
+  [vfs]="vfs vfs/devices vfs/devices/xcontent_devices"
+  [kernel]="kernel kernel/util kernel/xbdm kernel/xboxkrnl kernel/xam kernel/xam/achievement_backends kernel/xam/ui kernel/xam/xdbf kernel/xam/apps kernel/info"
 )
 # Upstream sources replaced for UWP (dropped) and their replacements in
 # third_party/xenia-uwp/src (added).
 declare -A MODULE_DROP=(
   [cpu]="src/xenia/cpu/stack_walker_win.cc"
+  [vfs]="src/xenia/vfs/vfs_dump.cc"
 )
 declare -A MODULE_ADD=(
   [cpu]="stack_walker_uwp.cc"
@@ -149,6 +155,7 @@ declare -A MODULE_ADD=(
 # Extra defines per module (Xenia's premake settings).
 declare -A MODULE_DEFINES=(
   [cpu-backend-x64]="CAPSTONE_X86_ATT_DISABLE CAPSTONE_HAS_X86 CAPSTONE_USE_SYS_DYN_MEM XBYAK_NO_OP_NAMES XBYAK_ENABLE_OMITTED_OPERAND"
+  [kernel]="X86_FEATURES X86_HAVE_XSAVE_INTRIN X86_SSSE3 X86_SSE42 WITH_GZFILEOP X86_SSE2"
 )
 
 cd "$SRC"

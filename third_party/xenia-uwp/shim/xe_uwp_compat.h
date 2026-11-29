@@ -66,5 +66,16 @@ inline BOOL TerminateThread(HANDLE thread, DWORD exit_code) {
   static auto fn = (fn_t)xe_uwp_compat::kbase("TerminateThread");
   return fn ? fn(thread, exit_code) : FALSE;
 }
+// Growable unwind tables for JIT code: declared here only so Xenia's
+// decltype(&Rtl...) function-pointer types compile. Xenia looks the functions
+// up in ntdll at runtime and copes when they are absent; nothing links them.
+extern "C" {
+NTSYSAPI DWORD NTAPI RtlAddGrowableFunctionTable(PVOID* DynamicTable,
+                                                 PRUNTIME_FUNCTION FunctionTable,
+                                                 DWORD EntryCount, DWORD MaximumEntryCount,
+                                                 ULONG_PTR RangeBase, ULONG_PTR RangeEnd);
+NTSYSAPI VOID NTAPI RtlGrowFunctionTable(PVOID DynamicTable, DWORD NewEntryCount);
+NTSYSAPI VOID NTAPI RtlDeleteGrowableFunctionTable(PVOID DynamicTable);
+}
 #endif
 #endif
