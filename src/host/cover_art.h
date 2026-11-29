@@ -36,6 +36,12 @@ bool cover_art_get_hero_bgra(const std::string& game_name,
                              std::vector<uint8_t>* out_bgra, unsigned* out_w,
                              unsigned* out_h, uint64_t* out_version);
 
+// Square Library tile (SteamGridDB 1024x1024 / 512x512, or a square.jpg/.png
+// in the game folder). No fallback here: the UI crops the poster when absent.
+bool cover_art_get_square_bgra(const std::string& game_name,
+                               std::vector<uint8_t>* out_bgra, unsigned* out_w,
+                               unsigned* out_h, uint64_t* out_version);
+
 // Return cached cover file path on disk (for serving via webxfer /api/cover).
 std::string cover_art_disk_path(const std::string& game_name);
 

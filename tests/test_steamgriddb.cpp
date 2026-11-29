@@ -43,6 +43,12 @@ int main() {
   CHECK(sgdb_art_url("heroes", 5374657, 0) ==
             "https://www.steamgriddb.com/api/v2/heroes/game/5374657",
         "hero URL has no poster size");
+  CHECK(sgdb_square_url(5374657, 0) ==
+            "https://www.steamgriddb.com/api/v2/grids/game/5374657?dimensions=1024x1024,512x512",
+        "square tile URL by SteamGridDB id");
+  CHECK(sgdb_square_url(0, 270880) ==
+            "https://www.steamgriddb.com/api/v2/grids/steam/270880?dimensions=1024x1024,512x512",
+        "square tile URL by Steam app id");
   printf("steamgriddb: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

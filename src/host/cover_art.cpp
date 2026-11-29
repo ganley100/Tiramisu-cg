@@ -52,6 +52,8 @@ std::mutex g_mu;
 std::string g_covers_dir;
 std::unordered_map<std::string, cover_entry> g_cache;
 std::unordered_map<std::string, cover_entry> g_hero_cache;
+// Square tiles for the Library grid (SteamGridDB 1024x1024 / 512x512).
+std::unordered_map<std::string, cover_entry> g_square_cache;
 std::set<std::string> g_queued;
 std::deque<fetch_job> g_jobs;
 std::atomic<bool> g_worker_started{false};
@@ -240,6 +242,20 @@ void store_decoded_hero(const std::string& game_name, const uint8_t* raw,
   if (!disk_path.empty()) e.disk_path = disk_path;
 }
 
+void store_decoded_square(const std::string& game_name, const uint8_t* raw,
+                          size_t raw_len, const std::string& disk_path) {
+  std::vector<uint8_t> bgra;
+  unsigned w = 0, h = 0;
+  if (!decode_to_bgra(raw, raw_len, &bgra, &w, &h)) return;
+  std::lock_guard<std::mutex> lk(g_mu);
+  auto& e = g_square_cache[lower_key(game_name)];
+  e.bgra = std::move(bgra);
+  e.w = w;
+  e.h = h;
+  e.version++;
+  if (!disk_path.empty()) e.disk_path = disk_path;
+}
+
 // ---- SteamGridDB (steamgriddb.h) ----
 // GET with the user's API key; text body on HTTP 200.
 bool sgdb_get_text(const std::string& url, const std::string& key, std::string* out) {
@@ -369,6 +385,34 @@ bool try_load_legacy_cover(const std::string& game_name,
   return false;
 }
 
+// A user's square.jpg/.png in the game folder, then the cached SteamGridDB
+// square (<key>_square.png/.jpg).
+bool try_load_local_square(const std::string& game_name, const std::string& game_dir) {
+  std::string covers_dir;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    covers_dir = g_covers_dir;
+  }
+  const std::string sk = sanitize_key(game_name);
+  std::vector<std::string> candidates;
+  if (!game_dir.empty()) {
+    candidates.push_back(game_dir + "\\square.jpg");
+    candidates.push_back(game_dir + "\\square.png");
+  }
+  if (!covers_dir.empty()) {
+    candidates.push_back(covers_dir + "\\" + sk + "_square.png");
+    candidates.push_back(covers_dir + "\\" + sk + "_square.jpg");
+  }
+  for (const auto& p : candidates) {
+    std::vector<uint8_t> bytes;
+    if (read_file_bytes(p, &bytes)) {
+      store_decoded_square(game_name, bytes.data(), bytes.size(), p);
+      return true;
+    }
+  }
+  return false;
+}
+
 bool try_load_local_hero(const std::string& game_name,
                          const std::string& game_dir) {
   std::string covers_dir;
@@ -414,7 +458,11 @@ void cover_worker_loop() {
 
     const bool have_cover = try_load_local_cover(job.game_name, job.game_dir);
     const bool have_hero = try_load_local_hero(job.game_name, job.game_dir);
-    if (have_cover && have_hero) continue;
+    const bool have_square = try_load_local_square(job.game_name, job.game_dir);
+    // Square tiles only come from SteamGridDB, so without a key they are
+    // not worth a network round.
+    const bool want_square = !have_square && !settings_get().steamgriddb_api_key.empty();
+    if (have_cover && have_hero && !want_square) continue;
 
     // Resolve Steam AppID (ignore 0 and Spacewar 480 placeholder)
     uint32_t resolved_id = (job.appid > 0 && job.appid != 480) ? job.appid : 0;
@@ -631,6 +679,33 @@ void cover_worker_loop() {
       }
     }
 
+    // 1b) Square Library tile from SteamGridDB (by Steam app id or by title).
+    if (want_square) {
+      const uint32_t gid = resolved_id ? 0 : sgdb_game();
+      if (resolved_id || gid) {
+        const std::string u = sgdb_first_url(sgdb_square_url(gid, resolved_id), sgdb_key);
+        std::vector<uint8_t> sq;
+        if (!u.empty() && http_get_bytes(u, &sq)) {
+          const bool png = sq.size() > 4 && sq[0] == 0x89 && sq[1] == 'P';
+          std::string save_path;
+          {
+            std::lock_guard<std::mutex> lk(g_mu);
+            if (!g_covers_dir.empty())
+              save_path = g_covers_dir + "\\" + sanitize_key(job.game_name) +
+                          (png ? "_square.png" : "_square.jpg");
+          }
+          if (!save_path.empty()) {
+            if (FILE* f = fopen(save_path.c_str(), "wb")) {
+              fwrite(sq.data(), 1, sq.size(), f);
+              fclose(f);
+            }
+          }
+          store_decoded_square(job.game_name, sq.data(), sq.size(), save_path);
+          log_line(("cover_art: SteamGridDB square tile for " + job.game_name).c_str());
+        }
+      }
+    }
+
     // 2) Ultra-HD Hero Banner art (1920x620 library_hero.jpg -> SteamGridDB
     //    hero -> 1920x1080 screenshot -> page_bg_raw)
     if (!have_hero && (resolved_id > 0 || !sgdb_key.empty())) {
@@ -698,6 +773,7 @@ void cover_art_reset_queue() {
   g_queued.clear();
   g_cache.clear();
   g_hero_cache.clear();
+  g_square_cache.clear();
 }
 
 void cover_art_init(const std::string& state_dir) {
@@ -715,8 +791,11 @@ void cover_art_request(const std::string& game_name,
     std::lock_guard<std::mutex> lk(g_mu);
     auto it = g_cache.find(key);
     auto hit = g_hero_cache.find(key);
+    auto sit = g_square_cache.find(key);
+    const bool square_done = (sit != g_square_cache.end() && !sit->second.bgra.empty()) ||
+                             settings_get().steamgriddb_api_key.empty();
     if (it != g_cache.end() && !it->second.bgra.empty() &&
-        hit != g_hero_cache.end() && !hit->second.bgra.empty())
+        hit != g_hero_cache.end() && !hit->second.bgra.empty() && square_done)
       return;
     if (g_queued.count(key)) return;
     g_queued.insert(key);
@@ -724,7 +803,9 @@ void cover_art_request(const std::string& game_name,
   // Fast synchronous disk check for both card & HD hero
   const bool local_cov = try_load_local_cover(game_name, game_dir);
   const bool local_hero = try_load_local_hero(game_name, game_dir);
-  if (local_cov && local_hero) return;
+  const bool local_square = try_load_local_square(game_name, game_dir) ||
+                            settings_get().steamgriddb_api_key.empty();
+  if (local_cov && local_hero && local_square) return;
 
   {
     std::lock_guard<std::mutex> lk(g_mu);
@@ -798,6 +879,19 @@ bool cover_art_get_hero_bgra(const std::string& game_name,
   }
   auto it = g_cache.find(key);
   if (it == g_cache.end() || it->second.bgra.empty()) return false;
+  if (out_version) *out_version = it->second.version;
+  if (out_w) *out_w = it->second.w;
+  if (out_h) *out_h = it->second.h;
+  if (out_bgra) *out_bgra = it->second.bgra;
+  return true;
+}
+
+bool cover_art_get_square_bgra(const std::string& game_name,
+                               std::vector<uint8_t>* out_bgra, unsigned* out_w,
+                               unsigned* out_h, uint64_t* out_version) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  auto it = g_square_cache.find(lower_key(game_name));
+  if (it == g_square_cache.end() || it->second.bgra.empty()) return false;
   if (out_version) *out_version = it->second.version;
   if (out_w) *out_w = it->second.w;
   if (out_h) *out_h = it->second.h;

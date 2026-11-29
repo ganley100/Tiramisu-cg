@@ -80,6 +80,7 @@ struct gpu_cover {
 };
 std::unordered_map<std::string, gpu_cover> g_cover_bmps;
 std::unordered_map<std::string, gpu_cover> g_hero_bmps;
+std::unordered_map<std::string, gpu_cover> g_square_bmps;  // Library square tiles
 ID2D1Bitmap* g_boot_bmp = nullptr;
 uint64_t g_boot_frame_ver = 0;
 
@@ -264,7 +265,8 @@ struct grid_layout {
 };
 // Library grid (Big Picture style): two full-width rows of posters in the
 // content area, as many columns as fit, gaps spread edge to edge.
-constexpr int kLibCols = 7;  // posters per row, at every resolution
+constexpr int kLibCols = 7;  // tiles per row, at every resolution
+constexpr float kLibTileAspect = 1.0f;  // Library tiles are square (height / width)
 inline grid_layout library_grid_layout(float x0, float full_w, float grid_h) {
   grid_layout l{};
   l.x0 = x0;
@@ -273,11 +275,12 @@ inline grid_layout library_grid_layout(float x0, float full_w, float grid_h) {
   l.rgap = sy(24.0f);
   const float avail_h = grid_h - 2.0f * l.gpad;
   // As wide as 7 across allows, but never so tall that two rows don't fit.
+  // Square tiles leave room for the top of a third row to peek in.
   const float min_gap = sx(22.0f);
   const float cw_by_width = (full_w - (l.cols - 1) * min_gap) / (float)l.cols;
-  const float cw_by_height = std::max(1.0f, (avail_h - l.rgap) * 0.5f) / kPosterAspect;
+  const float cw_by_height = std::max(1.0f, (avail_h - l.rgap) * 0.5f) / kLibTileAspect;
   l.cw = std::min(cw_by_width, cw_by_height);
-  l.ch = l.cw * kPosterAspect;
+  l.ch = l.cw * kLibTileAspect;
   l.cgap = (full_w - l.cols * l.cw) / (float)(l.cols - 1);
   l.vis_rows = std::max(1, (int)((avail_h + l.rgap) / (l.ch + l.rgap)));
   return l;
@@ -651,6 +654,40 @@ ID2D1Bitmap* get_cover_bitmap(const std::string& key_utf8) {
 }
 
 // Fetch or lazily upload a game's HD Hero banner bitmap (1920px library_hero / 1080p art)
+// Square Library tile art (nullptr when the game has none yet).
+ID2D1Bitmap* get_square_bitmap(const std::string& key_utf8) {
+  if (key_utf8.empty() || !g_ctx) return nullptr;
+  std::vector<uint8_t> bgra;
+  unsigned w = 0, h = 0;
+  uint64_t ver = 0;
+  auto it = g_square_bmps.find(key_utf8);
+  if (!cover_art_get_square_bgra(key_utf8, nullptr, &w, &h, &ver)) {
+    return (it != g_square_bmps.end()) ? it->second.bmp : nullptr;
+  }
+  if (it != g_square_bmps.end() && it->second.bmp && it->second.version == ver &&
+      it->second.w == w && it->second.h == h) {
+    return it->second.bmp;
+  }
+  if (!cover_art_get_square_bgra(key_utf8, &bgra, &w, &h, &ver) || w == 0 || h == 0) {
+    return nullptr;
+  }
+  D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+      D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                        D2D1_ALPHA_MODE_PREMULTIPLIED));
+  ID2D1Bitmap* bmp = nullptr;
+  if (SUCCEEDED(g_ctx->CreateBitmap(D2D1::SizeU(w, h), bgra.data(), w * 4,
+                                    props, &bmp))) {
+    auto& entry = g_square_bmps[key_utf8];
+    if (entry.bmp) entry.bmp->Release();
+    entry.bmp = bmp;
+    entry.version = ver;
+    entry.w = w;
+    entry.h = h;
+    return bmp;
+  }
+  return nullptr;
+}
+
 ID2D1Bitmap* get_hero_bitmap(const std::string& key_utf8) {
   if (key_utf8.empty() || !g_ctx) return nullptr;
   std::vector<uint8_t> bgra;
@@ -688,7 +725,7 @@ ID2D1Bitmap* get_hero_bitmap(const std::string& key_utf8) {
 // High-Quality Cubic interpolation for razor-sharp art at any TV resolution.
 void draw_clipped_cover(ID2D1Bitmap* bmp, float x, float y, float w, float h,
                         float rad, float opacity = 1.0f,
-                        bool bottom_scrim = false) {
+                        bool bottom_scrim = false, bool anchor_top = false) {
   if (!bmp || !g_factory) return;
   ID2D1RoundedRectangleGeometry* geom = nullptr;
   D2D1_ROUNDED_RECT rr{{x, y, x + w, y + h}, rad, rad};
@@ -709,7 +746,8 @@ void draw_clipped_cover(ID2D1Bitmap* bmp, float x, float y, float w, float h,
     src.right = src.left + nw;
   } else {
     float nh = bs.width / dst_ar;
-    src.top = (bs.height - nh) * 0.5f;
+    // anchor_top: keep the top of a tall poster (where its logo usually is)
+    src.top = anchor_top ? 0.0f : (bs.height - nh) * 0.5f;
     src.bottom = src.top + nh;
   }
   D2D1_RECT_F dst{x, y, x + w, y + h};
@@ -1590,9 +1628,13 @@ void draw_library_screen() {
         }
       }
       draw_glass_card(cx, cy, grid.cw, grid.ch, 14.0f, sel);
-      ID2D1Bitmap* cover = get_cover_bitmap(g_games[i].key_utf8);
-      if (cover) {
-        draw_clipped_cover(cover, cx, cy, grid.cw, grid.ch, rad, 1.0f, false);
+      // square SteamGridDB tile; else the poster cropped from the top
+      ID2D1Bitmap* square = get_square_bitmap(g_games[i].key_utf8);
+      ID2D1Bitmap* cover = square ? nullptr : get_cover_bitmap(g_games[i].key_utf8);
+      if (square) {
+        draw_clipped_cover(square, cx, cy, grid.cw, grid.ch, rad, 1.0f, false);
+      } else if (cover) {
+        draw_clipped_cover(cover, cx, cy, grid.cw, grid.ch, rad, 1.0f, false, true);
       } else {
         text_out_line(g_f_body, cx + sx(10.0f), cy + grid.ch * 0.5f - sy(30.0f),
                       grid.cw - sx(20.0f), sy(60.0f), g_games[i].name.c_str(), g_br_white,
@@ -2789,6 +2831,10 @@ void ui_shutdown() {
     if (kv.second.bmp) kv.second.bmp->Release();
   }
   g_hero_bmps.clear();
+  for (auto& kv : g_square_bmps) {
+    if (kv.second.bmp) kv.second.bmp->Release();
+  }
+  g_square_bmps.clear();
   auto rel = [](auto*& p) {
     if (p) { p->Release(); p = nullptr; }
   };
