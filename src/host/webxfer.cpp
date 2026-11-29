@@ -34,6 +34,7 @@
   #include <memory>
   #include <stdexcept>
   #include "steam_client.h"
+#include "gog_client.h"
   #include "vendor/qrcodegen.h"
   #include <winrt/base.h>
   #include <winrt/Windows.Foundation.h>
@@ -2310,6 +2311,80 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
     return false;
   }
 #ifdef TIRAMISU_UWP_HOST
+  // ---- GOG ----
+  if (strcmp(method, "GET") == 0 && url_path == "/api/gog/status") {
+    const auto acct = gog_client_account();
+    const std::string out = std::string("{\"signed_in\":") + (acct.signed_in ? "true" : "false") +
+                            ",\"busy\":" + (acct.busy ? "true" : "false") + ",\"status\":\"" +
+                            json_escape(acct.status_line) + "\",\"login_url\":\"" +
+                            json_escape(gog_client_login_url()) + "\",\"count\":" +
+                            std::to_string(gog_client_items().size()) + "}";
+    respond(s, "200 OK", "application/json", out.c_str());
+    return false;
+  }
+  if (strcmp(method, "GET") == 0 && url_path == "/api/gog/library") {
+    std::string out = "[";
+    bool first = true;
+    for (const auto& it : gog_client_items()) {
+      if (!first) out += ",";
+      first = false;
+      char pct[32];
+      snprintf(pct, sizeof(pct), "%.3f", it.pct);
+      out += "{\"id\":" + std::to_string(it.id) + ",\"title\":\"" + json_escape(it.title) +
+             "\",\"status\":\"" + json_escape(it.status) + "\",\"installed\":" +
+             (it.installed ? "true" : "false") + ",\"downloading\":" +
+             (it.downloading ? "true" : "false") + ",\"queued\":" + (it.queued ? "true" : "false") +
+             ",\"windows\":" + (it.windows ? "true" : "false") + ",\"pct\":" + pct + "}";
+    }
+    out += "]";
+    respond(s, "200 OK", "application/json", out.c_str());
+    return false;
+  }
+  if (strcmp(method, "POST") == 0 && url_path.rfind("/api/gog/login/", 0) == 0) {
+    const bool ok = gog_client_sign_in(url_path.substr(15), []() {
+      std::lock_guard<std::mutex> lock(g_mu);
+      g.rescan_requested = true;
+      g.rescan_game.clear();
+    });
+    respond(s, ok ? "202 Accepted" : "400 Bad Request", "text/plain",
+            ok ? "Signing in to GOG..." : "That is not a GOG sign-in code");
+    return false;
+  }
+  if (strcmp(method, "POST") == 0 && url_path == "/api/gog/refresh") {
+    gog_client_refresh(nullptr);
+    respond(s, "202 Accepted", "text/plain", "Refreshing GOG library");
+    return false;
+  }
+  if (strcmp(method, "POST") == 0 && url_path == "/api/gog/signout") {
+    gog_client_sign_out();
+    respond(s, "200 OK", "text/plain", "Signed out of GOG");
+    return false;
+  }
+  if (strcmp(method, "POST") == 0 && (url_path.rfind("/api/gog/download/", 0) == 0 ||
+                                      url_path.rfind("/api/gog/cancel/", 0) == 0)) {
+    const bool cancel = url_path.rfind("/api/gog/cancel/", 0) == 0;
+    const std::string id_s = url_path.substr(cancel ? 16 : 18);
+    uint64_t id = 0;
+    bool ok = !id_s.empty() && id_s.size() <= 20;
+    for (char c : id_s) {
+      if (c < '0' || c > '9') { ok = false; break; }
+      id = id * 10 + (uint64_t)(c - '0');
+    }
+    if (!ok || !id) {
+      respond(s, "400 Bad Request", "text/plain", "Invalid GOG product id");
+      return false;
+    }
+    const bool accepted = cancel ? gog_client_cancel(id)
+                                 : gog_client_download(id, []() {
+                                     std::lock_guard<std::mutex> lock(g_mu);
+                                     g.rescan_requested = true;
+                                     g.rescan_game.clear();
+                                   });
+    respond(s, accepted ? "202 Accepted" : "409 Conflict", "text/plain",
+            accepted ? (cancel ? "Cancellation requested" : "GOG install requested")
+                     : (cancel ? "No cancellable GOG download" : "Could not queue the GOG install"));
+    return false;
+  }
   if (strcmp(method, "GET") == 0 && url_path == "/api/steam/status") {
     const auto acct = steam_client_account();
     const auto items = steam_client_items();

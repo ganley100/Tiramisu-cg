@@ -34,15 +34,16 @@ struct ui_usb_item {
   bool installed_internal = false;
 };
 
-// 5 primary capsule tabs matching the Tiramisu Series X|S dashboard design:
-// Home | Library | Steam | Tools (Transfer & Logs) | Settings
+// 6 primary capsule tabs:
+// Home | Library | Steam | GOG | Tools (Transfer & Logs) | Settings
 enum ui_screen {
   UI_SHELF = 0,     // Home (Hero spotlight + Library/Storage cards + Continue Playing)
   UI_LIBRARY = 1,   // Full cover-art library grid & inspector
   UI_STEAM = 2,     // On-console Steam library, QR auth & native depot downloader
-  UI_TOOLS = 3,     // LAN File Transfer + QR Code + System Health + Live Log
-  UI_SETTINGS = 4,  // Xbox Console & Runtime Settings
-  UI_TAB_COUNT = 5,
+  UI_GOG = 3,       // GOG library, sign-in via the dashboard, content-system installs
+  UI_TOOLS = 4,     // LAN File Transfer + QR Code + System Health + Live Log
+  UI_SETTINGS = 5,  // Xbox Console & Runtime Settings
+  UI_TAB_COUNT = 6,
   UI_QUICKMENU = UI_TAB_COUNT,  // In-game Steam Community & Quick Overlay
   // Legacy aliases kept so older callers stay readable:
   UI_SETUP = UI_TOOLS,
@@ -64,6 +65,15 @@ struct ui_steam_item {
   bool betas_loading = false;
 };
 
+struct ui_gog_item {
+  unsigned long long id = 0;
+  std::wstring title;
+  std::string key_utf8;  // cover_art key (the title) for the 460x215 header
+  std::wstring status;
+  float pct = 0.0f;
+  bool installed = false, downloading = false, queued = false, windows = true;
+};
+
 struct ui_steam_friend {
   std::wstring persona;
   int state;  // 0=Offline, 1=Online, 3=Away, 6=In-Game
@@ -80,6 +90,12 @@ struct ui_steam_ach {
 void ui_steam_nav_up();
 void ui_steam_nav_down();
 unsigned ui_steam_selected_app();
+// GOG tab
+void ui_set_gog(const std::vector<ui_gog_item>& items, bool signed_in, const std::wstring& status,
+                const std::string& signin_url);
+unsigned long long ui_gog_selected_id();
+void ui_gog_nav_up();
+void ui_gog_nav_down();
 // Steam betas of the selected game: View steps through them, Menu installs.
 // Returns "" when the game's betas are not loaded or it has none.
 std::wstring ui_steam_selected_beta();
@@ -201,6 +217,7 @@ enum class ui_click_type {
   reset_settings,
   select_steam,
   steam_action,
+  gog_action,
   steam_qr,
   run_tool,
   quick_menu_item,

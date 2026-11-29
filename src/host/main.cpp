@@ -49,6 +49,7 @@
 #include "../trt/bridge_fmod_studio.h"
 #include "../trt/bridge_steam.h"
 #include "steam_client.h"
+#include "gog_client.h"
 #include "steam_install.h"
 #include "../trt/spirv_hlsl.h"
 #include "console_detect.h"
@@ -2180,6 +2181,63 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
 // ---------------- Steam account sync & overlay bridge ----------------
 void rescan_games();
 
+// GOG tab: items + headers (same 460x215 art pipeline as the Library) and
+// the sign-in QR (the dashboard's GOG section).
+void sync_gog_to_ui() {
+  static ULONGLONG next_refresh = 0;
+  const ULONGLONG now = GetTickCount64();
+  if (now < next_refresh) return;
+  next_refresh = now + 300;
+  const auto acct = longan::gog_client_account();
+  const auto raw = longan::gog_client_items();
+  std::vector<longan::ui_gog_item> items;
+  items.reserve(raw.size());
+  static std::set<uint64_t> art_requested;
+  for (const auto& r : raw) {
+    longan::ui_gog_item u;
+    u.id = r.id;
+    u.title = u82ws(r.title);
+    u.key_utf8 = r.title;
+    u.status = u82ws(r.status);
+    u.pct = r.pct;
+    u.installed = r.installed;
+    u.downloading = r.downloading;
+    u.queued = r.queued;
+    u.windows = r.windows;
+    if (art_requested.insert(r.id).second)
+      longan::cover_art_request(r.title, r.install_dir, 0, "pc");
+    items.push_back(std::move(u));
+  }
+  const std::string url = longan::webxfer_url();
+  longan::ui_set_gog(items, acct.signed_in, u82ws(acct.status_line),
+                     url.empty() ? std::string() : url + "#gog");
+}
+
+// A (or a click on the selected row / the action pill) on the GOG tab.
+void trigger_gog_action(unsigned long long id) {
+  if (!id) return;
+  const auto items = longan::gog_client_items();
+  const auto it = std::find_if(items.begin(), items.end(), [id](const auto& x) { return x.id == id; });
+  if (it == items.end()) return;
+  if (it->downloading || it->queued) {
+    longan::gog_client_cancel(id);
+    longan::ui_toast(L"Cancelling " + u82ws(it->title), 2.0f);
+  } else if (it->installed) {
+    rescan_games();
+    for (int i = 0; i < (int)g_games.size(); ++i)
+      if (!_stricmp(g_games[i].dir.c_str(), it->install_dir.c_str())) g_selected = i;
+    g_screen = longan::UI_LIBRARY;
+    longan::ui_set_screen(g_screen);
+  } else if (!it->windows) {
+    longan::ui_toast(u82ws(it->title) + L" has no Windows version on GOG", 2.5f);
+  } else if (longan::gog_client_download(id, []() { g_steam_needs_rescan.store(true); })) {
+    longan::ui_sfx_confirm();
+    longan::ui_toast(L"Installing " + u82ws(it->title) + L" from GOG…", 2.5f);
+  } else {
+    longan::ui_toast(L"Could not queue the GOG install", 2.5f);
+  }
+}
+
 void sync_steam_to_ui() {
   static ULONGLONG next_refresh = 0;
   const ULONGLONG now = GetTickCount64();
@@ -3141,6 +3199,9 @@ struct tiramisu_host
       case longan::ui_click_type::steam_action:
         trigger_steam_item_action(longan::ui_steam_selected_app());
         break;
+      case longan::ui_click_type::gog_action:
+        trigger_gog_action(longan::ui_gog_selected_id());
+        break;
       case longan::ui_click_type::steam_qr:
         steam_begin();
         break;
@@ -3311,6 +3372,7 @@ struct tiramisu_host
     longan::usb_storage::poll(true);
     rescan_games();
     longan::steam_client_init(g_local_state, g_games_dir);
+    longan::gog_client_init(g_local_state, g_games_dir);
     trt_steam_load_account(g_local_state.c_str());
     setup_steps({L"Storage ready", graphics_step, L"Gamepads probed",
                  L"Audio ready", url_step, L"Game shelf scanned"},
@@ -3746,6 +3808,10 @@ struct tiramisu_host
             if (!acct.signed_in && !acct.busy && acct.qr_url.empty()) {
               steam_begin();
             }
+          } else if (g_screen == longan::UI_GOG) {
+            const auto gacct = longan::gog_client_account();
+            if (gacct.signed_in && !gacct.busy && longan::gog_client_items().empty())
+              longan::gog_client_refresh([]() { g_steam_needs_rescan.store(true); });
           }
         };
         const bool want_rb = (b & XINPUT_GAMEPAD_RIGHT_SHOULDER) ||
@@ -4198,6 +4264,23 @@ struct tiramisu_host
             y_btn = true;
             request_settings_reset();
           } else if (!want_st) y_btn = false;
+          if (want_back && !b_btn) {
+            b_btn = true;
+            on_screen_enter(longan::UI_SHELF);
+          } else if (!want_back) b_btn = false;
+        } else if (!g_guest_running.load() && g_screen == longan::UI_GOG) {
+          // GOG tab: up/down select, A install / play / cancel, X refresh, B Home
+          if (step_up) longan::ui_gog_nav_up();
+          if (step_dn) longan::ui_gog_nav_down();
+          if (want_go && !a_btn) {
+            a_btn = true;
+            trigger_gog_action(longan::ui_gog_selected_id());
+          } else if (!want_go) a_btn = false;
+          if (want_x && !x_btn) {
+            x_btn = true;
+            longan::gog_client_refresh([]() { g_steam_needs_rescan.store(true); });
+            longan::ui_toast(L"Refreshing GOG library…", 2.0f);
+          } else if (!want_x) x_btn = false;
           if (want_back && !b_btn) {
             b_btn = true;
             on_screen_enter(longan::UI_SHELF);
@@ -4700,8 +4783,10 @@ struct tiramisu_host
       if (g_steam_needs_rescan.exchange(false)) {
         rescan_games();
         longan::steam_client_rescan_local();
+        longan::gog_client_rescan_local();
       }
       sync_steam_to_ui();
+      sync_gog_to_ui();
 
       // ---- UI ----
       // FPS tracking for overlay

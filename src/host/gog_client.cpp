@@ -1,0 +1,660 @@
+// tiramisu/src/host/gog_client.cpp - see gog_client.h and gog_content.h.
+#include "gog_client.h"
+
+#include "game_versions.h"
+#include "gog_content.h"
+#include "host_log.h"
+#include "vendor/miniz.h"
+
+#include <windows.h>
+
+#include <winrt/base.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Storage.Streams.h>
+#include <winrt/Windows.Web.Http.h>
+#include <winrt/Windows.Web.Http.Headers.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <mutex>
+#include <thread>
+
+namespace longan {
+namespace {
+
+std::mutex g_mu;
+std::string g_local_state, g_games_dir;
+gog::token g_tok;
+uint64_t g_tok_expiry_ms = 0;  // GetTickCount64 deadline
+gog_account g_acct;
+std::vector<gog_item> g_items;
+struct job {
+  uint64_t id;
+  std::function<void()> done;
+};
+std::deque<job> g_queue;
+uint64_t g_active = 0;
+std::atomic<bool> g_cancel{false};
+
+constexpr const char* kDosboxStagingZip =
+    "https://github.com/dosbox-staging/dosbox-staging/releases/download/v0.82.2/"
+    "dosbox-staging-windows-x64-v0.82.2.zip";
+
+std::wstring w(const std::string& s) {
+  if (s.empty()) return L"";
+  const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+  std::wstring o((size_t)n, L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &o[0], n);
+  return o;
+}
+std::string u8(const std::wstring& s) {
+  if (s.empty()) return "";
+  const int n = WideCharToMultiByte(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0, nullptr, nullptr);
+  std::string o((size_t)n, '\0');
+  WideCharToMultiByte(CP_UTF8, 0, s.data(), (int)s.size(), &o[0], n, nullptr, nullptr);
+  return o;
+}
+
+// GET with an optional bearer token. Bytes out; false + err on failure.
+bool http_get(const std::string& url, const std::string& bearer, std::vector<uint8_t>* out,
+              std::string* err) {
+  try {
+    using namespace winrt::Windows::Web::Http;
+    using namespace winrt::Windows::Storage::Streams;
+    HttpClient http;
+    HttpRequestMessage req(HttpMethod::Get(), winrt::Windows::Foundation::Uri(w(url)));
+    if (!bearer.empty())
+      req.Headers().Authorization(Headers::HttpCredentialsHeaderValue(L"Bearer", w(bearer)));
+    auto resp = http.SendRequestAsync(req).get();
+    if (!resp.IsSuccessStatusCode()) {
+      if (err) *err = "HTTP " + std::to_string((int)resp.StatusCode());
+      return false;
+    }
+    IBuffer buf = resp.Content().ReadAsBufferAsync().get();
+    DataReader dr = DataReader::FromBuffer(buf);
+    out->resize(buf.Length());
+    if (!out->empty()) dr.ReadBytes(*out);
+    return true;
+  } catch (winrt::hresult_error const& e) {
+    if (err) *err = u8(std::wstring(e.message().c_str()));
+  } catch (...) {
+    if (err) *err = "network error";
+  }
+  return false;
+}
+bool http_text(const std::string& url, const std::string& bearer, std::string* out,
+               std::string* err) {
+  std::vector<uint8_t> b;
+  if (!http_get(url, bearer, &b, err)) return false;
+  out->assign(b.begin(), b.end());
+  return true;
+}
+
+// zlib stream (content-system manifests and chunks) -> bytes
+bool inflate_zlib(const std::vector<uint8_t>& in, std::string* out) {
+  size_t n = 0;
+  void* p = tinfl_decompress_mem_to_heap(in.data(), in.size(), &n, TINFL_FLAG_PARSE_ZLIB_HEADER);
+  if (!p) return false;
+  out->assign((const char*)p, n);
+  mz_free(p);
+  return true;
+}
+
+void ensure_dirs(const std::string& path) {
+  for (size_t i = 3; i < path.size(); ++i)
+    if (path[i] == '\\') CreateDirectoryW(w(path.substr(0, i)).c_str(), nullptr);
+  CreateDirectoryW(w(path).c_str(), nullptr);
+}
+
+std::string sanitize_dir(const std::string& s) {
+  std::string o;
+  for (unsigned char c : s) {
+    if (c < 32 || strchr("<>:\"/\\|?*", c)) continue;
+    o.push_back((char)c);
+  }
+  while (!o.empty() && (o.back() == ' ' || o.back() == '.')) o.pop_back();
+  while (!o.empty() && o.front() == ' ') o.erase(0, 1);
+  return o.empty() ? "GOG Game" : o;
+}
+
+std::string auth_path() { return g_local_state + "\\gog_auth.txt"; }
+
+void save_refresh_locked() {
+  std::ofstream f(auth_path(), std::ios::trunc);
+  if (f) f << g_tok.refresh << "\n" << g_tok.user_id << "\n";
+}
+
+void set_status_locked(const std::string& s) { g_acct.status_line = s; }
+
+gog_item* find_locked(uint64_t id) {
+  for (auto& it : g_items)
+    if (it.id == id) return &it;
+  return nullptr;
+}
+
+// A valid access token (refreshing when it is about to expire).
+bool access_token(std::string* out) {
+  std::string refresh;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (!g_tok.access.empty() && GetTickCount64() + 60000 < g_tok_expiry_ms) {
+      *out = g_tok.access;
+      return true;
+    }
+    refresh = g_tok.refresh;
+  }
+  if (refresh.empty()) return false;
+  std::string body, err;
+  gog::token t;
+  if (!http_text(gog::token_url_for_refresh(refresh), "", &body, &err) ||
+      !gog::parse_token(body, &t)) {
+    log_line(("gog: token refresh failed: " + err).c_str());
+    return false;
+  }
+  std::lock_guard<std::mutex> lk(g_mu);
+  g_tok = t;
+  g_tok_expiry_ms = GetTickCount64() + t.expires_in * 1000ull;
+  save_refresh_locked();
+  *out = t.access;
+  return true;
+}
+
+// Installed GOG games: games_dir\*\.tiramisu\gog_product.txt
+void rescan_locked() {
+  for (auto& it : g_items) {
+    if (!it.downloading && !it.queued) {
+      it.installed = false;
+      it.install_dir.clear();
+    }
+  }
+  WIN32_FIND_DATAW fd;
+  HANDLE h = FindFirstFileW(w(g_games_dir + "\\*").c_str(), &fd);
+  if (h == INVALID_HANDLE_VALUE) return;
+  do {
+    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == L'.') continue;
+    const std::string dir = g_games_dir + "\\" + u8(fd.cFileName);
+    std::ifstream f(dir + "\\.tiramisu\\gog_product.txt");
+    uint64_t id = 0;
+    if (!(f >> id) || !id) continue;
+    if (std::ifstream(dir + "\\.tiramisu\\gog_install_pending")) continue;
+    if (gog_item* it = find_locked(id)) {
+      it->installed = true;
+      it->install_dir = dir;
+      if (!it->downloading) it->status = "Ready to Play";
+    }
+  } while (FindNextFileW(h, &fd));
+  FindClose(h);
+}
+
+void load_library(std::function<void()> on_done) {
+  std::thread([on_done]() {
+    try { winrt::init_apartment(winrt::apartment_type::multi_threaded); } catch (...) {}
+    std::string tok;
+    if (!access_token(&tok)) {
+      std::lock_guard<std::mutex> lk(g_mu);
+      g_acct.busy = false;
+      set_status_locked("GOG sign-in expired: sign in again");
+      g_acct.signed_in = false;
+      return;
+    }
+    std::vector<gog::product> all;
+    int pages = 1;
+    std::string err;
+    for (int page = 1; page <= pages && page <= 100; ++page) {
+      std::string body;
+      if (!http_text(gog::library_url(page), tok, &body, &err) ||
+          !gog::parse_library_page(body, &all, &pages)) {
+        log_line(("gog: library page " + std::to_string(page) + " failed: " + err).c_str());
+        break;
+      }
+    }
+    {
+      std::lock_guard<std::mutex> lk(g_mu);
+      std::vector<gog_item> items;
+      for (const auto& p : all) {
+        gog_item it;
+        if (const gog_item* old = find_locked(p.id)) it = *old;
+        it.id = p.id;
+        it.title = p.title;
+        it.image = p.image;
+        it.windows = p.windows;
+        if (it.status.empty()) it.status = p.windows ? "In GOG account" : "No Windows version";
+        items.push_back(it);
+      }
+      g_items = std::move(items);
+      rescan_locked();
+      g_acct.busy = false;
+      set_status_locked(std::to_string(g_items.size()) + " GOG games");
+    }
+    log_line(("gog: library " + std::to_string(all.size()) + " games").c_str());
+    if (on_done) on_done();
+  }).detach();
+}
+
+// ---- install ----
+void set_item(uint64_t id, bool downloading, float pct, const std::string& st) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  if (gog_item* it = find_locked(id)) {
+    it->downloading = downloading;
+    it->queued = false;
+    it->pct = pct;
+    it->status = st;
+  }
+  set_status_locked(st);
+}
+
+bool write_file(const std::string& path, const std::string& data) {
+  HANDLE h = CreateFile2(w(path).c_str(), GENERIC_WRITE, 0, CREATE_ALWAYS, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  DWORD n = 0;
+  const bool ok = WriteFile(h, data.data(), (DWORD)data.size(), &n, nullptr) && n == data.size();
+  CloseHandle(h);
+  return ok;
+}
+
+// 64-bit DOSBox Staging next to a DOS game (GOG's DOSBox is 32-bit), with a
+// controller layout; returns the relative exe path or "".
+std::string add_dosbox_staging(const std::string& dir, std::string* err) {
+  std::vector<uint8_t> zip;
+  if (!http_get(kDosboxStagingZip, "", &zip, err)) return "";
+  mz_zip_archive z{};
+  if (!mz_zip_reader_init_mem(&z, zip.data(), zip.size(), 0)) {
+    *err = "DOSBox Staging download is not a zip";
+    return "";
+  }
+  const std::string root = dir + "\\DOSBOX64";
+  bool exe = false;
+  const mz_uint n = mz_zip_reader_get_num_files(&z);
+  for (mz_uint i = 0; i < n; ++i) {
+    mz_zip_archive_file_stat st;
+    if (!mz_zip_reader_file_stat(&z, i, &st)) continue;
+    std::string name = st.m_filename;
+    const size_t slash = name.find('/');  // drop "dosbox-staging-v0.82.2/"
+    if (slash == std::string::npos) continue;
+    std::string rel;
+    if (!gog::safe_rel_path(name.substr(slash + 1), &rel) || rel.empty()) continue;
+    if (rel.find("dosbox_with_debugger") != std::string::npos) continue;
+    const std::string out = root + "\\" + rel;
+    if (mz_zip_reader_is_file_a_directory(&z, i)) { ensure_dirs(out); continue; }
+    ensure_dirs(out.substr(0, out.find_last_of('\\')));
+    size_t sz = 0;
+    void* p = mz_zip_reader_extract_to_heap(&z, i, &sz, 0);
+    if (!p) continue;
+    write_file(out, std::string((const char*)p, sz));
+    mz_free(p);
+    if (rel == "dosbox.exe") exe = true;
+  }
+  mz_zip_reader_end(&z);
+  if (!exe) {
+    *err = "DOSBox Staging zip had no dosbox.exe";
+    return "";
+  }
+  ensure_dirs(root + "\\resources\\mapperfiles");
+  write_file(root + "\\resources\\mapperfiles\\xbox_dos.map",
+             "key_up \"stick_0 axis 1 0\" \"stick_0 hat 0 1\"\n"
+             "key_down \"stick_0 axis 1 1\" \"stick_0 hat 0 4\"\n"
+             "key_left \"stick_0 axis 0 0\" \"stick_0 hat 0 8\"\n"
+             "key_right \"stick_0 axis 0 1\" \"stick_0 hat 0 2\"\n"
+             "key_lctrl \"stick_0 axis 5 1\" \"stick_0 button 5\"\n"
+             "key_lshift \"stick_0 axis 4 1\"\n"
+             "key_lalt \"stick_0 button 4\"\n"
+             "key_space \"stick_0 button 0\"\n"
+             "key_esc \"stick_0 button 1\" \"stick_0 button 6\"\n"
+             "key_enter \"stick_0 button 7\" \"stick_0 button 2\"\n"
+             "key_tab \"stick_0 button 3\"\n"
+             "key_y \"stick_0 button 9\"\n"
+             "key_n \"stick_0 button 8\"\n");
+  write_file(dir + "\\cgl_dosbox64.conf",
+             "# Chris Game Library: 64-bit DOSBox Staging on Xbox (overrides GOG's conf)\n"
+             "[sdl]\nfullscreen = true\noutput = texture\ntexture_renderer = direct3d11\n"
+             "mapperfile = xbox_dos.map\npause_when_inactive = false\n"
+             "[joystick]\njoysticktype = hidden\ntimed = false\n"
+             "[cpu]\ncpu_cycles = max\n");
+  return "DOSBOX64\\dosbox.exe";
+}
+
+void install_worker(uint64_t id, std::function<void()> on_done);
+
+void start_next() {
+  job j{0, nullptr};
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (g_active || g_queue.empty()) return;
+    j = std::move(g_queue.front());
+    g_queue.pop_front();
+    g_active = j.id;
+    g_cancel = false;
+  }
+  std::thread(install_worker, j.id, std::move(j.done)).detach();
+}
+
+void install_worker(uint64_t id, std::function<void()> on_done) {
+  try { winrt::init_apartment(winrt::apartment_type::multi_threaded); } catch (...) {}
+  struct scope {
+    ~scope() {
+      {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_active = 0;
+      }
+      start_next();
+    }
+  } sc;
+  std::string title, games_dir, err;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (gog_item* it = find_locked(id)) title = it->title;
+    games_dir = g_games_dir;
+  }
+  auto fail = [&](const std::string& msg) {
+    const std::string st = g_cancel ? std::string("Download cancelled") : msg;
+    log_line(("gog[" + std::to_string(id) + "]: " + st).c_str());
+    set_item(id, false, 0.0f, st);
+  };
+  set_item(id, true, 0.01f, "GOG: reading the game's build…");
+
+  std::string tok;
+  if (!access_token(&tok)) return fail("GOG sign-in expired: sign in again");
+
+  std::string body;
+  gog::build_ref build;
+  bool only_gen1 = false;
+  if (!http_text(gog::builds_url(id), tok, &body, &err)) return fail("GOG builds: " + err);
+  if (!gog::pick_build(body, &build, &only_gen1))
+    return fail(only_gen1 ? "This GOG game only has an older build format (not supported yet)"
+                          : "No Windows build of this game on GOG");
+  std::vector<uint8_t> raw;
+  std::string text;
+  gog::build_manifest bm;
+  if (!http_get(build.link, "", &raw, &err) || !inflate_zlib(raw, &text) ||
+      !gog::parse_build_manifest(text, &bm))
+    return fail("GOG build manifest unreadable " + err);
+  if (title.empty()) title = bm.title;
+  const auto depots = gog::select_depots(bm);
+  if (depots.empty()) return fail("No English or language-neutral files in this build");
+
+  set_item(id, true, 0.02f, "GOG: listing files…");
+  std::vector<gog::depot_manifest> files;
+  uint64_t total = 0;
+  for (const auto& d : depots) {
+    gog::depot_manifest dm;
+    raw.clear();
+    if (!http_get(gog::meta_url(d.manifest), "", &raw, &err) || !inflate_zlib(raw, &text) ||
+        !gog::parse_depot_manifest(text, &dm))
+      return fail("GOG depot list unreadable " + err);
+    total += dm.total_size;
+    files.push_back(std::move(dm));
+  }
+  if (g_cancel) return fail("");
+
+  std::string link_body;
+  gog::cdn_link link;
+  if (!http_text(gog::secure_link_url(bm.base_product), tok, &link_body, &err) ||
+      !gog::parse_secure_link(link_body, &link))
+    return fail("GOG download link refused (do you own this game?) " + err);
+
+  // Folder: the GOG title; another version or game of that name -> "Title (2)"
+  const std::string want = sanitize_dir(title);
+  const std::string dir_name = unique_install_name(want, [&](const std::string& n) {
+    const std::string d = games_dir + "\\" + n;
+    if (GetFileAttributesW(w(d).c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    uint64_t other = 0;
+    std::ifstream f(d + "\\.tiramisu\\gog_product.txt");
+    return !((f >> other) && other == id);  // reinstall into our own folder
+  });
+  const std::string dir = games_dir + "\\" + dir_name;
+  ensure_dirs(dir + "\\.tiramisu");
+  write_file(dir + "\\.tiramisu\\gog_product.txt", std::to_string(id) + "\n");
+  write_file(dir + "\\.tiramisu\\gog_install_pending", "1\n");
+
+  uint64_t done = 0;
+  auto progress = [&](const std::string& what) {
+    const float pct = total ? 0.03f + 0.93f * (float)((double)done / (double)total) : 0.5f;
+    char b[200];
+    snprintf(b, sizeof(b), "%d%% · %s", (int)(pct * 100.0f), what.c_str());
+    set_item(id, true, pct, b);
+  };
+  auto fetch_chunk = [&](const gog::chunk& c, std::string* out) -> bool {
+    for (int attempt = 0; attempt < 3 && !g_cancel; ++attempt) {
+      std::vector<uint8_t> cz;
+      std::string e;
+      if (http_get(gog::chunk_url(link, c.compressed_md5), "", &cz, &e) &&
+          inflate_zlib(cz, out) && out->size() == c.size)
+        return true;
+      err = e.empty() ? "chunk size mismatch" : e;
+    }
+    return false;
+  };
+
+  for (size_t di = 0; di < files.size(); ++di) {
+    const gog::depot_manifest& dm = files[di];
+    std::string sfc;  // small-files container, fetched once per depot
+    bool sfc_ready = false;
+    for (const auto& f : dm.files) {
+      if (g_cancel) return fail("");
+      const std::string path = dir + "\\" + f.path;
+      if (f.directory) { ensure_dirs(path); continue; }
+      ensure_dirs(path.substr(0, path.find_last_of('\\')));
+      if (f.in_sfc) {
+        if (!sfc_ready) {
+          for (const auto& c : dm.sfc_chunks) {
+            std::string part;
+            if (!fetch_chunk(c, &part)) return fail("GOG download failed: " + err);
+            sfc += part;
+          }
+          sfc_ready = true;
+        }
+        if (f.sfc_offset + f.sfc_size > sfc.size()) return fail("GOG small-file container too short");
+        if (!write_file(path, sfc.substr((size_t)f.sfc_offset, (size_t)f.sfc_size)))
+          return fail("cannot write " + f.path);
+        done += f.sfc_size;
+        continue;
+      }
+      HANDLE h = CreateFile2(w(path).c_str(), GENERIC_WRITE, 0, CREATE_ALWAYS, nullptr);
+      if (h == INVALID_HANDLE_VALUE) return fail("cannot write " + f.path);
+      bool ok = true;
+      for (const auto& c : f.chunks) {
+        std::string data;
+        if (!fetch_chunk(c, &data)) { ok = false; break; }
+        DWORD n = 0;
+        if (!WriteFile(h, data.data(), (DWORD)data.size(), &n, nullptr) || n != data.size()) {
+          ok = false;
+          err = "disk full?";
+          break;
+        }
+        done += c.size;
+        progress(f.path);
+      }
+      CloseHandle(h);
+      if (!ok) return fail("GOG download failed (" + f.path + "): " + err);
+    }
+  }
+
+  // ---- launch files from goggame-<id>.info ----
+  set_item(id, true, 0.97f, "GOG: setting up the launcher…");
+  std::string info;
+  {
+    std::ifstream f(dir + "\\goggame-" + std::to_string(bm.base_product) + ".info",
+                    std::ios::binary);
+    info.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+  }
+  gog::play_task task;
+  if (gog::parse_goggame_info(info, &task)) {
+    std::string exe = task.path, args = task.arguments;
+    bool dos = false;
+    for (const auto& dep : bm.dependencies)
+      if (dep.rfind("DOSBox", 0) == 0) dos = true;
+    std::string lower = exe;
+    for (char& c : lower) c = (char)tolower((unsigned char)c);
+    if (dos || lower.find("dosbox.exe") != std::string::npos) {
+      set_item(id, true, 0.98f, "GOG: adding 64-bit DOSBox…");
+      std::string e;
+      const std::string dbx = add_dosbox_staging(dir, &e);
+      if (dbx.empty()) return fail("DOS game: could not add DOSBox: " + e);
+      exe = dbx;
+      // GOG's confs stay (same ..\ paths from DOSBOX64\); ours overrides the
+      // video / controller settings; -noconsole is a 0.74-only switch.
+      const size_t nc = args.find("-noconsole");
+      if (nc != std::string::npos) args.erase(nc, 10);
+      args += " -conf \"..\\cgl_dosbox64.conf\"";
+      write_file(dir + "\\tiramisu_input.txt", "controller\n");
+    }
+    write_file(dir + "\\tiramisu_exe.txt", exe + "\n");
+    write_file(dir + "\\tiramisu_args.txt", "# from GOG's play task\n" + args + "\n");
+  } else {
+    log_line(("gog[" + std::to_string(id) + "]: no play task; the Library picks the exe").c_str());
+  }
+  DeleteFileW(w(dir + "\\.tiramisu\\gog_install_pending").c_str());
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (gog_item* it = find_locked(id)) {
+      it->installed = true;
+      it->install_dir = dir;
+    }
+  }
+  set_item(id, false, 1.0f, "Ready to Play");
+  log_line(("gog[" + std::to_string(id) + "]: installed " + title + " -> " + dir).c_str());
+  if (on_done) {
+    try { on_done(); } catch (...) {}
+  }
+}
+
+}  // namespace
+
+void gog_client_init(const std::string& local_state, const std::string& games_dir) {
+  bool have = false;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_local_state = local_state;
+    g_games_dir = games_dir;
+    std::ifstream f(auth_path());
+    std::string refresh, user;
+    if (f && std::getline(f, refresh) && !refresh.empty()) {
+      std::getline(f, user);
+      g_tok.refresh = refresh;
+      g_tok.user_id = user;
+      g_acct.signed_in = true;
+      g_acct.user_id = user;
+      g_acct.busy = true;
+      set_status_locked("GOG: loading your library…");
+      have = true;
+    } else {
+      set_status_locked("Not signed in to GOG");
+    }
+  }
+  if (have) load_library(nullptr);
+}
+
+std::string gog_client_login_url() { return gog::login_url(); }
+
+bool gog_client_sign_in(const std::string& pasted, std::function<void()> on_done) {
+  const std::string code = gog::extract_login_code(pasted);
+  if (code.empty()) return false;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_acct.busy = true;
+    set_status_locked("GOG: signing in…");
+  }
+  std::thread([code, on_done]() {
+    try { winrt::init_apartment(winrt::apartment_type::multi_threaded); } catch (...) {}
+    std::string body, err;
+    gog::token t;
+    if (!http_text(gog::token_url_for_code(code), "", &body, &err) || !gog::parse_token(body, &t)) {
+      std::lock_guard<std::mutex> lk(g_mu);
+      g_acct.busy = false;
+      set_status_locked("GOG sign-in failed (the code is single-use: sign in again) " + err);
+      log_line(("gog: sign-in failed " + err).c_str());
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lk(g_mu);
+      g_tok = t;
+      g_tok_expiry_ms = GetTickCount64() + t.expires_in * 1000ull;
+      g_acct.signed_in = true;
+      g_acct.user_id = t.user_id;
+      set_status_locked("GOG: signed in, loading your library…");
+      save_refresh_locked();
+    }
+    log_line("gog: signed in");
+    load_library(on_done);
+  }).detach();
+  return true;
+}
+
+void gog_client_sign_out() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  g_tok = gog::token{};
+  g_tok_expiry_ms = 0;
+  g_acct = gog_account{};
+  set_status_locked("Not signed in to GOG");
+  g_items.clear();
+  DeleteFileW(w(auth_path()).c_str());
+}
+
+void gog_client_refresh(std::function<void()> on_done) {
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (!g_acct.signed_in) return;
+    g_acct.busy = true;
+    set_status_locked("GOG: loading your library…");
+  }
+  load_library(std::move(on_done));
+}
+
+void gog_client_rescan_local() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  rescan_locked();
+}
+
+gog_account gog_client_account() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  return g_acct;
+}
+
+std::vector<gog_item> gog_client_items() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  return g_items;
+}
+
+bool gog_client_download(uint64_t id, std::function<void()> on_done) {
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (!g_acct.signed_in) return false;
+    gog_item* it = find_locked(id);
+    if (!it || !it->windows) return false;
+    if (g_active == id) return true;
+    for (const auto& j : g_queue)
+      if (j.id == id) return true;
+    if (g_queue.size() >= 32) return false;
+    it->queued = true;
+    it->status = "Queued";
+    g_queue.push_back({id, std::move(on_done)});
+  }
+  start_next();
+  return true;
+}
+
+bool gog_client_cancel(uint64_t id) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  for (auto q = g_queue.begin(); q != g_queue.end(); ++q) {
+    if (q->id == id) {
+      g_queue.erase(q);
+      if (gog_item* it = find_locked(id)) {
+        it->queued = false;
+        it->status = "In GOG account";
+      }
+      return true;
+    }
+  }
+  if (g_active == id) {
+    g_cancel = true;
+    return true;
+  }
+  return false;
+}
+
+}  // namespace longan

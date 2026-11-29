@@ -206,6 +206,14 @@ std::wstring g_tool_result;
 // Steam state
 int g_steam_selected = 0;
 std::vector<ui_steam_item> g_steam_items;
+// GOG tab
+std::vector<ui_gog_item> g_gog_items;
+int g_gog_selected = 0;
+bool g_gog_signed_in = false;
+std::wstring g_gog_status;
+std::string g_gog_qr_text;
+uint8_t g_gog_qr[qrcodegen_BUFFER_LEN_MAX];
+int g_gog_qr_size = 0;
 // Shown beta per Steam game (index into ui_steam_item::betas).
 std::map<unsigned, int> g_steam_beta_idx;
 std::vector<ui_steam_item> g_steam_library;
@@ -967,7 +975,7 @@ void draw_top_navigation() {
 
       // 5 Primary Tabs matching TopNavigation.tsx
       const wchar_t* names[UI_TAB_COUNT] = {
-          L"Home", L"Library", L"Steam", L"Tools", L"Settings"};
+          L"Home", L"Library", L"Steam", L"GOG", L"Tools", L"Settings"};
       for (int i = 0; i < UI_TAB_COUNT; ++i) {
         const float tx = nl.nav_x + inset + i * pill_w;
         const bool active = (target_tab == i);
@@ -1723,6 +1731,147 @@ void draw_library_backdrop() {
 // ============================================================================
 // SCREEN 3: STEAM (Obsidian Glass Steam Account & Native Depot Downloader)
 // ============================================================================
+// ============================================================================
+// SCREEN: GOG (library, sign-in through the dashboard, native installs)
+// ============================================================================
+void draw_qr_buf(const uint8_t* qr, int qsize, float box_x, float box_y, float box_size) {
+  if (qsize <= 0) return;
+  const float cell = std::floor(box_size / (float)(qsize + 6));
+  if (cell < 1.0f) return;
+  const float q = cell * (float)qsize, pad = cell * 3.0f, total = q + 2.0f * pad;
+  const float qx = std::floor(box_x + (box_size - total) * 0.5f) + pad;
+  const float qy = std::floor(box_y + (box_size - total) * 0.5f) + pad;
+  ID2D1SolidColorBrush* wbr = nullptr;
+  ID2D1SolidColorBrush* bbr = nullptr;
+  g_ctx->CreateSolidColorBrush(D2D1::ColorF(0.97f, 0.96f, 0.96f, 1.0f), &wbr);
+  g_ctx->CreateSolidColorBrush(D2D1::ColorF(0.05f, 0.05f, 0.07f, 1.0f), &bbr);
+  if (wbr && bbr) {
+    D2D1_ROUNDED_RECT bg{{qx - pad, qy - pad, qx + q + pad, qy + q + pad}, sc(14.0f), sc(14.0f)};
+    g_ctx->FillRoundedRectangle(&bg, wbr);
+    for (int yy = 0; yy < qsize; ++yy)
+      for (int xx = 0; xx < qsize; ++xx)
+        if (qrcodegen_getModule(qr, xx, yy)) {
+          D2D1_RECT_F c{qx + xx * cell, qy + yy * cell, qx + (xx + 1) * cell, qy + (yy + 1) * cell};
+          g_ctx->FillRectangle(&c, bbr);
+        }
+  }
+  if (wbr) wbr->Release();
+  if (bbr) bbr->Release();
+}
+
+struct gog_layout {
+  float pad_x, top_y, full_h, left_w, right_x, right_w, list_y0, row_h;
+  int max_vis;
+};
+inline gog_layout gog_layout_get() {
+  gog_layout l{};
+  l.pad_x = sx(44.0f);
+  l.top_y = sy(108.0f);
+  const float full_w = g_w - 2.0f * l.pad_x;
+  l.full_h = g_h - l.top_y - sy(54.0f);
+  const float gap = sx(18.0f);
+  l.left_w = full_w * 0.54f;
+  l.right_x = l.pad_x + l.left_w + gap;
+  l.right_w = full_w - l.left_w - gap;
+  l.list_y0 = l.top_y + sy(72.0f);
+  l.row_h = sy(84.0f);
+  l.max_vis = std::max(1, (int)((l.full_h - sy(84.0f)) / l.row_h));
+  return l;
+}
+int gog_first_visible(const gog_layout& L) {
+  const int n = (int)g_gog_items.size();
+  return n > L.max_vis ? std::clamp(g_gog_selected - L.max_vis / 2, 0, n - L.max_vis) : 0;
+}
+
+void draw_gog_screen() {
+  const gog_layout L = gog_layout_get();
+  draw_glass_card(L.pad_x, L.top_y, L.left_w, L.full_h, 24.0f);
+  text_out(g_f_h2, L.pad_x + sx(24.0f), L.top_y + sy(20.0f), L.left_w - sx(48.0f), sy(32.0f),
+           g_gog_signed_in ? L"Your GOG Library" : L"GOG", g_br_white);
+  if (g_gog_items.empty()) {
+    text_out(g_f_body, L.pad_x + sx(26.0f), L.list_y0 + sy(24.0f), L.left_w - sx(52.0f),
+             sy(140.0f),
+             g_gog_signed_in ? L"Loading your GOG games… (X to refresh)"
+                             : L"Sign in to GOG to see your games and install them on this Xbox.",
+             g_br_dim);
+  } else {
+    const int start = gog_first_visible(L);
+    for (int i = start; i < (int)g_gog_items.size() && i - start < L.max_vis; ++i) {
+      const auto& it = g_gog_items[i];
+      const bool sel = i == g_gog_selected;
+      const float rx = L.pad_x + sx(16.0f), ry = L.list_y0 + (i - start) * L.row_h;
+      const float rw = L.left_w - sx(32.0f), rh = L.row_h - sy(8.0f);
+      fill_rrect(rx, ry, rw, rh, sc(14.0f), sel ? g_br_glass2 : g_br_pill_bg);
+      if (sel) stroke_rrect(rx, ry, rw, rh, sc(14.0f), g_br_white, sc(2.0f));
+      // 460x215 header (same art pipeline as the Library)
+      const float ih = rh - sy(12.0f), iw = ih * 460.0f / 215.0f;
+      ID2D1Bitmap* hdr = get_header_bitmap(it.key_utf8);
+      if (!hdr) hdr = get_hero_bitmap(it.key_utf8);
+      if (hdr) draw_clipped_cover(hdr, rx + sx(6.0f), ry + sy(6.0f), iw, ih, sc(4.0f), 1.0f, false);
+      else fill_rrect(rx + sx(6.0f), ry + sy(6.0f), iw, ih, sc(4.0f), g_br_glass2);
+      const float tx = rx + iw + sx(20.0f), tw = rw - iw - sx(30.0f);
+      text_out_line(g_f_nav, tx, ry + sy(10.0f), tw, sy(28.0f), it.title.c_str(),
+                    sel ? g_br_white : g_br_sub, DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+      text_out_line(g_f_small, tx, ry + sy(40.0f), tw, sy(22.0f), it.status.c_str(),
+                    it.downloading ? g_br_accent : g_br_dim, DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+      if (it.downloading) {
+        fill_rrect(tx, ry + rh - sy(14.0f), tw * 0.7f, sy(6.0f), sy(3.0f), g_br_pill_bg);
+        fill_rrect(tx, ry + rh - sy(14.0f), tw * 0.7f * std::clamp(it.pct, 0.02f, 1.0f), sy(6.0f),
+                   sy(3.0f), g_br_accent);
+      }
+    }
+    draw_scrollbar(L.pad_x + L.left_w - sx(9.0f), L.list_y0, L.full_h - sy(84.0f),
+                   gog_first_visible(L), L.max_vis, (int)g_gog_items.size());
+  }
+
+  // right card: selected game + action, sign-in
+  draw_glass_card(L.right_x, L.top_y, L.right_w, L.full_h, 24.0f);
+  text_out(g_f_small, L.right_x + sx(24.0f), L.top_y + sy(22.0f), L.right_w - sx(48.0f),
+           sy(24.0f), g_gog_status.c_str(), g_br_accent);
+  float y = L.top_y + sy(56.0f);
+  if (g_gog_selected >= 0 && g_gog_selected < (int)g_gog_items.size()) {
+    const auto& sel = g_gog_items[g_gog_selected];
+    text_out(g_f_h2, L.right_x + sx(24.0f), y, L.right_w - sx(48.0f), sy(38.0f), sel.title.c_str(),
+             g_br_white);
+    y += sy(50.0f);
+    const float bw = L.right_w - sx(48.0f);
+    draw_champagne_pill(L.right_x + sx(24.0f), y, bw, sy(48.0f));
+    if (g_controller_active)
+      draw_xbox_btn(L.right_x + sx(52.0f), y + sy(24.0f), sc(11.0f), L'A', g_br_xbox_a, true);
+    const wchar_t* bt = sel.downloading || sel.queued ? L"Cancel download"
+                        : sel.installed              ? L"▶  Play (in your Library)"
+                        : !sel.windows               ? L"No Windows version"
+                                                     : L"Install on Xbox";
+    text_out(g_f_nav, L.right_x + sx(24.0f), y, bw, sy(48.0f), bt, g_br_ink,
+             DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    y += sy(60.0f);
+    text_out(g_f_small, L.right_x + sx(24.0f), y, bw, sy(44.0f),
+             L"Each GOG game installs as its own Library tile. DOS games get 64-bit DOSBox.",
+             g_br_dim, DWRITE_TEXT_ALIGNMENT_CENTER);
+    y += sy(54.0f);
+  }
+  if (!g_gog_signed_in || g_gog_items.empty()) {
+    text_out_line(g_f_nav, L.right_x + sx(24.0f), y, L.right_w - sx(48.0f), sy(28.0f),
+                  g_gog_signed_in ? L"Signed in" : L"Sign in to GOG", g_br_white);
+    y += sy(32.0f);
+    text_out(g_f_small, L.right_x + sx(24.0f), y, L.right_w - sx(48.0f), sy(100.0f),
+             L"1. Scan the code (opens the app's dashboard on your phone / PC)\n"
+             L"2. Press \"Sign in to GOG\" there and sign in\n"
+             L"3. Copy the address of the page you land on\n"
+             L"4. Paste it into the dashboard's GOG box",
+             g_br_sub);
+    y += sy(104.0f);
+    const float qsz = std::min(L.right_w - sx(120.0f), L.top_y + L.full_h - y - sy(20.0f));
+    if (g_gog_qr_size > 0 && qsz > 60.0f)
+      draw_qr_buf(g_gog_qr, g_gog_qr_size, L.right_x + (L.right_w - qsz) * 0.5f, y, qsz);
+  }
+  draw_controller_footer({{L'A', L"Install / Play"},
+                          {L'X', L"Refresh"},
+                          {L'B', L"Back"}});
+}
+
 void draw_steam_screen() {
   const float pad_x = sx(44.0f);
   const float top_y = sy(108.0f);
@@ -2555,6 +2704,37 @@ void ui_steam_next_beta() {
   i = (i + 1) % (int)it.betas.size();
 }
 
+void ui_set_gog(const std::vector<ui_gog_item>& items, bool signed_in, const std::wstring& status,
+                const std::string& signin_url) {
+  const unsigned long long sel_id = ui_gog_selected_id();
+  g_gog_items = items;
+  g_gog_signed_in = signed_in;
+  g_gog_status = status;
+  for (int i = 0; i < (int)g_gog_items.size(); ++i)
+    if (g_gog_items[i].id == sel_id) g_gog_selected = i;
+  g_gog_selected = std::clamp(g_gog_selected, 0, std::max(0, (int)g_gog_items.size() - 1));
+  if (signin_url != g_gog_qr_text) {
+    g_gog_qr_text = signin_url;
+    uint8_t tmp[qrcodegen_BUFFER_LEN_MAX];
+    g_gog_qr_size = (!signin_url.empty() &&
+                     qrcodegen_encodeText(signin_url.c_str(), tmp, g_gog_qr, qrcodegen_Ecc_MEDIUM,
+                                          qrcodegen_VERSION_MIN, qrcodegen_VERSION_MAX,
+                                          qrcodegen_Mask_AUTO, true))
+                        ? qrcodegen_getSize(g_gog_qr)
+                        : 0;
+  }
+}
+unsigned long long ui_gog_selected_id() {
+  return g_gog_selected >= 0 && g_gog_selected < (int)g_gog_items.size()
+             ? g_gog_items[g_gog_selected].id : 0;
+}
+void ui_gog_nav_up() {
+  if (g_gog_selected > 0) { --g_gog_selected; ui_sfx_move(); }
+}
+void ui_gog_nav_down() {
+  if (g_gog_selected + 1 < (int)g_gog_items.size()) { ++g_gog_selected; ui_sfx_move(); }
+}
+
 unsigned ui_steam_selected_app() {
   return g_steam_selected >= 0 && g_steam_selected < static_cast<int>(g_steam_items.size())
              ? g_steam_items[g_steam_selected].app_id : 0;
@@ -3059,6 +3239,20 @@ ui_click ui_hit_test(int x, int y) {
       const ui_click c = row_hit(steam_strip_layout(), view, true);
       if (c.type != ui_click_type::none) return c;
     }
+  } else if (g_screen == UI_GOG) {
+    const gog_layout L = gog_layout_get();
+    const int start = gog_first_visible(L);
+    for (int i = start; i < (int)g_gog_items.size() && i - start < L.max_vis; ++i) {
+      const float ry = L.list_y0 + (i - start) * L.row_h;
+      if (hits(L.pad_x + sx(16.0f), ry, L.left_w - sx(32.0f), L.row_h - sy(8.0f))) {
+        const bool same = i == g_gog_selected;
+        g_gog_selected = i;
+        return {same ? ui_click_type::gog_action : ui_click_type::none, i};
+      }
+    }
+    if (!g_gog_items.empty() &&
+        hits(L.right_x + sx(24.0f), L.top_y + sy(106.0f), L.right_w - sx(48.0f), sy(48.0f)))
+      return {ui_click_type::gog_action, g_gog_selected};
   } else if (g_screen == UI_STEAM) {
     const float full_h = g_h - top_y - sy(54.0f);
     const float left_w = full_w * 0.54f;
@@ -3232,6 +3426,12 @@ void ui_render() {
             anim_scope tab_a(g_tab_t, 0.00f, 0.38f, 0.0f, sy(22.0f), 0.985f,
                              g_w * 0.5f, g_h * 0.5f);
             if (tab_a.visible) draw_steam_screen();
+            break;
+          }
+          case UI_GOG: {
+            anim_scope tab_a(g_tab_t, 0.00f, 0.38f, 0.0f, sy(22.0f), 0.985f,
+                             g_w * 0.5f, g_h * 0.5f);
+            if (tab_a.visible) draw_gog_screen();
             break;
           }
           case UI_TOOLS: {
