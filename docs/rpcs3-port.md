@@ -19,6 +19,39 @@ shelf already does, what the RPCS3 source needs, and the order of work.
   never reaches the PE loader. Today Play on a PS3 game says the core is not
   built in yet (toast, log, dashboard launch result).
 
+## Base: `emelin2004/rpcs3-xbox` (GPL-2.0)
+
+An existing RPCS3 port for Xbox Series X|S Dev Mode already solves the hard
+parts listed below: RPCS3's Vulkan renderer on Mesa **Dozen** (Vulkan over
+D3D12), UWP-safe memory (pagefile sections, lazy commit), and a Linux build
+with Zig's clang + mingw-w64 (UCRT) + libc++, LLVM 19-era recompilers and
+FFmpeg. Its author reports GTA San Andreas fully playable and several games
+at 50–60 fps (see its README). Its opt-in telemetry is removed in our build,
+as its author asks of forks.
+
+### How it goes into Chris Game Library
+
+- **Licence:** the app is GPL-2.0 from here on (`LICENSE`; original MIT
+  notice in `LICENSE-MIT.txt`; decisions in `THIRD-PARTY.md`).
+- **ABI:** rpcs3-xbox is built for the GNU (mingw) C++ ABI, Tiramisu for the
+  MSVC one, so RPCS3 is built as `librpcs3core.dll` inside the package with a
+  small `extern "C"` API (init with paths, boot an EBOOT.BIN, stop, pad input,
+  present on the CoreWindow). Both sides use UCRT.
+- **Display:** while a PS3 game runs, the app releases its own swapchain and
+  RPCS3 (Dozen) presents on the same CoreWindow; it is recreated on exit.
+- **Memory:** RPCS3 shares the app's 5 GB Game-mode budget; heavy titles that
+  already exceed 5 GB in rpcs3-xbox will not run.
+- **Firmware:** the user installs their own `PS3UPDAT.PUP` (dashboard
+  upload); nothing from Sony is shipped.
+
+### Build steps (in progress)
+
+1. LLVM (X86, static) with `uwp/toolchain/build-llvm.sh` → `~/.cache/tiramisu/rpcs3/llvm-install`
+2. FFmpeg n8.1 with `uwp/toolchain/build-ffmpeg.sh`
+3. RPCS3 core as `librpcs3core.dll` (new CMake target beside `rpcs3_uwp`)
+4. Mesa Dozen (`vulkan_dzn.dll`) + Microsoft's `dxil.dll`
+5. Package the DLLs with the app; switch `emulator_core_for("ps3")` to built in
+
 ## What the RPCS3 source looks like (surveyed at upstream HEAD)
 
 | Area | Finding | Consequence for Xbox |
