@@ -107,6 +107,19 @@ inline game_version parse_game_version(const std::string& name) {
   // "Title Steam beta legacy" once the folder name lost its brackets.
   {
     const std::string low = detail::lower(name);
+    // "Title (Steam build 1234567890)": an older build pinned by manifest
+    const auto bat = low.rfind("steam build ");
+    if (bat != std::string::npos && bat > 0) {
+      std::string id = name.substr(bat + 12);
+      while (!id.empty() && (id.back() == ')' || id.back() == ']' || id.back() == ' ')) id.pop_back();
+      const std::string base = detail::trim_tail(name.substr(0, bat));
+      if (!id.empty() && !base.empty() && id.find(' ') == std::string::npos) {
+        v.base = base;
+        v.tag = "Build " + id;
+        v.age = 1;
+        return v;
+      }
+    }
     const auto at = low.rfind("steam beta ");
     if (at != std::string::npos && at > 0) {
       std::string br = name.substr(at + 11);

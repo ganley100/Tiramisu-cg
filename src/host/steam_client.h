@@ -72,6 +72,12 @@ bool steam_client_cancel_download(uint32_t app_id);
 // Ask Steam which betas a game has (signs in, reads its app info, downloads
 // nothing). The result lands in steam_library_item::betas.
 bool steam_client_fetch_betas(uint32_t app_id);
+// Install an older build of an owned game: depot / manifest id pairs (from
+// SteamDB's depot "Manifests" page), e.g. "962731:7123451234512345123".
+// Downloads exactly those depots at those manifests, into its own folder
+// ("Title (Steam build <manifest>)"), beside the current release.
+bool steam_client_download_build(uint32_t app_id, const std::string& depot_manifest_pairs,
+                                 std::function<void()> on_complete = nullptr);
 
 // Snapshot current account + library items for UI/main loop (thread-safe).
 steam_account_snapshot steam_client_account();

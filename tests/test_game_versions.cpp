@@ -45,6 +45,8 @@ int main() {
            "Beta: legacy", 1), "a Steam beta installed by the app");
   CHECK(is("FlatOut Ultimate Carnage Steam beta legacy", "FlatOut Ultimate Carnage",
            "Beta: legacy", 1), "the same folder after bracket removal");
+  CHECK(is("Skater XL (Steam build 7123451234512345123)", "Skater XL", "Build 7123451234512345123", 1),
+        "an old Steam build pinned by manifest");
   CHECK(is("Some Game [Beta]", "Some Game", "Beta", 1), "[Beta]");
   CHECK(is("Alpha Protocol", "Alpha Protocol", "", 0), "a title starting with Alpha is not a tag");
   CHECK(is("Beta", "Beta", "", 0), "a title that is only a tag word stays a title");

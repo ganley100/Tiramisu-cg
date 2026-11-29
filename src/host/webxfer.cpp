@@ -2475,6 +2475,30 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
     respond(s, "200 OK", "application/json", out);
     return false;
   }
+  // /api/steam/build/<appid>/<depot>-<manifest>[-<depot>-<manifest>...]
+  if (strcmp(method, "POST") == 0 && url_path.rfind("/api/steam/build/", 0) == 0) {
+    const std::string rest = url_path.substr(17);
+    const size_t slash = rest.find('/');
+    uint32_t appid = 0;
+    bool ok = slash != std::string::npos && slash > 0 && slash <= 10;
+    for (size_t i = 0; ok && i < slash; ++i) {
+      if (rest[i] < '0' || rest[i] > '9') ok = false;
+      else appid = appid * 10 + (uint32_t)(rest[i] - '0');
+    }
+    const std::string pairs = ok ? rest.substr(slash + 1) : std::string();
+    for (char c : pairs)
+      if (!((c >= '0' && c <= '9') || c == '-')) ok = false;
+    const bool accepted = ok && appid &&
+        steam_client_download_build(appid, pairs, []() {
+          std::lock_guard<std::mutex> lock(g_mu);
+          g.rescan_requested = true;
+          g.rescan_game.clear();
+        });
+    respond(s, accepted ? "202 Accepted" : "409 Conflict", "text/plain",
+            accepted ? "Old build install requested - it becomes its own game"
+                     : "Could not queue the old build (signed in? ids right? already downloading?)");
+    return false;
+  }
   if (strcmp(method, "POST") == 0 &&
       (url_path.rfind("/api/steam/download/", 0) == 0 ||
        url_path.rfind("/api/steam/cancel/", 0) == 0)) {
