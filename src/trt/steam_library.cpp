@@ -305,14 +305,20 @@ bool config_allows(std::string list, const char* desired) {
   return ("," + list + ",").find(std::string(",") + desired + ",") != std::string::npos;
 }
 
-trt_steam_depot public_depot(const vdf_node& node) {
+// A depot's manifest on `branch` ("public" = the current release). A beta
+// branch only lists the depots it changes; every other depot keeps its public
+// manifest, exactly as the Steam client resolves it.
+trt_steam_depot public_depot(const vdf_node& node, const std::string& branch = "public") {
   trt_steam_depot depot{};
   depot.id = decimal<uint32_t>(node.key);
   depot.source_app = decimal<uint32_t>(value(child(&node, "depotfromapp")));
   const vdf_node* config = child(&node, "config");
   depot.optional_dlc = decimal<uint32_t>(value(child(&node, "dlcappid"))) != 0 ||
                        decimal<uint32_t>(value(child(config, "dlcappid"))) != 0;
-  const vdf_node* pub = child(child(&node, "manifests"), "public");
+  const vdf_node* manifests = child(&node, "manifests");
+  const vdf_node* pub = nullptr;
+  if (!branch.empty() && branch != "public") pub = child(manifests, branch.c_str());
+  if (!pub) pub = child(manifests, "public");
   depot.manifest = decimal<uint64_t>(value(pub));
   if (depot.manifest == 0) depot.manifest = decimal<uint64_t>(value(child(pub, "gid")));
   depot.size = decimal<uint64_t>(value(child(pub, "size")));
@@ -333,7 +339,8 @@ bool looks_like_path(const std::string& s) {
 
 // ---------------------------------------------------------------------------
 
-bool trt_steam_parse_app_content(const std::string& text, trt_steam_app_content* out) {
+bool trt_steam_parse_app_content(const std::string& text, trt_steam_app_content* out,
+                                 const std::string& branch) {
   if (!out) return false;
   *out = {};
   std::vector<vdf_node> roots;
@@ -352,7 +359,7 @@ bool trt_steam_parse_app_content(const std::string& text, trt_steam_app_content*
   bool has_32 = false;
   bool has_64 = false;
   for (const auto& node : depots->kids) {
-    const auto depot = public_depot(node);
+    const auto depot = public_depot(node, branch);
     if (depot.id < 10 || depot.id == 228980 || depot.id == 228990 ||
         (!depot.manifest && !depot.source_app)) continue;
     const auto* config = child(&node, "config");
@@ -408,14 +415,33 @@ bool trt_steam_parse_app_content(const std::string& text, trt_steam_app_content*
 }
 
 bool trt_steam_find_public_depot(const std::string& text, uint32_t depot_id,
-                                trt_steam_depot* out) {
+                                trt_steam_depot* out, const std::string& branch) {
   if (!out) return false;
   std::vector<vdf_node> roots;
   if (!app_nodes(text, &roots)) return false;
   const auto* node = child(find_root(roots, "depots"), std::to_string(depot_id).c_str());
   if (!node) return false;
-  *out = public_depot(*node);
+  *out = public_depot(*node, branch);
   return out->manifest || out->source_app;
+}
+
+bool trt_steam_list_branches(const std::string& text, std::vector<trt_steam_branch>* out) {
+  if (!out) return false;
+  out->clear();
+  std::vector<vdf_node> roots;
+  if (!app_nodes(text, &roots)) return false;
+  const vdf_node* branches = child(find_root(roots, "depots"), "branches");
+  if (!branches) return false;
+  for (const auto& b : branches->kids) {
+    trt_steam_branch br;
+    br.name = b.key;
+    br.description = value(child(&b, "description"));
+    br.build_id = decimal<uint32_t>(value(child(&b, "buildid")));
+    br.time_updated = decimal<uint64_t>(value(child(&b, "timeupdated")));
+    br.password_required = decimal<uint32_t>(value(child(&b, "pwdrequired"))) != 0;
+    if (!br.name.empty()) out->push_back(std::move(br));
+  }
+  return !out->empty();
 }
 
 bool trt_steam_normalize_content_path(const std::string& path, std::string* out) {

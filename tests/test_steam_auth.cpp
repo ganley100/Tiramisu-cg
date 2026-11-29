@@ -218,6 +218,33 @@ int main() {
               shared.manifest == 33,
           "shared depot looks up its public manifest from the source app");
 
+    // Steam betas: a branch overrides only the depots it lists
+    const std::string beta_vdf = std::string("\x01\0", 2) + R"vdf(
+      "1000" {
+        "depots" {
+          "1001" { "manifests" { "public" { "gid" "11" } "legacy" { "gid" "511" } } }
+          "1002" { "config" { "oslist" "windows" } "manifests" { "public" { "gid" "22" } } }
+          "branches" {
+            "public" { "buildid" "900" "timeupdated" "1700000000" }
+            "legacy" { "buildid" "100" "description" "Original 2008 release" }
+            "internal" { "buildid" "950" "pwdrequired" "1" }
+          }
+        }
+      })vdf";
+    trt_steam_app_content beta;
+    CHECK(trt_steam_parse_app_content(beta_vdf, &beta, "legacy") && beta.depots.size() == 2 &&
+              beta.depots[0].manifest == 511 && beta.depots[1].manifest == 22,
+          "a beta takes its own manifest and keeps public ones for depots it does not change");
+    trt_steam_app_content pub;
+    CHECK(trt_steam_parse_app_content(beta_vdf, &pub) && pub.depots[0].manifest == 11,
+          "the public branch is unchanged");
+    std::vector<trt_steam_branch> branches;
+    CHECK(trt_steam_list_branches(beta_vdf, &branches) && branches.size() == 3 &&
+              branches[1].name == "legacy" && branches[1].build_id == 100 &&
+              branches[1].description == "Original 2008 release" &&
+              branches[2].password_required && !branches[1].password_required,
+          "betas are listed with build ids, descriptions and password flags");
+
     trt_steam_depot_layout layout;
     CHECK(trt_steam_add_depot_path(layout, "Content\\Assets.pak", {0, 0, false}) &&
               trt_steam_add_depot_path(layout, "Bin\\Game.exe", {1, 0, false}) &&

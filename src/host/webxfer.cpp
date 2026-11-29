@@ -2404,7 +2404,22 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
       (url_path.rfind("/api/steam/download/", 0) == 0 ||
        url_path.rfind("/api/steam/cancel/", 0) == 0)) {
     const bool cancel = url_path.rfind("/api/steam/cancel/", 0) == 0;
-    const std::string id = url_path.substr(cancel ? 18 : 20);
+    std::string id = url_path.substr(cancel ? 18 : 20);
+    // /api/steam/download/<appid>/<beta>: a Steam beta, installed as its own game
+    std::string branch;
+    if (!cancel) {
+      const size_t slash = id.find('/');
+      if (slash != std::string::npos) {
+        branch = id.substr(slash + 1);
+        id = id.substr(0, slash);
+        if (branch.empty() || branch.size() > 64 ||
+            branch.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.") !=
+                std::string::npos) {
+          respond(s, "400 Bad Request", "text/plain", "Invalid Steam beta name");
+          return false;
+        }
+      }
+    }
     uint64_t value = 0;
     if (id.empty() || id.size() > 10) {
       respond(s, "400 Bad Request", "text/plain", "Invalid Steam App ID");
@@ -2427,10 +2442,13 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
             std::lock_guard<std::mutex> lock(g_mu);
             g.rescan_requested = true;
             g.rescan_game.clear();
-          });
-    respond(s, accepted ? "202 Accepted" : "409 Conflict", "text/plain",
-            accepted ? (cancel ? "Cancellation requested" : "Install requested")
-                     : (cancel ? "No cancellable download" : "Could not queue install"));
+          }, branch);
+    const std::string msg =
+        accepted ? (cancel ? std::string("Cancellation requested")
+                           : branch.empty() ? std::string("Install requested")
+                                            : "Beta " + branch + " install requested - it becomes its own game")
+                 : std::string(cancel ? "No cancellable download" : "Could not queue install");
+    respond(s, accepted ? "202 Accepted" : "409 Conflict", "text/plain", msg.c_str());
     return false;
   }
 #endif

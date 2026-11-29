@@ -103,6 +103,24 @@ inline std::string trim_tail(std::string s) {
 inline game_version parse_game_version(const std::string& name) {
   game_version v;
   v.base = name;
+  // A Steam beta installed by the app: "Title (Steam beta legacy)", or
+  // "Title Steam beta legacy" once the folder name lost its brackets.
+  {
+    const std::string low = detail::lower(name);
+    const auto at = low.rfind("steam beta ");
+    if (at != std::string::npos && at > 0) {
+      std::string br = name.substr(at + 11);
+      while (!br.empty() && (br.back() == ')' || br.back() == ']' || br.back() == ' '))
+        br.pop_back();
+      const std::string base = detail::trim_tail(name.substr(0, at));
+      if (!br.empty() && !base.empty() && br.find(' ') == std::string::npos) {
+        v.base = base;
+        v.tag = "Beta: " + br;
+        v.age = 1;
+        return v;
+      }
+    }
+  }
   int n = 0;
   const detail::tag_rule* rules = detail::tag_rules(&n);
   // Map positions of the original name to its word string so the base keeps

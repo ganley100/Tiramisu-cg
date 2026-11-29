@@ -72,12 +72,26 @@ struct trt_steam_app_content {
 
 // Parse the public Windows content in a Steam PICS response. Selects the
 // default launch entry, neutral and English files, and the applicable PC arch.
-bool trt_steam_parse_app_content(const std::string& text, trt_steam_app_content* out);
+// `branch` selects a Steam beta ("public" = the current release); depots the
+// beta does not change keep their public manifest.
+bool trt_steam_parse_app_content(const std::string& text, trt_steam_app_content* out,
+                                 const std::string& branch = "public");
 
 // Look up one depot's public manifest in its source app, without applying
 // the source app's platform or language selection to the requesting app.
 bool trt_steam_find_public_depot(const std::string& text, uint32_t depot_id,
-                                trt_steam_depot* out);
+                                trt_steam_depot* out, const std::string& branch = "public");
+
+// Steam betas ("depots" -> "branches"): the public branch plus any betas the
+// developer published (e.g. "legacy"). Password betas are flagged.
+struct trt_steam_branch {
+  std::string name;
+  std::string description;
+  uint32_t build_id = 0;
+  uint64_t time_updated = 0;
+  bool password_required = false;
+};
+bool trt_steam_list_branches(const std::string& text, std::vector<trt_steam_branch>* out);
 
 // Convert a depot path to a relative Windows path with canonical separators.
 bool trt_steam_normalize_content_path(const std::string& path, std::string* out);

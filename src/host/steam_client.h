@@ -58,8 +58,11 @@ void steam_client_rescan_local();
 
 // Download and install an owned Steam game natively onto the console.
 // Fails visibly with status_text if signed out, unowned, or unsupported codec.
+// `branch` installs a Steam beta (Properties -> Betas name, e.g. "legacy") as
+// its own game beside the current release; "" / "public" = current release.
 bool steam_client_download_app(uint32_t app_id,
-                               std::function<void()> on_complete = nullptr);
+                               std::function<void()> on_complete = nullptr,
+                               const std::string& branch = "");
 bool steam_client_cancel_download(uint32_t app_id);
 
 // Snapshot current account + library items for UI/main loop (thread-safe).

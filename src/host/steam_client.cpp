@@ -53,6 +53,7 @@ uint64_t g_account_generation = 0;  // guarded by g_mu
 struct steam_download_job {
   uint32_t app_id;
   std::function<void()> complete;
+  std::string branch;  // Steam beta; "" = the current (public) release
 };
 std::deque<steam_download_job> g_download_queue;
 uint32_t g_active_download = 0;  // guarded by g_mu
@@ -1309,6 +1310,11 @@ void scan_installed_into_items(const std::string& games_dir,
       const std::string dir = games_dir + "\\" + fd.cFileName;
       auto install = inspect_steam_install(dir);
       if (!install.app_id) continue;
+      // A Steam beta install is its own game; the Steam item tracks the
+      // current release only.
+      if (GetFileAttributesA((dir + "\\.tiramisu\\steam_branch.txt").c_str()) !=
+          INVALID_FILE_ATTRIBUTES)
+        continue;
       auto found = local_dirs.find(install.app_id);
       if (found != local_dirs.end()) {
         const bool ready = install.state == steam_install_state::ready;
@@ -1898,7 +1904,8 @@ void steam_client_begin_qr(std::function<void()> on_library_updated) {
   }).detach();
 }
 
-static void start_steam_download(uint32_t app_id, std::function<void()> on_complete);
+static void start_steam_download(uint32_t app_id, std::function<void()> on_complete,
+                                 std::string branch);
 
 static void start_next_steam_download() {
   steam_download_job job{};
@@ -1911,7 +1918,7 @@ static void start_next_steam_download() {
     g_cancel_download = false;
     g_install_committed = false;
   }
-  start_steam_download(job.app_id, std::move(job.complete));
+  start_steam_download(job.app_id, std::move(job.complete), std::move(job.branch));
 }
 
 static bool steam_download_cancelled() {
@@ -1929,7 +1936,14 @@ static void finish_steam_download() {
   start_next_steam_download();
 }
 
-bool steam_client_download_app(uint32_t app_id, std::function<void()> on_complete) {
+bool steam_client_download_app(uint32_t app_id, std::function<void()> on_complete,
+                               const std::string& branch_in) {
+  // "public" is the current release; anything else is a beta installed as
+  // its own game beside it.
+  std::string branch = branch_in == "public" ? std::string() : branch_in;
+  for (char c : branch)
+    if (!(isalnum((unsigned char)c) || c == '_' || c == '-' || c == '.')) return false;
+  if (branch.size() > 64) return false;
   {
     std::lock_guard<std::mutex> lock(g_mu);
     if (!app_id || !g_acct.signed_in || g_refresh_token.empty()) return false;
@@ -1938,9 +1952,11 @@ bool steam_client_download_app(uint32_t app_id, std::function<void()> on_complet
       return true;  // repeat requests are idempotent
     const auto item = std::find_if(g_items.begin(), g_items.end(),
         [app_id](const auto& entry) { return entry.app_id == app_id; });
-    if (item == g_items.end() || item->installed ||
+    // A beta may be installed while the current release is (that is the
+    // point); the current release itself installs once.
+    if (item == g_items.end() || (item->installed && branch.empty()) ||
         g_download_queue.size() >= k_max_queued_downloads) return false;
-    g_download_queue.push_back({app_id, std::move(on_complete)});
+    g_download_queue.push_back({app_id, std::move(on_complete), branch});
   }
   start_next_steam_download();
   return true;
@@ -1961,8 +1977,10 @@ bool steam_client_cancel_download(uint32_t app_id) {
   return true;
 }
 
-static void start_steam_download(uint32_t app_id, std::function<void()> on_complete) {
-  auto set_item_state = [app_id](bool downloading, float pct,
+static void start_steam_download(uint32_t app_id, std::function<void()> on_complete,
+                                 std::string branch) {
+  const bool is_beta = !branch.empty();
+  auto set_item_state = [app_id, is_beta](bool downloading, float pct,
                                  const std::string& st, bool installed = false,
                                  const std::string& idir = "") {
     std::lock_guard<std::mutex> lk(g_mu);
@@ -1971,7 +1989,9 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
         it.downloading = downloading;
         it.download_pct = pct;
         it.status_text = st;
-        if (installed) {
+        // A beta is its own game; the Steam item keeps pointing at the
+        // current release.
+        if (installed && !is_beta) {
           it.installed = true;
           if (!idir.empty()) it.install_dir = idir;
         }
@@ -2160,8 +2180,28 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
 
       std::unordered_map<uint32_t, std::string> appinfo;
       appinfo.emplace(app_id, fetch_appinfo(app_id));
+      if (is_beta) {
+        std::vector<trt_steam_branch> branches;
+        trt_steam_list_branches(appinfo.at(app_id), &branches);
+        const auto br = std::find_if(branches.begin(), branches.end(),
+            [&](const trt_steam_branch& b) { return b.name == branch; });
+        if (br == branches.end()) {
+          std::string avail;
+          for (const auto& b : branches)
+            if (b.name != "public" && !b.password_required)
+              avail += (avail.empty() ? "" : ", ") + b.name;
+          return fail("Steam beta \"" + branch + "\" not found" +
+                      (avail.empty() ? std::string(" - this game has no public betas")
+                                     : " - available betas: " + avail));
+        }
+        if (br->password_required)
+          return fail("Steam beta \"" + branch + "\" needs a beta password (not supported yet)");
+        log_line(("steam_dl[" + std::to_string(app_id) + "]: beta " + branch + " build " +
+                  std::to_string(br->build_id)).c_str());
+      }
       trt_steam_app_content content;
-      if (!trt_steam_parse_app_content(appinfo.at(app_id), &content))
+      if (!trt_steam_parse_app_content(appinfo.at(app_id), &content,
+                                       is_beta ? branch : std::string("public")))
         return fail("no supported public Windows depots found in Steam appinfo");
       const auto& main_exe_rel = content.executable;
 
@@ -2276,7 +2316,8 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
           if (cached == appinfo.end())
             cached = appinfo.emplace(source, fetch_appinfo(source)).first;
           trt_steam_depot resolved;
-          if (!trt_steam_find_public_depot(cached->second, depot_id, &resolved))
+          if (!trt_steam_find_public_depot(cached->second, depot_id, &resolved,
+                                           is_beta ? branch : std::string("public")))
             return fail_depot("shared depot public manifest not found");
           depot.manifest = resolved.manifest;
           depot.size = resolved.size;
@@ -2293,6 +2334,7 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
           mreq.write_uint32(1, manifest_app);
           mreq.write_uint32(2, depot_id);
           mreq.write_uint64(3, manifest_id);
+          if (is_beta) mreq.write_string(4, branch);  // app_branch
           // Public branch is represented by omitting app_branch; SteamKit
           // explicitly clears "public" because the CM expects it absent.
           std::vector<uint8_t> mresp;
@@ -2418,7 +2460,10 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
       if (!total_bytes) return fail("the combined depots contain no game files");
 
       if (steam_download_cancelled()) return fail("Download cancelled");
-      std::string install_dir = games_dir + "\\" + sanitize_dirname(title);
+      // A beta gets its own folder ("Title (Steam beta legacy)"): its own
+      // Library tile, never written over the current release.
+      std::string install_dir = games_dir + "\\" + sanitize_dirname(
+          is_beta ? title + " (Steam beta " + branch + ")" : title);
       auto can_install_at = [app_id](const std::string& dir) {
         if (GetFileAttributesA(dir.c_str()) == INVALID_FILE_ATTRIBUTES) return true;
         uint32_t existing_id = 0;
@@ -2546,6 +2591,10 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
       // Synthesize before publishing the Steam install to the library.
       set_item_state(true, 0.98f,
                      "synthesizing Xbox engine profile for " + title + "…");
+      if (is_beta) {
+        std::ofstream bf(install_dir + "\\.tiramisu\\steam_branch.txt", std::ios::trunc);
+        bf << branch << '\n';
+      }
       std::ofstream appid_file(install_dir + "\\steam_appid.txt", std::ios::trunc);
       appid_file << app_id << '\n';
       appid_file.close();
@@ -2591,7 +2640,8 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
         g_install_committed = committed;
       }
       if (!committed) return fail("could not finalize the Steam install");
-      set_item_state(false, 1.0f, "Ready to Play", true, install_dir);
+      set_item_state(false, 1.0f, is_beta ? "Beta " + branch + " ready to play" : "Ready to Play",
+                     true, install_dir);
       if (on_complete) {
         try { on_complete(); } catch (...) { log_line("steam: library refresh callback failed"); }
       }

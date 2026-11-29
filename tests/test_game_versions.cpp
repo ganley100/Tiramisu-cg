@@ -41,6 +41,10 @@ int main() {
         "GFWL release is its own version");
   CHECK(is("FlatOut Ultimate Carnage (Games for Windows Live)", "FlatOut Ultimate Carnage",
            "GFWL", 1), "(Games for Windows Live)");
+  CHECK(is("FlatOut Ultimate Carnage (Steam beta legacy)", "FlatOut Ultimate Carnage",
+           "Beta: legacy", 1), "a Steam beta installed by the app");
+  CHECK(is("FlatOut Ultimate Carnage Steam beta legacy", "FlatOut Ultimate Carnage",
+           "Beta: legacy", 1), "the same folder after bracket removal");
   CHECK(is("Some Game [Beta]", "Some Game", "Beta", 1), "[Beta]");
   CHECK(is("Alpha Protocol", "Alpha Protocol", "", 0), "a title starting with Alpha is not a tag");
   CHECK(is("Beta", "Beta", "", 0), "a title that is only a tag word stays a title");
