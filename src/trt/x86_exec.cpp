@@ -3822,7 +3822,13 @@ void x86_cpu_init(x86_context* ctx) {
     ctx->regs.fs_base = 0x7FFDE000; // TEB base
     ctx->regs.gs = 0x00;
     ctx->regs.ss = 0x23;
-    ctx->insn_limit = 100000000; // 100M instructions max
+    // 100M instructions: a backstop for tests and probes. The host lifts it
+    // for a real game launch; TRT_X86_INSN_LIMIT overrides it here.
+    ctx->insn_limit = 100000000;
+    if (const char* lim = getenv("TRT_X86_INSN_LIMIT")) {
+        unsigned long long v = strtoull(lim, nullptr, 10);
+        if (v) ctx->insn_limit = v;
+    }
     ctx->running = 0;
 
     // ---- TEB + TLS array - Making FS:[...] accesses valid memory ----
@@ -4009,9 +4015,45 @@ int x86_run_pe32(x86_context* ctx, void* image_base, size_t image_size,
         }
     }
 
+    // DLLs first: TLS callbacks and DllMain(DLL_PROCESS_ATTACH) of every PE32
+    // DLL the loader deferred to this engine, dependencies first (the 32-bit
+    // runtime - Wine msvcrt - must initialize before the game calls it).
+    {
+        trt_image* dlls[128];
+        int run_entry[128];
+        const int n = trt_images_take_pe32_pending(dlls, run_entry, 128);
+        for (int i = 0; i < n; ++i) {
+            const trt_image* dll = dlls[i];
+            if (!dll || !dll->is_pe32) continue;
+            const uint32_t hinst = dll->guest_base;
+            auto call = [&](uint32_t va) -> int {
+                ctx->regs.esp = stack_top - 16;
+                ctx->regs.ebp = ctx->regs.esp;
+                x86_mem_write32(ctx, stack_top - 16, ctx->seh_sentinel);
+                x86_mem_write32(ctx, stack_top - 12, hinst);
+                x86_mem_write32(ctx, stack_top - 8, 1);  // DLL_PROCESS_ATTACH
+                x86_mem_write32(ctx, stack_top - 4, 0);
+                ctx->regs.eip = va;
+                ctx->running = 1;
+                return x86_run(ctx);
+            };
+            for (int t = 0; t < dll->tls_callback_count; ++t)
+                call(hinst + (uint32_t)dll->tls_callback_rvas[t]);
+            if (run_entry[i] && dll->entry_rva) {
+                const int rc = call(hinst + dll->entry_rva);
+                char line[200];
+                snprintf(line, sizeof(line), "x86: DllMain(PROCESS_ATTACH) image@%08X rc=%d eax=%u",
+                         hinst, rc, ctx->regs.eax);
+                if (ctx->log) ctx->log(line);
+                if (rc != X86_EXEC_OK) return rc;
+            }
+        }
+    }
+
     ctx->regs.esp = stack_top - 4;
     ctx->regs.ebp = ctx->regs.esp;
     x86_mem_write32(ctx, ctx->regs.esp, ctx->seh_sentinel);
     ctx->regs.eip = guest_base + entry_rva;
+    ctx->running = 1;
     return x86_run(ctx);
 }

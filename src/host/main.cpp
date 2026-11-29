@@ -2156,6 +2156,9 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
     longan::log_line(line);
     x86_context xctx = {};
     x86_cpu_init(&xctx);
+    // A game runs until it exits: the engine's 100M-instruction default is a
+    // test backstop (a few seconds of play) and stopped every 32-bit game.
+    xctx.insn_limit = ~0ull;
     xctx.log = [](const char* s) { longan::log_line(s); };
     checkpoint_phase(longan::launch_phase::x86_execution);
     int rc = x86_run_pe32(&xctx, img->base, img->size_of_image,

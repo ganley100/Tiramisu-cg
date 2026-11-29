@@ -1665,8 +1665,27 @@ static const x86_sdk_abi k_x86_sdk_abi[] = {
 
 // Stack slots (4-byte arguments) of a Windows API, or -1 when it is not a
 // __stdcall function the SDK declares.
+static int x86_sdk_arg_slots_exact(const char* symbol);
 extern "C" int x86_sdk_arg_slots(const char* symbol) {
     if (!symbol || !symbol[0]) return -1;
+    int r = x86_sdk_arg_slots_exact(symbol);
+    if (r >= 0) return r;
+    // The SDK declares a few A exports without the suffix
+    // (GetEnvironmentStrings is GetEnvironmentStringsA), and vice versa.
+    char alt[160];
+    const size_t len = strlen(symbol);
+    if (len + 2 >= sizeof(alt)) return -1;
+    memcpy(alt, symbol, len + 1);
+    if (symbol[len - 1] == 'A') {
+        alt[len - 1] = 0;
+        r = x86_sdk_arg_slots_exact(alt);
+    } else if (symbol[len - 1] != 'W') {
+        alt[len] = 'A'; alt[len + 1] = 0;
+        r = x86_sdk_arg_slots_exact(alt);
+    }
+    return r;
+}
+static int x86_sdk_arg_slots_exact(const char* symbol) {
     size_t lo = 0, hi = sizeof(k_x86_sdk_abi) / sizeof(k_x86_sdk_abi[0]);
     while (lo < hi) {
         const size_t mid = (lo + hi) / 2;
@@ -2379,6 +2398,120 @@ extern "C" uint32_t x86_dispatch_import(x86_context* ctx, int trap_index,
     }
 
     uint32_t result = 0;
+    // ntdll's x86 compiler helpers and Wine's debug channel exports (the
+    // 32-bit runtime DLLs are Wine's): register/stack conventions a 64-bit
+    // bridge cannot express.
+    if (mod_eq(module, "ntdll") && symbol) {
+        const uint32_t esp0 = ctx->regs.esp;  // -> return address
+        auto u64a = [&](int i) { return (uint64_t)args[i] | ((uint64_t)args[i + 1] << 32); };
+        auto ret64 = [&](uint64_t v) { ctx->regs.edx = (uint32_t)(v >> 32); return (uint32_t)v; };
+        bool hit = true;
+        int n = 0, cd = 1;
+        uint32_t r = 0;
+        if (sym_eq(symbol, "_chkstk") || sym_eq(symbol, "_alloca_probe")) {
+            // EAX = bytes: on return ESP is EAX lower than before the call
+            const uint32_t ret = x86_mem_read32(ctx, esp0);
+            const uint32_t new_esp = esp0 + 4 - ctx->regs.eax;
+            for (uint32_t p = new_esp & ~0xFFFu; p < esp0; p += 0x1000) x86_mem_read8(ctx, p);
+            x86_mem_write32(ctx, new_esp - 4, ret);
+            ctx->regs.esp = new_esp - 4;  // the dispatcher pops the return address
+            r = ctx->regs.eax;
+        } else if (sym_eq(symbol, "_allmul")) { r = ret64(u64a(0) * u64a(2)); n = 4; cd = 0; }
+        else if (sym_eq(symbol, "_alldiv")) {
+            const int64_t d = (int64_t)u64a(2);
+            r = ret64(d ? (uint64_t)((int64_t)u64a(0) / d) : 0); n = 4; cd = 0;
+        } else if (sym_eq(symbol, "_aulldiv")) {
+            const uint64_t d = u64a(2);
+            r = ret64(d ? u64a(0) / d : 0); n = 4; cd = 0;
+        } else if (sym_eq(symbol, "_allrem")) {
+            const int64_t d = (int64_t)u64a(2);
+            r = ret64(d ? (uint64_t)((int64_t)u64a(0) % d) : 0); n = 4; cd = 0;
+        } else if (sym_eq(symbol, "_aullrem")) {
+            const uint64_t d = u64a(2);
+            r = ret64(d ? u64a(0) % d : 0); n = 4; cd = 0;
+        } else if (sym_eq(symbol, "_alldvrm") || sym_eq(symbol, "_aulldvrm")) {
+            // quotient in EDX:EAX, remainder in EBX:ECX
+            uint64_t q = 0, m = 0;
+            if (sym_eq(symbol, "_alldvrm")) {
+                const int64_t d = (int64_t)u64a(2);
+                if (d) { q = (uint64_t)((int64_t)u64a(0) / d); m = (uint64_t)((int64_t)u64a(0) % d); }
+            } else if (u64a(2)) {
+                q = u64a(0) / u64a(2); m = u64a(0) % u64a(2);
+            }
+            ctx->regs.ecx = (uint32_t)m;
+            ctx->regs.ebx = (uint32_t)(m >> 32);
+            r = ret64(q); n = 4; cd = 0;
+        } else if (sym_eq(symbol, "_allshl") || sym_eq(symbol, "_allshr") ||
+                   sym_eq(symbol, "_aullshr")) {
+            // EDX:EAX shifted by CL
+            const uint64_t v = (uint64_t)ctx->regs.eax | ((uint64_t)ctx->regs.edx << 32);
+            const unsigned c = ctx->regs.ecx & 0xFF;
+            uint64_t o;
+            if (sym_eq(symbol, "_allshl")) o = c >= 64 ? 0 : v << c;
+            else if (sym_eq(symbol, "_aullshr")) o = c >= 64 ? 0 : v >> c;
+            else o = (uint64_t)(c >= 64 ? ((int64_t)v < 0 ? -1 : 0) : (int64_t)v >> c);
+            r = ret64(o);
+        } else if (sym_eq(symbol, "LdrAddRefDll")) {
+            r = 0; n = 2; cd = 0;  // STATUS_SUCCESS: modules are never unloaded
+        } else if (sym_eq(symbol, "RtlInitializeBitMap")) {
+            // x86 RTL_BITMAP { ULONG SizeOfBitMap; ULONG* Buffer; }
+            x86_mem_write32(ctx, args[0], args[2]);
+            x86_mem_write32(ctx, args[0] + 4, args[1]);
+            n = 3; cd = 0;
+        } else if (sym_eq(symbol, "RtlSetBits") || sym_eq(symbol, "RtlClearBits") ||
+                   sym_eq(symbol, "RtlAreBitsSet") || sym_eq(symbol, "RtlAreBitsClear")) {
+            const uint32_t size = x86_mem_read32(ctx, args[0]);
+            const uint32_t buf = x86_mem_read32(ctx, args[0] + 4);
+            const uint32_t start = args[1], count = args[2];
+            const bool set = sym_eq(symbol, "RtlSetBits"), clr = sym_eq(symbol, "RtlClearBits");
+            const bool want_set = sym_eq(symbol, "RtlAreBitsSet");
+            bool all = count > 0 && start + count <= size && start + count >= start;
+            for (uint32_t b = start; all && b < start + count; ++b) {
+                const uint32_t va = buf + b / 8;
+                uint8_t v = x86_mem_read8(ctx, va);
+                const uint8_t bit = (uint8_t)(1u << (b % 8));
+                if (set) v |= bit;
+                else if (clr) v &= (uint8_t)~bit;
+                else if (((v & bit) != 0) != want_set) all = false;
+                if (set || clr) x86_mem_write8(ctx, va, v);
+            }
+            r = (set || clr) ? 0 : (all ? 1 : 0);
+            n = 3; cd = 0;
+        } else if (sym_eq(symbol, "RtlTimeToSecondsSince1970")) {
+            // (const LARGE_INTEGER* time, ULONG* seconds) -> BOOLEAN
+            const uint64_t t = (uint64_t)x86_mem_read32(ctx, args[0]) |
+                               ((uint64_t)x86_mem_read32(ctx, args[0] + 4) << 32);
+            const uint64_t secs = t / 10000000ull - 11644473600ull;
+            r = secs <= 0xFFFFFFFFull ? 1 : 0;
+            if (r) x86_mem_write32(ctx, args[1], (uint32_t)secs);
+            n = 2; cd = 0;
+        } else if (sym_eq(symbol, "RtlUnwind")) {
+            // (TargetFrame, TargetIp, ExceptionRecord, ReturnValue): unlink the
+            // FS:[0] handlers above the target frame
+            if (ctx->regs.fs_base) {
+                uint32_t rec = x86_mem_read32(ctx, ctx->regs.fs_base);
+                for (int i = 0; i < 64 && rec && rec != 0xFFFFFFFFu && rec != args[0]; ++i)
+                    rec = x86_mem_read32(ctx, rec);
+                x86_mem_write32(ctx, ctx->regs.fs_base, args[0] ? args[0] : rec);
+            }
+            r = args[3]; n = 4; cd = 0;
+        } else if (sym_eq(symbol, "__wine_dbg_get_channel_flags")) {
+            r = 0;  // every debug channel off
+        } else if (sym_eq(symbol, "__wine_dbg_header")) {
+            r = (uint32_t)-1;  // "do not print"
+        } else if (sym_eq(symbol, "__wine_dbg_output")) {
+            r = 0;
+        } else if (sym_eq(symbol, "__wine_dbg_strdup")) {
+            r = args[0];
+        } else {
+            hit = false;
+        }
+        if (hit) {
+            *out_nargs = n;
+            *out_cdecl = cd;
+            return r;
+        }
+    }
     // 32-bit window layer (x86_user32.cpp): x86 WNDCLASS / MSG layouts and
     // guest window procedures. Stack size comes from the SDK table above.
     if (!cdecl_call && x86_user32_special(ctx, module, symbol, args, &result)) {

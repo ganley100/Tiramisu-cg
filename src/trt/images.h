@@ -51,6 +51,9 @@ trt_image* trt_images_first(void);                  // the main guest image
 // list: K32EnumProcessModules / EnumProcesses / MiniDumpWriteDump module
 // table all read from here) ----
 int trt_images_count(void);
+// PE32 DLLs whose TLS callbacks / DllMain wait for the x86 engine (attach
+// order); returns how many were taken (and clears the list).
+int trt_images_take_pe32_pending(trt_image** out, int* run_entry, int cap);
 trt_image* trt_images_nth(int idx);
 const char* trt_images_nth_name(int idx);   // "engine.dll"
 const char* trt_images_nth_path(int idx);   // host path it was loaded from

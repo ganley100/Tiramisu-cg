@@ -61,6 +61,9 @@ char g_search_dir[512] = "";
 // tools/build-x86-runtime.sh and shipped in the package). Set only while a
 // PE32 game runs, so a 64-bit game never sees them.
 char g_x86_dll_dir[512] = "";
+struct pe32_pending_entry { trt_image* img; bool run_entry; };
+std::mutex g_pe32_pending_mu;
+std::vector<pe32_pending_entry> g_pe32_pending;
 char g_content_root[512] = "";
 char g_content_image_drive = 0;
 char g_set_dll_dir[512] = "";
@@ -309,6 +312,19 @@ int trt_runtime_find_dll(const char* name_or_rel, char* out, size_t cap) {
 const trt_backend* trt_runtime_backend(void) { return g_be; }
 
 const char* trt_runtime_search_dir(void) { return g_search_dir; }
+
+int trt_images_take_pe32_pending(trt_image** out, int* run_entry, int cap) {
+  std::lock_guard<std::mutex> lk(g_pe32_pending_mu);
+  int n = 0;
+  for (const auto& p : g_pe32_pending) {
+    if (n >= cap) break;
+    out[n] = p.img;
+    run_entry[n] = p.run_entry ? 1 : 0;
+    ++n;
+  }
+  g_pe32_pending.clear();
+  return n;
+}
 
 void trt_runtime_set_x86_dll_dir(const char* dir) {
   if (dir) snprintf(g_x86_dll_dir, sizeof(g_x86_dll_dir), "%s", dir);
@@ -708,6 +724,16 @@ static void attach_dll(trt_image* img, const char* base, bool run_entry, int slo
   // runner executes a private copy and copies the guest's data writes back
   // into the image, which is sealed RX at this point: unseal for that window
   // and re-seal afterwards, so no page is ever writable and executable.
+  // A PE32 game launched with the 32-bit runtime folder runs its DLLs' TLS
+  // callbacks and DllMain on the full x86 engine, in this attach order, just
+  // before the exe's entry (x86_run_pe32 -> trt_images_take_pe32_pending).
+  if (img->is_pe32 && g_x86_dll_dir[0]) {
+    if (run_entry || img->tls_callback_count) {
+      std::lock_guard<std::mutex> lk(g_pe32_pending_mu);
+      g_pe32_pending.push_back({img, run_entry});
+    }
+    return;
+  }
   if (img->is_pe32 && g_run_image_code &&
       trt_unseal_image(g_be, img) != TRT_OK) return;
   if (img->is_pe32 && g_run_image_code) {
