@@ -1,0 +1,279 @@
+diff --git a/uwp/app/CMakeLists.txt b/uwp/app/CMakeLists.txt
+index 448f906..0bccd89 100644
+--- a/uwp/app/CMakeLists.txt
++++ b/uwp/app/CMakeLists.txt
+@@ -96,3 +96,61 @@ target_include_directories(rpcs3_uwp_importcheck PRIVATE ${CMAKE_BINARY_DIR}/uwp
+ target_link_libraries(rpcs3_uwp_importcheck PRIVATE winrt_activation winrt_string)
+ target_link_options(rpcs3_uwp_importcheck PRIVATE -municode -Wl,--subsystem,windows)
+ set_target_properties(rpcs3_uwp_importcheck PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
++
++# Chris Game Library: the emulator core as a DLL with a small C API (uwp_main.cpp
++# built with RPCS3CORE_EMBED: no window, menu, telemetry or update check). The
++# host app (MSVC ABI) loads it and calls rpcs3core_* (see uwp_main.cpp's end).
++# Configure with -DRPCS3_UWP_CORE_DLL=ON and RPCS3CORE_EXTRA_SOURCES set to the
++# telemetry/update stubs (third_party/rpcs3-uwp/src in Chris Game Library).
++if(RPCS3_UWP_CORE_DLL)
++    add_library(rpcs3core SHARED
++        uwp_main.cpp
++        uwp_input.cpp
++        uwp_frontend.cpp
++        uwp_firmware.cpp
++        uwp_rpcn.cpp
++        uwp_patches.cpp
++        uwp_patches_json.cpp
++        uwp_textinput.cpp
++        uwp_stubs.cpp
++        uwp_sysstubs.c
++        uwp_lazyimports.c
++        uwp_lazyresolve.c
++        uwp_heap_guard.cpp
++        uwp_d3d12_watch.cpp
++        uwp_localized.cpp
++        ${CMAKE_BINARY_DIR}/uwp_localized/uwp_localized_strings.inc
++        ${CMAKE_SOURCE_DIR}/rpcs3/rpcs3_version.cpp
++        ${CMAKE_SOURCE_DIR}/rpcs3/Input/blob_detector.cpp
++        ${CMAKE_SOURCE_DIR}/rpcs3/Input/ds3_pad_handler.cpp
++        ${CMAKE_SOURCE_DIR}/rpcs3/Input/ds4_pad_handler.cpp
++        ${CMAKE_SOURCE_DIR}/rpcs3/Input/dualsense_pad_handler.cpp
++        ${CMAKE_SOURCE_DIR}/rpcs3/Input/hid_instance.cpp
++        ${CMAKE_SOURCE_DIR}/rpcs3/Input/hid_pad_handler.cpp
++        ${CMAKE_SOURCE_DIR}/rpcs3/Input/mm_joystick_handler.cpp
++        ${CMAKE_SOURCE_DIR}/rpcs3/Input/pad_thread.cpp
++        ${CMAKE_SOURCE_DIR}/rpcs3/Input/product_info.cpp
++        ${CMAKE_SOURCE_DIR}/rpcs3/Input/ps_move_calibration.cpp
++        ${CMAKE_SOURCE_DIR}/rpcs3/Input/ps_move_config.cpp
++        ${CMAKE_SOURCE_DIR}/rpcs3/Input/ps_move_handler.cpp
++        ${CMAKE_SOURCE_DIR}/rpcs3/Input/ps_move_tracker.cpp
++        ${CMAKE_SOURCE_DIR}/rpcs3/Input/raw_mouse_config.cpp
++        ${CMAKE_SOURCE_DIR}/rpcs3/Input/skateboard_pad_handler.cpp
++        ${CMAKE_SOURCE_DIR}/rpcs3/Input/wiimote_handler.cpp
++        ${CMAKE_SOURCE_DIR}/rpcs3/Input/xinput_pad_handler.cpp
++        ${RPCS3CORE_EXTRA_SOURCES})
++    target_include_directories(rpcs3core PRIVATE
++        ${CMAKE_CURRENT_SOURCE_DIR}
++        ${CMAKE_SOURCE_DIR}/rpcs3
++        ${CMAKE_SOURCE_DIR}
++        ${CMAKE_BINARY_DIR}/uwp_localized
++        ${CMAKE_BINARY_DIR}/uwp_xaml)
++    target_compile_definitions(rpcs3core PRIVATE RPCS3CORE_EMBED UNICODE _UNICODE
++        RPCS3_XBOX_VERSION="${UWP_APP_VERSION}")
++    target_link_libraries(rpcs3core PRIVATE
++        rpcs3_emu 3rdparty::wolfssl 3rdparty::libcurl 3rdparty::hidapi 3rdparty::zlib 3rdparty::libusb 3rdparty::stblib 3rdparty::fusion 3rdparty::yaml-cpp
++        d3d11 dxgi winmm bcrypt
++        winrt_activation winrt_string uwp_memory_6 uwp_memory_5 uwp_memory_3 uwp_memory_1 uwp_file_fromapp)
++    target_link_options(rpcs3core PRIVATE -Wl,--subsystem,windows)
++    set_target_properties(rpcs3core PROPERTIES PREFIX "lib" RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/uwp)
++endif()
+diff --git a/uwp/app/uwp_main.cpp b/uwp/app/uwp_main.cpp
+index 9b930ab..d1fa0a0 100644
+--- a/uwp/app/uwp_main.cpp
++++ b/uwp/app/uwp_main.cpp
+@@ -110,6 +110,10 @@ namespace
+ 	};
+ 
+ 	atomic_t<shell_state> g_state{shell_state::booting};
++#ifdef RPCS3CORE_EMBED
++	std::string g_embed_boot; // first boot target, set by rpcs3core_boot before the thread starts
++	atomic_t<u32> g_embed_started{0};
++#endif
+ 
+ 	// Output size of the emulated display; matches the CoreWindow swapchain.
+ 	constexpr u32 c_display_width = 1920;
+@@ -1165,6 +1169,15 @@ namespace
+ 			// the XMB if it contains "xmb", an installed game if it holds a title ID (BLUS12345),
+ 			// a game folder or .iso if it holds a path, otherwise the first program in LocalState/boot/.
+ 			const std::string xmb_path = g_cfg_vfs.get_dev_flash() + "vsh/module/vsh.self";
++#ifdef RPCS3CORE_EMBED
++			if (!g_embed_boot.empty())
++			{
++				// Chris Game Library: boot the game the library asked for (rpcs3core_boot).
++				if (!uwp_frontend::boot(g_embed_boot))
++					g_state = shell_state::failed;
++			}
++			else
++#endif
+ 			if (start_autotest())
+ 			{
+ 				// A batch test run (LocalState/autotest) boots its programs itself.
+@@ -1541,6 +1554,7 @@ namespace
+ 		sys_log.always()("%s", out);
+ 	}
+ 
++#ifndef RPCS3CORE_EMBED // Chris Game Library owns the window: no shell UI in the core DLL
+ 	// The newest frame from the emulator, uploaded into a texture of the shell's device; shared by the
+ 	// XAML shell's render thread and the software-drawn menu's loop.
+ 	struct game_frame
+@@ -2167,6 +2181,7 @@ namespace
+ 		h.winui_styles = !fs::is_file(get_local_state_dir() + "system_styles");
+ 		return uwp_xaml::run(h);
+ 	}
++#endif // RPCS3CORE_EMBED
+ }
+ 
+ // Used by the Vulkan renderer's UWP swapchain (Emu/RSX/VK/vkutils/swapchain_uwp.hpp).
+@@ -2198,6 +2213,7 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height)
+ 		Sleep(INFINITE);
+ }
+ 
++#ifndef RPCS3CORE_EMBED
+ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
+ {
+ 	RoInitialize(RO_INIT_MULTITHREADED);
+@@ -2221,3 +2237,157 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
+ 	app->Release();
+ 	return 0;
+ }
++#endif // RPCS3CORE_EMBED
++
++#ifdef RPCS3CORE_EMBED
++// ---------------------------------------------------------------------------
++// Chris Game Library core API (librpcs3core.dll). Plain C so the MSVC-ABI host
++// can call this GNU-ABI build; both use the UCRT. See docs/rpcs3-port.md.
++// ---------------------------------------------------------------------------
++#include "uwp_firmware.h"
++
++#define RPCS3CORE_API extern "C" __declspec(dllexport)
++
++namespace
++{
++	std::string utf8_of(const wchar_t* w)
++	{
++		if (!w)
++			return {};
++		const int n = ::WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
++		std::string out(n > 0 ? n - 1 : 0, '\0');
++		if (n > 1)
++			::WideCharToMultiByte(CP_UTF8, 0, w, -1, out.data(), n, nullptr, nullptr);
++		return out;
++	}
++	uwp_firmware::progress g_fw_progress;
++	atomic_t<s32> g_fw_result{-1}; // -1 idle/running, 0 ok, 1 failed
++	std::string g_fw_message;
++	std::mutex g_fw_mutex;
++
++	// Queues work for RPCS3's main thread (the emulator thread's loop drains it once
++
++	// RPCS3 is set up); safe before RPCS3's callbacks exist.
++
++	void queue_on_main(std::function<void()> fn)
++
++	{
++
++		std::lock_guard lock(g_main_queue_mutex);
++
++		g_main_queue.emplace_back(std::move(fn), nullptr);
++
++	}
++
++
++	// Starts RPCS3's emulator thread once (it sets RPCS3 up, boots g_embed_boot if set,
++	// then serves the main-thread queue). Returns false if the thread could not start.
++	bool start_core_thread(const std::string& first_boot)
++	{
++		if (g_embed_started.exchange(1))
++			return true;
++		g_embed_boot = first_boot;
++		g_state = first_boot.empty() ? shell_state::finished : shell_state::booting;
++		HANDLE t = CreateThread(nullptr, 16 * 1024 * 1024, emulator_thread, nullptr, 0, nullptr);
++		if (!t)
++		{
++			g_embed_started = 0;
++			return false;
++		}
++		CloseHandle(t);
++		return true;
++	}
++}
++
++// Boots a PS3 game: an EBOOT.BIN, a game folder (PS3_GAME / USRDIR) or a disc image.
++// The first call starts the emulator thread (it boots the game once RPCS3 is set up);
++// later calls queue the boot on RPCS3's main thread. Returns 0 when accepted.
++RPCS3CORE_API int rpcs3core_boot(const wchar_t* path)
++{
++	const std::string target = utf8_of(path);
++	if (target.empty())
++		return 1;
++	if (!g_embed_started)
++		return start_core_thread(target) ? 0 : 2;
++	g_state = shell_state::booting;
++	queue_on_main([target]()
++	{
++		if (!uwp_frontend::boot(target))
++			g_state = shell_state::failed;
++	});
++	return 0;
++}
++
++// 0 idle / finished, 1 booting, 2 running, 3 failed.
++RPCS3CORE_API int rpcs3core_state()
++{
++	switch (g_state.load())
++	{
++	case shell_state::booting: return 1;
++	case shell_state::running: return 2;
++	case shell_state::failed: return 3;
++	default: return 0;
++	}
++}
++
++// Copies the newest emulated frame (BGRA, width*height*4 bytes) when it is newer than
++// *serial. Returns 1 and updates *w, *h, *serial when a new frame was copied.
++RPCS3CORE_API int rpcs3core_frame(void* dst, size_t cap, uint32_t* w, uint32_t* h, uint64_t* serial)
++{
++	std::lock_guard lock(g_frame_mutex);
++	if (!serial || g_frame_serial == *serial || g_frame_pixels.empty())
++		return 0;
++	const usz bytes = usz{g_frame_width} * g_frame_height * 4;
++	if (!dst || cap < bytes || g_frame_pixels.size() < bytes)
++		return 0;
++	std::memcpy(dst, g_frame_pixels.data(), bytes);
++	*w = g_frame_width;
++	*h = g_frame_height;
++	*serial = g_frame_serial;
++	return 1;
++}
++
++// Ends the running game and returns to idle (the core stays loaded for the next boot).
++RPCS3CORE_API void rpcs3core_stop()
++{
++	if (!g_embed_started)
++		return;
++	queue_on_main([]() { uwp_frontend::stop_game(); });
++}
++
++// Installs the user's PS3UPDAT.PUP into dev_flash on a worker thread. Poll with
++// rpcs3core_firmware_status: -1 running, 0 done, 1 failed; done/total for progress.
++RPCS3CORE_API int rpcs3core_install_firmware(const wchar_t* pup_path)
++{
++	const std::string path = utf8_of(pup_path);
++	if (path.empty())
++		return 1;
++	g_fw_result = -1;
++	g_fw_progress.done = 0;
++	g_fw_progress.total = 0;
++	if (!start_core_thread({}))
++		return 2;
++	// On RPCS3's main thread, after its set-up (the VFS paths install writes to), then
++	// Emu.Init() again to unmount, as uwp_firmware.h asks.
++	queue_on_main([path]()
++	{
++		std::string msg = uwp_firmware::install(path, g_fw_progress);
++		{
++			std::lock_guard lock(g_fw_mutex);
++			g_fw_message = msg;
++		}
++		Emu.Init();
++		g_fw_result = msg.empty() ? 0 : 1;
++	});
++	return 0;
++}
++
++RPCS3CORE_API int rpcs3core_firmware_status(uint32_t* done, uint32_t* total)
++{
++	if (done)
++		*done = g_fw_progress.done;
++	if (total)
++		*total = g_fw_progress.total;
++	return g_fw_result;
++}
++#endif // RPCS3CORE_EMBED
