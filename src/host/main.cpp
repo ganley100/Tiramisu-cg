@@ -645,9 +645,13 @@ bool storage_dir_usable(const std::string& dir) {
   if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY))
     return false;
   const std::wstring probe = w + L"\\.tiramisu-write-test";
-  HANDLE h = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                         FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
-                         nullptr);
+  // CreateFile2: CreateFileW is not in the UWP (APP) API partition.
+  CREATEFILE2_EXTENDED_PARAMETERS ext{};
+  ext.dwSize = sizeof(ext);
+  ext.dwFileAttributes = FILE_ATTRIBUTE_TEMPORARY;
+  ext.dwFileFlags = FILE_FLAG_DELETE_ON_CLOSE;
+  HANDLE h = CreateFile2(probe.c_str(), GENERIC_WRITE | DELETE, 0, CREATE_ALWAYS,
+                         &ext);
   if (h == INVALID_HANDLE_VALUE) return false;
   DWORD wrote = 0;
   const BOOL ok = WriteFile(h, "ok", 2, &wrote, nullptr);
