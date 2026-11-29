@@ -205,6 +205,8 @@ std::wstring g_tool_result;
 // Steam state
 int g_steam_selected = 0;
 std::vector<ui_steam_item> g_steam_items;
+// Shown beta per Steam game (index into ui_steam_item::betas).
+std::map<unsigned, int> g_steam_beta_idx;
 std::vector<ui_steam_item> g_steam_library;
 int g_steam_filter = 0;
 constexpr const wchar_t* k_steam_filters[] = {L"Library", L"Installed", L"Downloads"};
@@ -2334,9 +2336,6 @@ void ui_steam_nav_down() {
     ui_sfx_move();
   }
 }
-// Shown beta per Steam game (index into ui_steam_item::betas).
-std::map<unsigned, int> g_steam_beta_idx;
-
 std::wstring ui_steam_selected_beta() {
   if (g_steam_selected < 0 || g_steam_selected >= (int)g_steam_items.size()) return L"";
   const auto& it = g_steam_items[g_steam_selected];
