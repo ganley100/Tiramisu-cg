@@ -23,7 +23,7 @@ def unspoofed() -> str:
     """Build an unspoofed fixture; the live manifest is now spoofed by default."""
     xml = re.sub(
         r"<Identity\b[^>]*?/>",
-        '<Identity Name="Xan.Tiramisu" Publisher="CN=TiramisuDev" '
+        '<Identity Name="Chris.gamelibraryhub" Publisher="CN=TiramisuDev" '
         'Version="0.0.0.0" ProcessorArchitecture="x64" />',
         SOURCE,
         count=1,
@@ -45,7 +45,7 @@ class EdgeSpoofTest(unittest.TestCase):
     def test_patch_rewrites_identity_and_publisher_display(self) -> None:
         source = unspoofed()
         out = es.spoof_manifest(source)
-        self.assertIn('Name="Xan.Tiramisu"', source)
+        self.assertIn('Name="Chris.gamelibraryhub"', source)
         self.assertIn(f'Name="{es.EDGE_IDENTITY_NAME}"', out)
         self.assertIn(f'Publisher="{es.EDGE_PUBLISHER}"', out)
         self.assertIn(

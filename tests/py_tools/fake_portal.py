@@ -31,7 +31,7 @@ PNG = (b"\x89PNG\r\n\x1a\n"
        b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND"
        b"\xaeB`\x82")
 
-APP_NAME = "Xan.Tiramisu"
+APP_NAME = "Chris.gamelibraryhub"
 APP_VERSION = "1.4.7.0"
 
 

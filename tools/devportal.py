@@ -122,7 +122,7 @@ class DevicePortal:
         return json.loads(data).get("InstalledPackages", [])
 
     def find_package(self, name):
-        """Match on PackageFullName prefix: `Xan.Tiramisu_<version>_<arch>__<pub>`."""
+        """Match on PackageFullName prefix: `Chris.gamelibraryhub_<version>_<arch>__<pub>`."""
         prefix = name + "_"
         for pkg in self.packages():
             if pkg.get("PackageFullName", "").startswith(prefix):

@@ -34,7 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from devportal import DevicePortal, DevicePortalError  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-APP_NAME = "Xan.Tiramisu"          # package/AppxManifest.xml <Identity Name>
+APP_NAME = "Chris.gamelibraryhub"          # package/AppxManifest.xml <Identity Name>
 DEFAULT_PORT = 11443
 
 

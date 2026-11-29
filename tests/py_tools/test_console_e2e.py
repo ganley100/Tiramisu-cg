@@ -65,7 +65,7 @@ class ConsolePipelineTest(unittest.TestCase):
 
     def common(self, portal):
         return ["--console", "127.0.0.1", "--port", str(portal.port),
-                "--user", "dev", "--password", "dev", "--app", "Xan.Tiramisu"]
+                "--user", "dev", "--password", "dev", "--app", "Chris.gamelibraryhub"]
 
     def test_full_pipeline(self):
         with FakePortal(user="dev", password="dev") as portal:
@@ -78,7 +78,7 @@ class ConsolePipelineTest(unittest.TestCase):
 
             # 2. install: multipart msix + cert, then poll the state endpoint.
             run("install", *base, "--msix", self.msix, "--cert", self.cert)
-            self.assertEqual(portal.state.packages[0]["Name"], "Xan.Tiramisu")
+            self.assertEqual(portal.state.packages[0]["Name"], "Chris.gamelibraryhub")
             self.assertIn("Tiramisu.msix", portal.state.last_install)
 
             # 3. upload: folder creation + batched multipart file upload.

@@ -42,7 +42,7 @@ The relevant identifier is the **Package Family Name**:
 PFN = <Identity Name> + "_" + <PublisherId>
 ```
 
-- `Identity Name` is free text you choose (`Xan.Tiramisu` today).
+- `Identity Name` is free text you choose (`Chris.gamelibraryhub` today; `Xan.Tiramisu` before 0.2.6.4).
 - `PublisherId` is a 13-character hash **derived from the `Publisher` string**,
   e.g. `CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond,
   S=Washington, C=US` → `8wekyb3d8bbwe`.
@@ -80,7 +80,7 @@ flight rings; neither is settable for a sideloaded package.
 ## Experiment (unsupported, own console, dev mode)
 
 The spoofer ships as the **KBM edition** of every release (the normal
-`Tiramisu.msix` keeps the public `Xan.Tiramisu` identity). The one-command entry
+`Tiramisu.msix` keeps the public `Chris.gamelibraryhub` identity). The one-command entry
 point builds the experimental flavor into its own output dir:
 
 - `tools/edge_spoof.py` — patches the manifest Identity/Publisher to

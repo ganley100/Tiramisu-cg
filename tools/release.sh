@@ -6,7 +6,7 @@
 #   SPOOF_ONLY=1 tools/release.sh        # KBM only
 #
 # Output (default out/release):
-#   Tiramisu.msix + dev.cer                     public Xan.Tiramisu identity
+#   Tiramisu.msix + dev.cer                     public Chris.gamelibraryhub identity
 #   Tiramisu-EdgeSpoof.msix + edge-dev.cer      KBM / hardware-mouse experiment
 #   SHA256SUMS
 #
@@ -32,7 +32,7 @@ fi
 {
   echo "# Tiramisu $out release artifacts"
   echo "# Generated $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  echo "# Normal: Xan.Tiramisu / CN=TiramisuDev"
+  echo "# Normal: Chris.gamelibraryhub / CN=TiramisuDev"
   echo "# KBM:    Microsoft.MicrosoftEdge experiment / CN=Microsoft Corporation"
 } > "$out/RELEASE.txt"
 ( cd "$out" && sha256sum ./*.msix ./*.cer 2>/dev/null > SHA256SUMS || true )

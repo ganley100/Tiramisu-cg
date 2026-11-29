@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tiramisu/tools/pack.sh — package + sign + verify (proven recipe).
 #
-# Normal build:  manifest Identity = Xan.Tiramisu / CN=TiramisuDev
+# Normal build:  manifest Identity = Chris.gamelibraryhub / CN=TiramisuDev
 #                -> out/Tiramisu.msix + out/dev.cer
 # KBM edition:   EDGE_SPOOF=1 (or --edge-spoof)
 #                -> out/Tiramisu-EdgeSpoof.msix + out/edge-dev.cer
@@ -38,7 +38,7 @@ else
   pkg_name="Tiramisu"
   cert_prefix="$out/dev"
   cert_subj="/CN=TiramisuDev"
-  cert_label="Xan.Tiramisu"
+  cert_label="Chris.gamelibraryhub"
 fi
 
 [[ -x "$out/layout/tiramisu.exe" ]] || { echo "ERROR: run build-host.sh first" >&2; exit 2; }
@@ -131,7 +131,7 @@ if [[ "$spoof" == "1" ]]; then
   python3 tools/edge_spoof.py --check "/tmp/msix-rt.$$/AppxManifest.xml" \
     || { echo "FATAL: packed manifest lost the Edge identity" >&2; exit 4; }
 else
-  grep -q 'Name="Xan.Tiramisu"' "/tmp/msix-rt.$$/AppxManifest.xml" \
+  grep -q 'Name="Chris.gamelibraryhub"' "/tmp/msix-rt.$$/AppxManifest.xml" \
     || { echo "FATAL: packed manifest lost the public identity" >&2; exit 4; }
   grep -q 'Publisher="CN=TiramisuDev"' "/tmp/msix-rt.$$/AppxManifest.xml" \
     || { echo "FATAL: packed manifest lost the public publisher" >&2; exit 4; }

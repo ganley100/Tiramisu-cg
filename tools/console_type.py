@@ -173,14 +173,14 @@ def tweak_file_name(tweak):
 
 
 def find_tiramisu_package(portal):
-    wanted = [p for p in portal.packages() if p.get("Name") == "Xan.Tiramisu"]
+    wanted = [p for p in portal.packages() if p.get("Name") == "Chris.gamelibraryhub"]
     if len(wanted) == 1:
         return wanted[0]
     if wanted:
         return max(wanted, key=lambda p: tuple(
             int(part) if part.isdigit() else 0 for part in
             (p.get("Version", "").split(".") or ["0"])))
-    raise DevicePortalError("no Xan.Tiramisu package found on console")
+    raise DevicePortalError("no Chris.gamelibraryhub package found on console")
 
 
 def apply_tweak(portal, tweak, package_full=None):
