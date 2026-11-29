@@ -29,6 +29,10 @@ void init(const std::string& local_state, const std::string& games_dir,
 // Returns true whenever the discovered volume/item list changed.
 bool poll(bool force = false);
 
+// A message about the disc drive for the TV (disc unreadable, movie disc,
+// no core for it). Returns false when there is nothing new to show.
+bool take_disc_notice(std::string* out);
+
 // Xbox UWP FolderPicker (non-blocking async op polled on the UI thread).
 void begin_folder_picker();
 void poll_folder_picker();

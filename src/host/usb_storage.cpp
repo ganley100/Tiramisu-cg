@@ -88,6 +88,10 @@ std::string g_package_dir;
 
 std::vector<webxfer_storage_volume> g_external_volumes;
 std::mutex g_usb_broker_mu;
+// On-screen notice about the disc drive, raised by the background scan and
+// shown by the UI thread (take_disc_notice).
+std::mutex g_disc_notice_mu;
+std::string g_disc_notice;
 std::map<std::string, winrt::Windows::Storage::StorageFolder> g_usb_broker_folders;
 std::map<std::string, winrt::Windows::Storage::StorageFile> g_usb_broker_files;
 std::vector<winrt::Windows::Storage::StorageFolder> g_user_picked_folders;
@@ -372,11 +376,13 @@ void run_external_storage_scan_worker() {
   static std::string s_last_probe_diag;
   std::string probe_diag;
   const DWORD mask = GetLogicalDrives();
+  bool any_disc_drive = false;
   for (char letter = 'D'; letter <= 'Z'; ++letter) {
     if (mask != 0 && !(mask & (1u << (letter - 'A')))) continue;
     const wchar_t wroot[4] = {(wchar_t)letter, L':', L'\\', 0};
     const UINT dtype = GetDriveTypeW(wroot);
     if (dtype == DRIVE_CDROM) {
+      any_disc_drive = true;
       const std::string droot = std::string(1, letter) + ":\\";
       // Disc drive check: log what an app can see in the console's drive
       // (once per change), and offer a readable game disc like a USB drive.
@@ -429,6 +435,26 @@ void run_external_storage_scan_worker() {
       if (s_disc_diag[letter] != diag) {
         s_disc_diag[letter] = diag;
         longan::log_line(diag.c_str());
+        // Say on screen what happened to the disc, not only in the log.
+        std::string notice;
+        const std::string drv(1, letter);
+        if (has_media && !readable) {
+          notice = "Disc found in " + drv +
+                   ": but the Xbox won't let apps read it. Original Xbox and Xbox 360 "
+                   "game discs are protected - use a backup .iso instead.";
+        } else if (readable && !disc_offered_as_volume(kind)) {
+          notice = (kind == disc_kind::dvd_video || kind == disc_kind::bd_video)
+                       ? "The disc in " + drv + ": is a movie - use the Xbox Blu-ray Player app."
+                       : (kind == disc_kind::ps1 || kind == disc_kind::ps2)
+                             ? "PlayStation " + std::string(kind == disc_kind::ps1 ? "1" : "2") +
+                                   " disc found in " + drv +
+                                   ": - there is no PS1/PS2 core in Tiramisu yet."
+                             : "The disc in " + drv + ": has no game Tiramisu can use.";
+        }
+        if (!notice.empty()) {
+          std::lock_guard<std::mutex> nlk(g_disc_notice_mu);
+          g_disc_notice = notice;
+        }
       }
       if (readable && disc_offered_as_volume(kind)) {
         winrt::Windows::Storage::StorageFolder dfolder{nullptr};
@@ -495,6 +521,13 @@ void run_external_storage_scan_worker() {
 
     upsert_candidate(std::string(1, letter) + ":", root, bfolder,
                      pi.is_removable, pi.is_fixed, bfolder != nullptr);
+  }
+  {
+    static bool s_logged_no_disc_drive = false;
+    if (!any_disc_drive && !s_logged_no_disc_drive) {
+      s_logged_no_disc_drive = true;
+      longan::log_line("disc: no disc drive is visible to apps on this console");
+    }
   }
   if (!probe_diag.empty() && probe_diag != s_last_probe_diag) {
     s_last_probe_diag = probe_diag;
@@ -1018,6 +1051,14 @@ void init(const std::string& local_state, const std::string& games_dir,
   g_games_dir = games_dir;
   g_staging_dir = staging_dir;
   g_package_dir = package_dir;
+}
+
+bool take_disc_notice(std::string* out) {
+  std::lock_guard<std::mutex> lk(g_disc_notice_mu);
+  if (g_disc_notice.empty()) return false;
+  *out = std::move(g_disc_notice);
+  g_disc_notice.clear();
+  return true;
 }
 
 bool poll(bool force) {

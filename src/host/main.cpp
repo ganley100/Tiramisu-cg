@@ -4159,6 +4159,11 @@ struct tiramisu_host
         longan::usb_storage::poll_folder_picker();
         if (longan::usb_storage::poll()) rescan_games();
         {
+          std::string disc_notice;
+          if (longan::usb_storage::take_disc_notice(&disc_notice))
+            longan::ui_toast(u82ws(disc_notice), 6.0f);
+        }
+        {
           std::string u_id, u_name;
           if (longan::webxfer_poll_usb_install(&u_id, &u_name)) {
             longan::usb_storage::start_install_by_id(u_id, u_name);
