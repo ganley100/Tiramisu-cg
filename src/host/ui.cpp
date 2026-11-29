@@ -271,17 +271,18 @@ inline grid_layout library_grid_layout(float x0, float full_w, float grid_h) {
   grid_layout l{};
   l.x0 = x0;
   l.cols = kLibCols;
-  l.gpad = sy(12.0f);  // room for the selected poster to grow
-  l.rgap = sy(24.0f);
+  l.gpad = sy(12.0f);  // room for the selected tile to grow
+  // PS4-style: tiles nearly touching (5 px), rows likewise.
+  l.rgap = sy(5.0f);
+  l.cgap = sx(5.0f);
   const float avail_h = grid_h - 2.0f * l.gpad;
-  // As wide as 7 across allows, but never so tall that two rows don't fit.
-  // Square tiles leave room for the top of a third row to peek in.
-  const float min_gap = sx(22.0f);
-  const float cw_by_width = (full_w - (l.cols - 1) * min_gap) / (float)l.cols;
+  // As wide as 7 across allows, but never so tall that two rows don't fit;
+  // the top of a third row peeks in below.
+  const float cw_by_width = (full_w - (l.cols - 1) * l.cgap) / (float)l.cols;
   const float cw_by_height = std::max(1.0f, (avail_h - l.rgap) * 0.5f) / kLibTileAspect;
   l.cw = std::min(cw_by_width, cw_by_height);
   l.ch = l.cw * kLibTileAspect;
-  l.cgap = (full_w - l.cols * l.cw) / (float)(l.cols - 1);
+  l.x0 = x0 + (full_w - l.cols * l.cw - (l.cols - 1) * l.cgap) * 0.5f;  // centred
   l.vis_rows = std::max(1, (int)((avail_h + l.rgap) / (l.ch + l.rgap)));
   return l;
 }
@@ -354,8 +355,8 @@ struct library_layout {
   int tab_n;
   float tab_y, tab_h, tab_x[kMaxLibTabs], tab_w[kMaxLibTabs];  // collection tabs
   float act_y, act_h, act_x[4], act_w[4];      // Rescan / Pick / LAN / Steam
-  float grid_y, grid_h;                        // poster grid / USB list
-  float bar_y, bar_h;                          // selected-game action bar
+  float grid_y, grid_h;                        // tile grid / USB list
+  float bar_y, bar_h;                          // header: selected title + details
   float btn_y, btn_h, btn_x[4], btn_w[4];      // Play / Exe / Input / Uninstall
 };
 inline library_layout lib_layout(const std::vector<lib_tab>& tabs) {
@@ -382,20 +383,20 @@ inline library_layout lib_layout(const std::vector<lib_tab>& tabs) {
     l.act_w[i] = aw[i];
     ax -= sx(10.0f);
   }
-  l.grid_y = sy(160.0f);
-  l.bar_y = sy(704.0f);
-  l.bar_h = sy(54.0f);
-  l.grid_h = l.bar_y - sy(12.0f) - l.grid_y;
-  l.btn_h = sy(38.0f);
-  l.btn_y = l.bar_y + (l.bar_h - l.btn_h) * 0.5f;
-  const float bw[4] = {sx(150.0f), sx(164.0f), sx(160.0f), sx(150.0f)};
-  float bx = l.pad_x + l.full_w - sx(10.0f);
-  for (int i = 3; i >= 0; --i) {
-    bx -= bw[i];
+  // PS4-style header under the tabs: title, details, then the buttons.
+  l.bar_y = sy(160.0f);
+  l.bar_h = sy(84.0f);
+  l.btn_h = sy(44.0f);
+  l.btn_y = sy(252.0f);
+  const float bw[4] = {sx(150.0f), sx(170.0f), sx(170.0f), sx(150.0f)};
+  float bx = l.pad_x + sx(4.0f);
+  for (int i = 0; i < 4; ++i) {
     l.btn_x[i] = bx;
     l.btn_w[i] = bw[i];
-    bx -= sx(10.0f);
+    bx += bw[i] + sx(12.0f);
   }
+  l.grid_y = sy(312.0f);
+  l.grid_h = sy(752.0f) - l.grid_y;
   return l;
 }
 int g_lib_cols = 7;  // last drawn Library column count (controller up/down)
@@ -1320,7 +1321,6 @@ void draw_library_screen() {
     text_out_line(g_f_small, tx, y, tw, h, label, text_br,
                   DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
   };
-  draw_glass_card(L.pad_x, L.bar_y, L.full_w, L.bar_h, 27.0f);
 
   if (g_lib_filter == 1) {
     // ================= USB / DRIVES collection =================
@@ -1377,25 +1377,29 @@ void draw_library_screen() {
     } else {
       name = g_usb_volumes.empty() ? L"No USB drive" : g_usb_volumes.front();
     }
-    text_out_line(g_f_h2, L.pad_x + sx(24.0f), L.bar_y, L.btn_x[1] - L.pad_x - sx(40.0f),
-                  L.bar_h, name.c_str(), g_br_white, DWRITE_TEXT_ALIGNMENT_LEADING,
+    text_out_line(g_f_hero_md, L.pad_x + sx(4.0f), L.bar_y, L.full_w * 0.7f, sy(50.0f),
+                  name.c_str(), g_br_white, DWRITE_TEXT_ALIGNMENT_LEADING,
                   DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+    if (!sub.empty())
+      text_out_line(g_f_body, L.pad_x + sx(6.0f), L.bar_y + sy(50.0f), L.full_w * 0.7f,
+                    sy(28.0f), sub.c_str(), g_br_sub, DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
     if (g_usb_installing) {
-      const float tw = L.btn_x[1] - L.pad_x - sx(60.0f);
-      fill_rrect(L.pad_x + sx(24.0f), L.bar_y + L.bar_h - sy(10.0f), tw, sy(4.0f),
+      const float tw = L.full_w * 0.5f;
+      fill_rrect(L.pad_x + sx(4.0f), L.bar_y + L.bar_h - sy(6.0f), tw, sy(4.0f),
                  sy(2.0f), g_br_pill_bg);
-      fill_rrect(L.pad_x + sx(24.0f), L.bar_y + L.bar_h - sy(10.0f),
+      fill_rrect(L.pad_x + sx(4.0f), L.bar_y + L.bar_h - sy(6.0f),
                  tw * std::clamp(g_usb_install_pct, 0.02f, 1.0f), sy(4.0f), sy(2.0f),
                  g_br_accent);
     }
     if (has_usb) {
-      draw_bar_btn(1, g_usb_installing ? L"Installing…"
+      draw_bar_btn(0, g_usb_installing ? L"Installing…"
                       : (g_usb_items[g_usb_selected].installed_internal ? L"Re-download"
                                                                         : L"⬇  Download"),
                    g_br_ink, g_br_border_hi, true, L'A', g_br_xbox_a);
     }
-    draw_bar_btn(2, L"↻  Rescan", g_br_white, g_br_border_hi, false, L'Y', g_br_xbox_y);
-    draw_bar_btn(3, L"Pick Folder", g_br_white, g_br_border_hi, false, 0, nullptr);
+    draw_bar_btn(1, L"↻  Rescan", g_br_white, g_br_border_hi, false, L'Y', g_br_xbox_y);
+    draw_bar_btn(2, L"Pick Folder", g_br_white, g_br_border_hi, false, 0, nullptr);
     draw_controller_footer({{L'A', L"Download to Xbox"},
                             {L'Y', L"Rescan USB"},
                             {L'B', L"All Games"},
@@ -1478,20 +1482,23 @@ void draw_library_screen() {
                       grid.cw - sx(20.0f), sy(60.0f), g_games[i].name.c_str(), g_br_white,
                       DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
       }
-      // badges: platform (non-PC) top-left, USB drive top-right
-      auto badge = [&](float bx, const wchar_t* txt) {
-        fill_rrect(bx, cy + sy(8.0f), sx(46.0f), sy(22.0f), sy(11.0f), g_br_glass2);
-        stroke_rrect(bx, cy + sy(8.0f), sx(46.0f), sy(22.0f), sy(11.0f), g_br_border_hi,
-                     sc(0.8f));
-        text_out_line(g_f_btn, bx, cy + sy(8.0f), sx(46.0f), sy(22.0f), txt, g_br_accent,
+      // badges bottom-right, as on Home: platform (non-PC), then USB
+      float bx = cx + grid.cw - sx(54.0f);
+      const float by = cy + grid.ch - sy(30.0f);
+      auto badge = [&](const wchar_t* txt) {
+        fill_rrect(bx, by, sx(46.0f), sy(22.0f), sy(11.0f), g_br_glass2);
+        text_out_line(g_f_btn, bx, by, sx(46.0f), sy(22.0f), txt, g_br_accent,
                       DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        bx -= sx(52.0f);
       };
-      if (g_games[i].platform != kPlatformPC)
-        badge(cx + sx(8.0f), platform_label(g_games[i].platform));
-      if (g_games[i].is_external) badge(cx + grid.cw - sx(54.0f), L"USB");
-      stroke_rrect(cx, cy, grid.cw, grid.ch, rad,
-                   sel ? g_br_white : (hov ? g_br_border_hi : g_br_border),
-                   sel ? sc(3.0f) : sc(1.0f));
+      if (g_games[i].platform != kPlatformPC) badge(platform_label(g_games[i].platform));
+      if (g_games[i].is_external) badge(L"USB");
+      if (sel) {
+        stroke_rrect(cx - sc(3.5f), cy - sc(3.5f), grid.cw + sc(7.0f), grid.ch + sc(7.0f),
+                     rad + sc(3.0f), g_br_white, sc(3.0f));
+      } else if (hov) {
+        stroke_rrect(cx, cy, grid.cw, grid.ch, rad, g_br_border_hi, sc(1.5f));
+      }
       if (sel) g_ctx->SetTransform(prev_xf);
     }
   }
@@ -1514,17 +1521,20 @@ void draw_library_screen() {
       !g_games.empty() && g_selected >= 0 && g_selected < (int)g_games.size();
   if (has_game) {
     const auto& gm = g_games[g_selected];
-    const float name_w = L.btn_x[0] - L.pad_x - sx(40.0f);
-    text_out_line(g_f_h2, L.pad_x + sx(24.0f), L.bar_y + sy(2.0f), name_w * 0.55f,
-                  L.bar_h - sy(4.0f), gm.name.c_str(), g_br_white,
-                  DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
-    std::wstring meta = gm.engine_type.empty() ? L"" : gm.engine_type + L"  ·  ";
-    if (gm.is_external)
-      meta += (gm.source_badge.empty() ? L"USB" : gm.source_badge) + L"  ·  ";
-    meta += gm.exe;
-    text_out_line(g_f_mono, L.pad_x + sx(24.0f) + name_w * 0.56f, L.bar_y,
-                  name_w * 0.44f, L.bar_h, meta.c_str(), g_br_dim,
-                  DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+    // PS4-style header: big title, details line, then the buttons
+    text_out_line(g_f_hero_md, L.pad_x + sx(4.0f), L.bar_y, L.full_w * 0.7f, sy(50.0f),
+                  gm.name.c_str(), g_br_white, DWRITE_TEXT_ALIGNMENT_LEADING,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+    std::wstring meta = std::wstring(gm.platform == kPlatformPC ? L"PC"
+                                                                 : platform_label(gm.platform));
+    if (!gm.engine_type.empty()) meta += L"  ·  " + gm.engine_type;
+    meta += L"  ·  " + (gm.is_external ? (gm.source_badge.empty() ? std::wstring(L"USB")
+                                                                  : gm.source_badge)
+                                       : std::wstring(L"Installed on Xbox"));
+    meta += L"  ·  " + gm.exe;
+    text_out_line(g_f_body, L.pad_x + sx(6.0f), L.bar_y + sy(50.0f), L.full_w * 0.8f,
+                  sy(28.0f), meta.c_str(), g_br_sub, DWRITE_TEXT_ALIGNMENT_LEADING,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
 
     draw_bar_btn(0, (!gm.win32_readable && gm.is_external) ? L"⬇  Install" : L"▶  Play",
                  g_br_ink, g_br_border_hi, true, L'A', g_br_xbox_a);
@@ -1537,7 +1547,7 @@ void draw_library_screen() {
       // emulated: the core in place of Switch Exe / Input
       const std::wstring core = L"Core: " + (gm.core_name.empty() ? std::wstring(L"none")
                                                                   : gm.core_name);
-      draw_bar_btn(2, core.c_str(), g_br_accent, g_br_border_hi, false, 0, nullptr);
+      draw_bar_btn(1, core.c_str(), g_br_accent, g_br_border_hi, false, 0, nullptr);
     }
     if (gm.is_external) {
       draw_bar_btn(3, g_usb_installing ? L"Installing…" : L"⬇  Save to Xbox", g_br_accent,
@@ -1565,35 +1575,9 @@ void draw_library_screen() {
 // Full-screen dimmed art of the selected game behind the Library (drawn
 // before the top navigation so the tabs stay on top).
 void draw_library_backdrop() {
-  if (g_lib_filter != 0 || g_games.empty() || g_selected < 0 ||
-      g_selected >= (int)g_games.size())
-    return;
-  const auto& gm = g_games[g_selected];
-  const float xf = ease_out_quart(std::clamp(g_hero_xfade_t, 0.0f, 1.0f));
-  auto art = [](const std::string& key) {
-    ID2D1Bitmap* bmp = get_hero_bitmap(key);
-    return bmp ? bmp : get_cover_bitmap(key);
-  };
-  if (xf < 0.999f && !g_hero_prev_key.empty() && g_hero_prev_key != gm.key_utf8) {
-    if (ID2D1Bitmap* prev = art(g_hero_prev_key))
-      draw_clipped_cover(prev, 0, 0, g_w, g_h, 0.0f, 0.24f * (1.0f - xf));
-  }
-  if (ID2D1Bitmap* cur = art(gm.key_utf8))
-    draw_clipped_cover(cur, 0, 0, g_w, g_h, 0.0f, 0.24f * xf);
-  D2D1_GRADIENT_STOP st[3] = {
-      {0.00f, D2D1::ColorF(0.05f, 0.047f, 0.066f, 0.55f)},
-      {0.40f, D2D1::ColorF(0.05f, 0.047f, 0.066f, 0.82f)},
-      {1.00f, D2D1::ColorF(0.05f, 0.047f, 0.066f, 0.96f)}};
-  ID2D1GradientStopCollection* gsc = nullptr;
-  if (SUCCEEDED(g_ctx->CreateGradientStopCollection(st, 3, &gsc))) {
-    ID2D1LinearGradientBrush* lgb = nullptr;
-    if (SUCCEEDED(g_ctx->CreateLinearGradientBrush(
-            D2D1::LinearGradientBrushProperties({0, 0}, {0, g_h}), gsc, &lgb))) {
-      g_ctx->FillRectangle(D2D1::RectF(0, 0, g_w, g_h), lgb);
-      lgb->Release();
-    }
-    gsc->Release();
-  }
+  // Same full-screen art as Home (PS4 style); not behind the USB list.
+  if (g_lib_filter != 0) return;
+  draw_home_backdrop();
 }
 
 // ============================================================================
@@ -2840,9 +2824,9 @@ ui_click ui_hit_test(int x, int y) {
 
     if (g_lib_filter == 1) {
       const bool has_usb = g_usb_selected >= 0 && g_usb_selected < (int)g_usb_items.size();
-      if (has_usb && bar_btn(1)) return {ui_click_type::install_usb_item, g_usb_selected};
-      if (bar_btn(2)) return {ui_click_type::rescan_usb, 0};
-      if (bar_btn(3)) return {ui_click_type::pick_usb_folder, 0};
+      if (has_usb && bar_btn(0)) return {ui_click_type::install_usb_item, g_usb_selected};
+      if (bar_btn(1)) return {ui_click_type::rescan_usb, 0};
+      if (bar_btn(2)) return {ui_click_type::pick_usb_folder, 0};
       const float row_h = sy(62.0f);
       const int max_vis = std::max(1, (int)(L.grid_h / row_h));
       const int n = (int)g_usb_items.size();
