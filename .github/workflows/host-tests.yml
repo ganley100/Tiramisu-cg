@@ -1,0 +1,41 @@
+name: Host tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang
+        run: sudo apt-get update && sudo apt-get install -y clang
+
+      - name: Games storage (D:\DevelopmentFiles default)
+        run: |
+          mkdir -p out
+          clang++ -std=c++20 -O2 -Wall -no-pie \
+            tests/test_games_storage.cpp src/host/settings.cpp \
+            -o out/test_games_storage
+          out/test_games_storage
+
+      - name: Host settings
+        run: |
+          mkdir -p /tmp/opencode
+          clang++ -std=c++20 -O2 -Wall -no-pie \
+            tests/test_settings.cpp src/host/settings.cpp \
+            -o out/test_settings
+          out/test_settings
+
+      - name: LAN dashboard / web transfer
+        run: |
+          for f in miniz miniz_tdef miniz_tinfl miniz_zip; do
+            clang -O2 -fno-pie -c src/host/vendor/$f.c -o out/wx_$f.o
+          done
+          clang++ -std=c++20 -O2 -Wall -no-pie \
+            tests/test_webxfer.cpp src/host/webxfer.cpp src/host/settings.cpp \
+            out/wx_*.o -lpthread -o out/test_webxfer
+          cd out && ./test_webxfer
