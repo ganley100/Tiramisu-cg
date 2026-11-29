@@ -1,0 +1,21 @@
+{
+    "total_count": 5,
+    "count": 1,
+    "items": [
+        {
+            "build_id": "52095434166158492",
+            "product_id": "1435827232",
+            "os": "windows",
+            "branch": null,
+            "version_name": "1.9",
+            "tags": [
+                "csb_10_5_2_w_102"
+            ],
+            "public": true,
+            "date_published": "2019-03-14T12:02:21+0000",
+            "generation": 2,
+            "link": "https:\/\/gog-cdn-fastly.gog.com\/content-system\/v2\/meta\/5b\/88\/5b88e380953d72f83a6d96d208dde6ad"
+        }
+    ],
+    "has_private_branches": true
+}

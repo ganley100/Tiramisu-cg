@@ -1,0 +1,128 @@
+// tests/test_gog.cpp - gate for src/host/mini_json.h and src/host/gog_content.h
+// Fixtures in tests/data/gog are real GOG content-system responses for The
+// Ultimate DOOM (product 1435827232): builds list, build manifest, depot
+// manifests (all decompressed), and its goggame-1435827232.info.
+#include "../src/host/gog_content.h"
+
+#include <cstdio>
+#include <fstream>
+#include <sstream>
+
+static int g_fail = 0;
+#define CHECK(cond, msg) do { \
+    if (cond) { printf("  PASS %s\n", msg); } \
+    else { printf("  FAIL %s\n", msg); ++g_fail; } \
+} while (0)
+
+using namespace longan;
+
+static std::string slurp(const std::string& p) {
+  std::ifstream f(p, std::ios::binary);
+  std::stringstream ss;
+  ss << f.rdbuf();
+  return ss.str();
+}
+
+int main(int argc, char** argv) {
+  const std::string dir = argc > 1 ? argv[1] : "tests/data/gog";
+  printf("GOG content system test\n");
+
+  // ---- JSON reader ----
+  json::value v;
+  CHECK(json::parse(R"({"a":[1,2.5,-3e2],"s":"x\u00e9\ud83d\ude00\n","t":true,"n":null,"o":{}})", &v) &&
+            v["a"].size() == 3 && v["a"][1].as_double() == 2.5 && v["a"][2].as_double() == -300 &&
+            v["s"].as_string() == "x\xC3\xA9\xF0\x9F\x98\x80\n" && v["t"].as_bool() &&
+            v["n"].is_null() && v["o"].is_object() && v["missing"]["deep"].is_null(),
+        "JSON: arrays, numbers, escapes, surrogate pairs, missing keys");
+  CHECK(!json::parse("{\"a\":1,}", &v) && !json::parse("[1 2]", &v) && !json::parse("\"x", &v) &&
+            !json::parse("{} x", &v),
+        "JSON: malformed input is rejected");
+  CHECK(json::parse(R"({"id":"52095434166158492","n":12})", &v) &&
+            v["id"].as_u64() == 52095434166158492ull && v["n"].as_string() == "12",
+        "JSON: ids as strings or numbers read either way");
+
+  // ---- sign-in ----
+  CHECK(gog::extract_login_code("https://embed.gog.com/on_login_success?origin=client&code=AbC-123_xyz.9") ==
+            "AbC-123_xyz.9", "login: code from the pasted on_login_success address");
+  CHECK(gog::extract_login_code("  AbCdEfGh123  \n") == "AbCdEfGh123", "login: a bare code");
+  CHECK(gog::extract_login_code("https://evil/?code=<script>") == "", "login: junk is refused");
+  CHECK(gog::login_url().find("client_id=46899977096215655") != std::string::npos &&
+            gog::token_url_for_code("XYZ").find("grant_type=authorization_code&code=XYZ") !=
+                std::string::npos,
+        "login: auth and token URLs");
+  gog::token t;
+  CHECK(gog::parse_token(R"({"expires_in":3600,"scope":"","token_type":"bearer","access_token":"AAA","user_id":"4855","refresh_token":"RRR","session_id":"S"})", &t) &&
+            t.access == "AAA" && t.refresh == "RRR" && t.user_id == "4855" && t.expires_in == 3600,
+        "token response");
+
+  // ---- library ----
+  std::vector<gog::product> lib;
+  int pages = 0;
+  CHECK(gog::parse_library_page(R"({"page":1,"totalPages":2,"products":[{"id":1435827232,"title":"The Ultimate DOOM","image":"//images-1.gog-statics.com/abc","worksOn":{"Windows":true,"Mac":false}},{"id":5,"title":"Mac Only","image":"","worksOn":{"Windows":false}}]})", &lib, &pages) &&
+            pages == 2 && lib.size() == 2 && lib[0].id == 1435827232ull &&
+            lib[0].image == "https://images-1.gog-statics.com/abc" && lib[0].windows && !lib[1].windows,
+        "library page: ids, titles, art, Windows support, page count");
+
+  // ---- builds -> manifest -> depots (real data) ----
+  gog::build_ref b;
+  CHECK(gog::pick_build(slurp(dir + "/builds_1435827232.json"), &b) && b.generation == 2 &&
+            b.link.find("5b88e380953d72f83a6d96d208dde6ad") != std::string::npos,
+        "builds: the newest generation-2 build");
+  gog::build_manifest m;
+  CHECK(gog::parse_build_manifest(slurp(dir + "/build_manifest.json"), &m) &&
+            m.base_product == 1435827232ull && m.install_dir == "DOOM" && m.depots.size() == 5 &&
+            m.dependencies.size() == 1 && m.dependencies[0] == "DOSBox074_2CS" &&
+            m.title == "The Ultimate DOOM",
+        "build manifest: install dir, 5 depots, the DOSBox dependency, title");
+  const auto sel = gog::select_depots(m);
+  CHECK(sel.size() == 5, "depots: English + language-neutral depots of the base game");
+  CHECK(gog::meta_url("8ede5769bb91302e5ec60843fc175da8") ==
+            "https://gog-cdn-fastly.gog.com/content-system/v2/meta/8e/de/8ede5769bb91302e5ec60843fc175da8",
+        "meta URL (galaxy path)");
+
+  gog::depot_manifest dm;
+  CHECK(gog::parse_depot_manifest(slurp(dir + "/depot_8ede5769bb91302e5ec60843fc175da8.json"), &dm) &&
+            dm.files.size() == 14,
+        "depot manifest: 14 game files");
+  bool wad = false, exe = false;
+  uint64_t wad_size = 0;
+  for (const auto& f : dm.files) {
+    if (f.path == "DOOM.WAD") { wad = true; for (const auto& c : f.chunks) wad_size += c.size; }
+    if (f.path == "DOOM.EXE" && f.executable && !f.chunks.empty() && f.chunks[0].compressed_md5.size() == 32) exe = true;
+  }
+  CHECK(wad && wad_size == 12408292, "DOOM.WAD: chunk sizes add up to the real file (12408292 bytes)");
+  CHECK(exe, "DOOM.EXE: executable flag and chunk hashes");
+  gog::depot_manifest conf;
+  CHECK(gog::parse_depot_manifest(slurp(dir + "/depot_4909994b93cd90d43bb1973679d73fe2.json"), &conf) &&
+            conf.files.size() == 7 && conf.files[0].path == "app\\dosbox_doom_single.conf",
+        "depot paths become relative Windows paths");
+
+  // small-files container + unsafe paths
+  gog::depot_manifest sfc;
+  CHECK(gog::parse_depot_manifest(R"({"version":2,"depot":{"items":[
+      {"type":"DepotFile","path":"a/one.txt","chunks":[],"sfcRef":{"offset":10,"size":5}},
+      {"type":"DepotFile","path":"../../evil.dll","chunks":[]},
+      {"type":"DepotFile","path":"C:/abs.dll","chunks":[]},
+      {"type":"DepotDirectory","path":"saves"}],
+      "smallFilesContainer":{"chunks":[{"md5":"m","compressedMd5":"c","size":100,"compressedSize":60}]}}})", &sfc) &&
+            sfc.files.size() == 2 && sfc.files[0].in_sfc && sfc.files[0].sfc_offset == 10 &&
+            sfc.files[0].path == "a\\one.txt" && sfc.files[1].directory && sfc.sfc_chunks.size() == 1,
+        "small-files container; '..' and absolute paths are refused");
+
+  // ---- secure link ----
+  gog::cdn_link link;
+  CHECK(gog::parse_secure_link(R"({"product_id":1435827232,"type":"depot","urls":[{"endpoint_name":"fastly","url_format":"{base_url}/token=nva={expires_at}~dirs={dirs}~token={token}{path}","parameters":{"base_url":"https://gog-cdn-fastly.gog.com/content-system/v2/store/1435827232","path":"/","expires_at":1700000000,"dirs":4,"token":"tok"},"priority":1,"supports_generation":[1,2]}]})", &link) &&
+            gog::chunk_url(link, "2fb977f51bf54bad80cbef9f30129418") ==
+                "https://gog-cdn-fastly.gog.com/content-system/v2/store/1435827232/token=nva=1700000000~dirs=4~token=tok/2f/b9/2fb977f51bf54bad80cbef9f30129418",
+        "secure link: chunk URL from url_format + parameters");
+
+  // ---- launch info ----
+  gog::play_task pt;
+  CHECK(gog::parse_goggame_info(slurp(dir + "/goggame-1435827232.info"), &pt) &&
+            pt.path == "DOSBOX\\dosbox.exe" && pt.arguments.find("dosbox_doom.conf") != std::string::npos &&
+            pt.working_dir == "DOSBOX",
+        "goggame info: primary play task (exe, arguments, working dir)");
+
+  printf("%s (%d failures)\n", g_fail ? "FAIL" : "PASS", g_fail);
+  return g_fail ? 1 : 0;
+}
