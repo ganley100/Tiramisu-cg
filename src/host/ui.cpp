@@ -236,6 +236,48 @@ inline float sx(float v) { return v * (g_w / 1440.0f); }
 inline float sy(float v) { return v * (g_h / 810.0f); }
 inline float sc(float v) { return v * std::min(g_w / 1440.0f, g_h / 810.0f); }
 
+// Game art is Steam's 600x900 portrait poster (2:3). One layout per screen,
+// shared by drawing, mouse hit-testing and controller navigation.
+constexpr float kPosterAspect = 1.5f;  // height / width
+
+struct shelf_layout {
+  float card_w, card_h, gap;
+  int count;  // posters visible in the home row
+};
+// Home row: posters as tall as the space between the hero and the footer
+// allows; as many as fit across, spread edge to edge.
+inline shelf_layout home_shelf_layout(float full_w) {
+  shelf_layout l{};
+  l.card_h = sy(206.0f);
+  l.card_w = l.card_h / kPosterAspect;
+  const float min_gap = sx(14.0f);  // 9 posters across at 1440x810
+  l.count = std::max(1, (int)((full_w + min_gap) / (l.card_w + min_gap)));
+  l.gap = l.count > 1 ? (full_w - l.count * l.card_w) / (float)(l.count - 1) : 0.0f;
+  return l;
+}
+
+struct grid_layout {
+  int cols, vis_rows;
+  float gpad, cgap, cw, ch;
+};
+// Library grid: two full poster rows in the grid card, as many columns as
+// that height allows.
+inline grid_layout library_grid_layout(float right_w, float grid_h) {
+  grid_layout l{};
+  l.gpad = sx(18.0f);
+  l.cgap = sx(16.0f);
+  const float inner_w = right_w - 2.0f * l.gpad;
+  const float avail_h = grid_h - 2.0f * l.gpad;
+  const float ch_max = std::max(1.0f, (avail_h - l.cgap) * 0.5f);
+  const float cw_max = ch_max / kPosterAspect;
+  l.cols = std::max(1, (int)std::ceil((inner_w + l.cgap) / (cw_max + l.cgap)));
+  l.cw = (inner_w - (l.cols - 1) * l.cgap) / (float)l.cols;
+  l.ch = l.cw * kPosterAspect;
+  l.vis_rows = std::max(1, (int)((avail_h + l.cgap) / (l.ch + l.cgap)));
+  return l;
+}
+int g_lib_cols = 7;  // last drawn Library column count (controller up/down)
+
 inline bool ptr_in(float l, float t, float w, float h) {
   return !g_controller_active && g_ptr_x >= l && g_ptr_y >= t &&
          g_ptr_x < l + w && g_ptr_y < t + h;
@@ -1149,12 +1191,12 @@ void draw_home_screen() {
   }
 
   const float cards_y = row_hdr_y + sy(42.0f);
-  // 4 wide-cinema cards (~1.93:1) so Steam cover art & logos fit edge-to-edge
-  // without slicing off the left/right letters of game titles!
-  const int max_cards = 4;
-  const float card_gap = sx(18.0f);
-  const float card_w = (full_w - (float)(max_cards - 1) * card_gap) / (float)max_cards;
-  const float card_h2 = sy(168.0f);
+  // A row of 600x900 Steam library posters (2:3).
+  const shelf_layout shelf = home_shelf_layout(full_w);
+  const int max_cards = shelf.count;
+  const float card_gap = shelf.gap;
+  const float card_w = shelf.card_w;
+  const float card_h2 = shelf.card_h;
 
   if (g_games.empty()) {
     anim_scope ec_a(anim_clk, 0.28f, 0.45f, 0.0f, sy(36.0f), 0.96f,
@@ -1203,17 +1245,18 @@ void draw_home_screen() {
       draw_glass_card(cx, cy, card_w, card_h2, 20.0f, sel);
       ID2D1Bitmap* cover = get_cover_bitmap(gm.key_utf8);
       if (cover) {
-        draw_clipped_cover(cover, cx, cy, card_w, card_h2, rad, 1.0f, true);
+        // The poster carries the title art, so no name label over it.
+        draw_clipped_cover(cover, cx, cy, card_w, card_h2, rad, 1.0f, false);
       } else {
         std::wstring mono_ch = gm.name.empty() ? L"T" : gm.name.substr(0, 1);
-        text_out_line(g_f_stat, cx, cy + sy(26.0f), card_w, sy(66.0f),
-                      mono_ch.c_str(), g_br_accent, DWRITE_TEXT_ALIGNMENT_CENTER);
+        text_out_line(g_f_stat, cx, cy + card_h2 * 0.5f - sy(48.0f), card_w,
+                      sy(66.0f), mono_ch.c_str(), g_br_accent,
+                      DWRITE_TEXT_ALIGNMENT_CENTER);
+        text_out_line(g_f_small, cx + sx(10.0f), cy + card_h2 - sy(40.0f),
+                      card_w - sx(20.0f), sy(28.0f), gm.name.c_str(), g_br_white,
+                      DWRITE_TEXT_ALIGNMENT_CENTER,
+                      DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
       }
-
-      text_out_line(g_f_nav, cx + sx(16.0f), cy + card_h2 - sy(40.0f),
-                    card_w - sx(32.0f), sy(28.0f), gm.name.c_str(), g_br_white,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
       draw_top_specular_rim(cx, cy, card_w, rad, sel ? 0.45f : 0.22f);
       stroke_rrect(cx, cy, card_w, card_h2, rad,
                    sel ? g_br_white : (hov ? g_br_border_hi : g_br_border),
@@ -1573,12 +1616,14 @@ void draw_library_screen() {
   // Right Bottom: 4-Column Cover Art Grid
   draw_glass_card(right_x, grid_y, right_w, grid_h, 24.0f);
 
-  const int cols = 4;
-  const float gpad = sx(18.0f);
-  const float cgap = sx(16.0f);
-  const float cw = (right_w - 2.0f * gpad - (cols - 1) * cgap) / (float)cols;
-  const float ch = cw / 1.92f;
-  const int vis_rows = std::max(1, (int)((grid_h - 2.0f * gpad + cgap) / (ch + cgap)));
+  const grid_layout grid = library_grid_layout(right_w, grid_h);
+  const int cols = grid.cols;
+  g_lib_cols = cols;
+  const float gpad = grid.gpad;
+  const float cgap = grid.cgap;
+  const float cw = grid.cw;
+  const float ch = grid.ch;
+  const int vis_rows = grid.vis_rows;
   const int sel_row = g_selected / cols;
   const int start_row = std::max(0, sel_row - vis_rows + 1);
 
@@ -1599,11 +1644,14 @@ void draw_library_screen() {
 
     draw_glass_card(cx, cy, cw, ch, 16.0f, sel);
     ID2D1Bitmap* cover = get_cover_bitmap(g_games[i].key_utf8);
-    if (cover) draw_clipped_cover(cover, cx, cy, cw, ch, rad, 1.0f, true);
-    text_out_line(g_f_small, cx + sx(12.0f), cy + ch - sy(30.0f), cw - sx(24.0f),
-                  sy(24.0f), g_games[i].name.c_str(), g_br_white,
-                  DWRITE_TEXT_ALIGNMENT_LEADING,
-                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+    if (cover) {
+      draw_clipped_cover(cover, cx, cy, cw, ch, rad, 1.0f, false);
+    } else {
+      text_out_line(g_f_small, cx + sx(8.0f), cy + ch * 0.5f - sy(24.0f),
+                    cw - sx(16.0f), sy(48.0f), g_games[i].name.c_str(), g_br_white,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+    }
     draw_top_specular_rim(cx, cy, cw, rad, sel ? 0.40f : 0.20f);
     stroke_rrect(cx, cy, cw, ch, rad,
                  sel ? g_br_white : (hov ? g_br_border_hi : g_br_border),
@@ -2461,6 +2509,7 @@ void ui_set_usb_state(const std::vector<std::wstring>& volume_summaries,
 }
 
 int ui_library_filter() { return g_lib_filter; }
+int ui_library_columns() { return std::max(1, g_lib_cols); }
 void ui_library_set_filter(int filter) { g_lib_filter = std::clamp(filter, 0, 1); }
 int ui_usb_selected() { return g_usb_selected; }
 void ui_usb_nav_up() {
@@ -2752,12 +2801,13 @@ ui_click ui_hit_test(int x, int y) {
       return {ui_click_type::open_transfer, 0};
     }
 
-    // Continue Playing 4-card widescreen row (matches draw_home_screen)
+    // Poster row (same layout as draw_home_screen)
     const float cards_y = top_y + hero_h + sy(64.0f);
-    const int max_cards = 4;
-    const float card_gap = sx(18.0f);
-    const float card_w = (full_w - (float)(max_cards - 1) * card_gap) / (float)max_cards;
-    const float card_h2 = sy(168.0f);
+    const shelf_layout shelf = home_shelf_layout(full_w);
+    const int max_cards = shelf.count;
+    const float card_gap = shelf.gap;
+    const float card_w = shelf.card_w;
+    const float card_h2 = shelf.card_h;
     const int total = (int)g_games.size();
     int start = (total > max_cards) ? std::clamp(g_selected - 1, 0, total - max_cards) : 0;
     for (int slot = 0; slot < max_cards && (start + slot) < total; ++slot) {
@@ -2837,11 +2887,11 @@ ui_click ui_hit_test(int x, int y) {
                        g_games[g_selected].is_external;
       return {ext ? ui_click_type::install_usb_game : ui_click_type::delete_game, g_selected};
     }
-    const int cols = 4;
-    const float gpad = sx(18.0f), cgap = sx(16.0f);
-    const float cw = (right_w - 2.0f * gpad - (cols - 1) * cgap) / (float)cols;
-    const float ch = cw / 1.92f;
-    const int vis_rows = std::max(1, (int)((grid_h - 2.0f * gpad + cgap) / (ch + cgap)));
+    const grid_layout grid = library_grid_layout(right_w, grid_h);
+    const int cols = grid.cols;
+    const float gpad = grid.gpad, cgap = grid.cgap;
+    const float cw = grid.cw, ch = grid.ch;
+    const int vis_rows = grid.vis_rows;
     const int start_row = std::max(0, (g_selected / cols) - vis_rows + 1);
     for (int i = start_row * cols; i < (int)g_games.size(); ++i) {
       const int r = (i / cols) - start_row, c = i % cols;

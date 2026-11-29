@@ -244,13 +244,49 @@ bool try_load_local_cover(const std::string& game_name,
   }
   const std::string sk = sanitize_key(game_name);
   std::vector<std::string> candidates;
+  // Card art is a 600x900 portrait poster (Steam library_600x900). A cover
+  // the user supplied wins; then the cached Steam poster. The old wide
+  // header/capsule cache (<key>.jpg) is NOT read here, or it would keep
+  // existing games on the old banner forever: see try_load_legacy_cover.
   if (!game_dir.empty()) {
     candidates.push_back(game_dir + "\\cover.jpg");
     candidates.push_back(game_dir + "\\cover.png");
-    candidates.push_back(game_dir + "\\header.jpg");
+    candidates.push_back(game_dir + "\\poster.jpg");
+    candidates.push_back(game_dir + "\\poster.png");
+    candidates.push_back(game_dir + "\\library_600x900_2x.jpg");
+    candidates.push_back(game_dir + "\\library_600x900.jpg");
     candidates.push_back(game_dir + "\\.tiramisu\\cover.jpg");
     candidates.push_back(game_dir + "\\.tiramisu\\cover.png");
   }
+  if (!covers_dir.empty()) {
+    candidates.push_back(covers_dir + "\\" + sk + "_custom.jpg");
+    candidates.push_back(covers_dir + "\\" + sk + "_custom.png");
+    candidates.push_back(covers_dir + "\\" + sk + "_poster.jpg");
+  }
+  for (const auto& p : candidates) {
+    std::vector<uint8_t> bytes;
+    if (read_file_bytes(p, &bytes)) {
+      store_decoded_cover(game_name, bytes.data(), bytes.size(), p);
+      return true;
+    }
+  }
+  return false;
+}
+
+// Pre-poster card art: a game-shipped header.jpg, or the wide Steam
+// header/capsule (or a cover uploaded before _custom existed) cached as
+// <key>.jpg/.png. Used only when no poster could be found or fetched, so an
+// offline console or a non-Steam game still shows its old art.
+bool try_load_legacy_cover(const std::string& game_name,
+                           const std::string& game_dir) {
+  std::string covers_dir;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    covers_dir = g_covers_dir;
+  }
+  const std::string sk = sanitize_key(game_name);
+  std::vector<std::string> candidates;
+  if (!game_dir.empty()) candidates.push_back(game_dir + "\\header.jpg");
   if (!covers_dir.empty()) {
     candidates.push_back(covers_dir + "\\" + sk + ".jpg");
     candidates.push_back(covers_dir + "\\" + sk + ".png");
@@ -423,11 +459,23 @@ void cover_worker_loop() {
       }
     };
 
-    // 1) Card cover art (prefer crisp 616x353 capsule -> 460x215 header)
+    // 1) Card cover art: the 600x900 portrait library poster first, then the
+    //    wide 616x353 capsule / 460x215 header for games that have none.
     if (!have_cover) {
       std::vector<std::string> urls;
+      size_t poster_urls = 0;  // urls[0..poster_urls) are portrait posters
       if (resolved_id > 0) {
         const std::string id_s = std::to_string(resolved_id);
+        // Steam's library_600x900.jpg is served at 300x450; the _2x file is
+        // the real 600x900 poster.
+        for (const char* file : {"library_600x900_2x.jpg", "library_600x900.jpg"}) {
+          urls.push_back(
+              "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/" +
+              id_s + "/" + file);
+          urls.push_back("https://cdn.akamai.steamstatic.com/steam/apps/" + id_s +
+                         "/" + file);
+        }
+        poster_urls = urls.size();
         urls.push_back(
             "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/" +
             id_s + "/capsule_616x353.jpg");
@@ -441,19 +489,29 @@ void cover_worker_loop() {
       if (!fallback_img_url.empty()) urls.push_back(fallback_img_url);
 
       std::vector<uint8_t> img_bytes;
-      for (const auto& u : urls) {
-        if (http_get_bytes(u, &img_bytes)) break;
+      bool got_poster = false;
+      for (size_t i = 0; i < urls.size(); ++i) {
+        if (http_get_bytes(urls[i], &img_bytes)) {
+          got_poster = i < poster_urls;
+          break;
+        }
+        img_bytes.clear();
       }
       if (img_bytes.empty() && resolved_id > 0) {
         query_appdetails();
         if (!ad_header.empty()) http_get_bytes(ad_header, &img_bytes);
       }
+      // Nothing online (offline console, non-Steam title): old art if any.
+      if (img_bytes.empty()) try_load_legacy_cover(job.game_name, job.game_dir);
       if (!img_bytes.empty()) {
         std::string save_path;
         {
           std::lock_guard<std::mutex> lk(g_mu);
           if (!g_covers_dir.empty()) {
-            save_path = g_covers_dir + "\\" + sanitize_key(job.game_name) + ".jpg";
+            // Only a real poster is cached as _poster: a wide fallback goes
+            // to the legacy name so the next boot tries for a poster again.
+            save_path = g_covers_dir + "\\" + sanitize_key(job.game_name) +
+                        (got_poster ? "_poster.jpg" : ".jpg");
           }
         }
         if (!save_path.empty()) {
@@ -467,8 +525,9 @@ void cover_worker_loop() {
                             save_path);
         char msg[192];
         snprintf(msg, sizeof(msg),
-                 "cover_art: fetched card %s (appid=%u, %zu bytes)",
-                 job.game_name.c_str(), resolved_id, img_bytes.size());
+                 "cover_art: fetched %s %s (appid=%u, %zu bytes)",
+                 got_poster ? "poster" : "wide card", job.game_name.c_str(),
+                 resolved_id, img_bytes.size());
         log_line(msg);
       }
     }
@@ -577,7 +636,7 @@ bool cover_art_save_bytes(const std::string& game_name, const uint8_t* data,
     if (!g_covers_dir.empty()) {
       const bool is_png = (len >= 4 && data[0] == 0x89 && data[1] == 'P');
       save_path = g_covers_dir + "\\" + sanitize_key(game_name) +
-                  (is_png ? ".png" : ".jpg");
+                  (is_png ? "_custom.png" : "_custom.jpg");
     }
   }
   if (!save_path.empty()) {
@@ -641,12 +700,12 @@ std::string cover_art_disk_path(const std::string& game_name) {
     return it->second.disk_path;
   }
   if (!g_covers_dir.empty()) {
-    std::string jpg = g_covers_dir + "\\" + sanitize_key(game_name) + ".jpg";
-    FILE* f = fopen(jpg.c_str(), "rb");
-    if (f) { fclose(f); return jpg; }
-    std::string png = g_covers_dir + "\\" + sanitize_key(game_name) + ".png";
-    f = fopen(png.c_str(), "rb");
-    if (f) { fclose(f); return png; }
+    const std::string base = g_covers_dir + "\\" + sanitize_key(game_name);
+    for (const char* suffix : {"_custom.jpg", "_custom.png", "_poster.jpg",
+                               ".jpg", ".png"}) {
+      const std::string p = base + suffix;
+      if (FILE* f = fopen(p.c_str(), "rb")) { fclose(f); return p; }
+    }
   }
   return {};
 }

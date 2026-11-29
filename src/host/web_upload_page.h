@@ -27,7 +27,7 @@ static const char* k_upload_page =
   ".game{background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.09);border-radius:16px;padding:14px;margin-bottom:10px}"
   ".game-top{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}"
   ".game-head{display:flex;align-items:center;gap:12px;min-width:0}"
-  ".cover-thumb{width:84px;height:48px;border-radius:10px;object-fit:cover;background:#16141a;border:1px solid rgba(255,255,255,.12);flex-shrink:0}"
+  ".cover-thumb{width:48px;height:72px;border-radius:10px;object-fit:cover;background:#16141a;border:1px solid rgba(255,255,255,.12);flex-shrink:0}"
   ".game-cfg{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}"
   "@media(max-width:560px){.game-cfg{grid-template-columns:1fr}}"
   "pre{background:#0e0d11;border:1px solid rgba(255,255,255,.09);border-radius:12px;padding:12px;max-height:260px;overflow:auto;font-size:12px;color:#d5cecc;white-space:pre-wrap}"

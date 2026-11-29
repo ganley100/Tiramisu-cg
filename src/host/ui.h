@@ -106,6 +106,8 @@ void ui_set_usb_state(const std::vector<std::wstring>& volume_summaries,
                       bool installing = false, float install_pct = 0.0f,
                       const std::wstring& install_label = {});
 int ui_library_filter();
+// Columns in the Library poster grid as last drawn (controller up/down step).
+int ui_library_columns();
 void ui_library_set_filter(int filter);
 int ui_usb_selected();
 void ui_usb_nav_up();

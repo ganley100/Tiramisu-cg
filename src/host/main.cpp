@@ -3838,12 +3838,13 @@ struct tiramisu_host
             } else if (!want_back) b_btn = false;
             x_btn = want_x;
           } else {
-            // Library screen: 4-column grid nav (L/R ±1, U/D ±4), A Play, X Exe, Y Rescan, Del Uninstall, B Home
+            // Library screen: poster grid nav (L/R ±1, U/D ± one row), A Play, X Exe, Y Rescan, Del Uninstall, B Home
+            const int lib_cols = longan::ui_library_columns();
             if (step_lt && !g_games.empty() && g_selected > 0) --g_selected;
             if (step_rt && !g_games.empty() && g_selected + 1 < (int)g_games.size()) ++g_selected;
-            if (step_up && !g_games.empty()) g_selected = std::max(0, g_selected - 4);
+            if (step_up && !g_games.empty()) g_selected = std::max(0, g_selected - lib_cols);
             if (step_dn && !g_games.empty())
-              g_selected = std::min((int)g_games.size() - 1, g_selected + 4);
+              g_selected = std::min((int)g_games.size() - 1, g_selected + lib_cols);
             static bool del_k_was = false;
             const bool want_del = !km_lock && launcher_key(0x2E /*VK_DELETE*/);
             if (want_del && !del_k_was) {
