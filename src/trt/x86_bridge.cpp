@@ -7,6 +7,8 @@
 // writes the 32-bit result back to EAX.
 #include "x86_cpu.h"
 #include "x86_com.h"
+extern "C" int x86_user32_special(x86_context* ctx, const char* module, const char* symbol,
+                                  const uint32_t* args, uint32_t* out);
 #include "apiset.h"
 #include "trt.h"
 #include "images.h"
@@ -17,6 +19,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <vector>
+#include <algorithm>
 
 // MSVC has no POSIX strcasecmp/strncasecmp; map to the _stricmp family.
 #if defined(_WIN32) && !defined(strcasecmp)
@@ -128,6 +133,14 @@ static uint32_t x86_call_fn(x86_context* ctx, void* fn, const char* module,
         if (sym_eq(symbol, "_telli64")) ctx->regs.edx = (uint32_t)(r >> 32);
         if (sym_eq(symbol, "_ultoa")) return r ? args[1] : 0;
     }
+    // A bridge that returns a pointer into the guest's own memory (strrchr,
+    // strstr, _strdup into the guest heap, getenv...) returns a HOST address
+    // base + va. Hand the guest its 32-bit VA: the truncated host value is
+    // garbage that crashed the whole app the next time it was dereferenced
+    // (DOSBox: strrchr's result fed back into strrchr).
+    if (ctx->mem.base && r >= (uint64_t)(uintptr_t)ctx->mem.base &&
+        r < (uint64_t)(uintptr_t)ctx->mem.base + 0x100000000ull)
+        return (uint32_t)(r - (uint64_t)(uintptr_t)ctx->mem.base);
     return (uint32_t)r;
 }
 
@@ -208,6 +221,10 @@ static int lookup_arg_count(const char* module, const char* symbol) {
     static const arg_ent k_args[] = {
         // kernel32
         {"kernel32","GetModuleHandleA",1},{"kernel32","GetModuleHandleW",1},
+        {"kernel32","AddAtomA",1},{"kernel32","FindAtomA",1},
+        {"kernel32","GetAtomNameA",3},{"kernel32","DeleteAtom",1},
+        {"kernel32","GlobalAddAtomA",1},{"kernel32","GlobalFindAtomA",1},
+        {"kernel32","GlobalGetAtomNameA",3},{"kernel32","GlobalDeleteAtom",1},
         {"kernel32","GetProcAddress",2},{"kernel32","LoadLibraryA",1},
         {"kernel32","LoadLibraryW",1},{"kernel32","LoadLibraryExA",3},
         {"kernel32","LoadLibraryExW",3},{"kernel32","FreeLibrary",1},
@@ -1620,7 +1637,49 @@ static int sym_eq(const char* a, const char* b) { return strcmp(a, b) == 0; }
 
 // __cdecl / variadic exports: the CALLER cleans the stack, so the trap
 // dispatcher pops only the return address.
+// A C runtime DLL: every export is __cdecl (the caller pops its arguments),
+// except _CxxThrowException. Treating them as stdcall made the bridge pop the
+// arguments a second time and shifted the guest's stack (DOSBox's MinGW
+// startup: __set_app_type, __getmainargs, __p__fmode...).
+static int is_crt_module(const char* module) {
+    if (!module) return 0;
+    char m[64];
+    size_t n = 0;
+    for (; module[n] && module[n] != '.' && n + 1 < sizeof(m); ++n)
+        m[n] = (char)((module[n] >= 'A' && module[n] <= 'Z') ? module[n] + 32 : module[n]);
+    m[n] = 0;
+    return strcmp(m, "msvcrt") == 0 || strncmp(m, "msvcr", 5) == 0 ||
+           strncmp(m, "msvcp", 5) == 0 || strcmp(m, "ucrtbase") == 0 ||
+           strncmp(m, "vcruntime", 9) == 0 || strncmp(m, "api-ms-win-crt-", 15) == 0 ||
+           strcmp(m, "crtdll") == 0;
+}
+
+// Exact stack bytes of every __stdcall function in the Windows SDK headers
+// (tools/gen-x86-abi.sh). The callee must pop exactly this much; a guessed
+// count shifts the 32-bit game's stack (DOSBox: SetConsoleTitleA guessed as
+// 4 arguments, GetEnvironmentVariableA listed as 2 instead of 3).
+struct x86_sdk_abi { const char* name; int bytes; };
+static const x86_sdk_abi k_x86_sdk_abi[] = {
+#include "x86_abi_sdk.inc"
+};
+
+// Stack slots (4-byte arguments) of a Windows API, or -1 when it is not a
+// __stdcall function the SDK declares.
+extern "C" int x86_sdk_arg_slots(const char* symbol) {
+    if (!symbol || !symbol[0]) return -1;
+    size_t lo = 0, hi = sizeof(k_x86_sdk_abi) / sizeof(k_x86_sdk_abi[0]);
+    while (lo < hi) {
+        const size_t mid = (lo + hi) / 2;
+        const int c = strcmp(k_x86_sdk_abi[mid].name, symbol);
+        if (c == 0) return k_x86_sdk_abi[mid].bytes / 4;
+        if (c < 0) lo = mid + 1; else hi = mid;
+    }
+    return -1;
+}
+
 static int lookup_cdecl(const char* module, const char* symbol) {
+    if (is_crt_module(module))
+        return !(symbol && strcmp(symbol, "_CxxThrowException") == 0);
     if (mod_eq(module, "msvcrt") && (sym_eq(symbol, "_telli64") ||
         sym_eq(symbol, "_ultoa") || sym_eq(symbol, "strspn"))) return 1;
     static const char* k_cdecl[] = {
@@ -1823,6 +1882,84 @@ static int x86_pe32_runtime(x86_context* ctx, const char* module,
                             const char* symbol, const uint32_t* args,
                             uint32_t* out) {
     if (!ctx->mem.base) return 0;  // 64-bit guest: the classic bridges apply
+
+    // Local atom table (AddAtom / FindAtom / GetAtomName / DeleteAtom). MinGW's
+    // startup keeps its shared-pointer handshake in atoms and asserts when
+    // GetAtomNameA fails. Atoms 0xC000+ are strings; "#123" / MAKEINTATOM(n)
+    // below 0xC000 are integer atoms, as on Windows.
+    if (mod_eq(module, "kernel32") &&
+        (sym_eq(symbol, "AddAtomA") || sym_eq(symbol, "FindAtomA") ||
+         sym_eq(symbol, "GetAtomNameA") || sym_eq(symbol, "DeleteAtom") ||
+         sym_eq(symbol, "GlobalAddAtomA") || sym_eq(symbol, "GlobalFindAtomA") ||
+         sym_eq(symbol, "GlobalGetAtomNameA") || sym_eq(symbol, "GlobalDeleteAtom"))) {
+        static std::vector<std::string> atoms;  // index i = atom 0xC000 + i
+        static std::vector<int> refs;
+        const char* sym = symbol;
+        if (strncmp(sym, "Global", 6) == 0) sym += 6;
+        auto read_str = [&](uint32_t va, std::string* str) {
+            str->clear();
+            for (uint32_t i = 0; i < 255; ++i) {
+                const uint8_t c = x86_mem_read8(ctx, va + i);
+                if (!c) break;
+                str->push_back((char)c);
+            }
+        };
+        auto int_atom = [](const std::string& str, uint32_t* v) {
+            if (str.size() < 2 || str[0] != '#') return false;
+            uint32_t n = 0;
+            for (size_t i = 1; i < str.size(); ++i) {
+                if (str[i] < '0' || str[i] > '9') return false;
+                n = n * 10 + (uint32_t)(str[i] - '0');
+            }
+            *v = n;
+            return n > 0 && n < 0xC000;
+        };
+        auto find = [&](const std::string& str) -> uint32_t {
+            for (size_t i = 0; i < atoms.size(); ++i)
+                if (refs[i] > 0 && strcasecmp(atoms[i].c_str(), str.c_str()) == 0)
+                    return 0xC000u + (uint32_t)i;
+            return 0;
+        };
+        if (!strcmp(sym, "AddAtomA") || !strcmp(sym, "FindAtomA")) {
+            const uint32_t a0 = args[0];
+            if (a0 && a0 < 0xC000) { *out = a0; return 1; }  // MAKEINTATOM
+            std::string str;
+            read_str(a0, &str);
+            uint32_t v = 0;
+            if (int_atom(str, &v)) { *out = v; return 1; }
+            uint32_t at = find(str);
+            if (!strcmp(sym, "AddAtomA")) {
+                if (at) ++refs[at - 0xC000u];
+                else if (!str.empty() && atoms.size() < 0x3FFF) {
+                    atoms.push_back(str);
+                    refs.push_back(1);
+                    at = 0xC000u + (uint32_t)(atoms.size() - 1);
+                }
+            }
+            if (!at) ctx->last_error = 2;  // ERROR_FILE_NOT_FOUND
+            *out = at;
+            return 1;
+        }
+        if (!strcmp(sym, "GetAtomNameA")) {
+            const uint32_t atom = args[0] & 0xFFFF, buf = args[1], size = args[2];
+            std::string name;
+            if (atom && atom < 0xC000) name = "#" + std::to_string(atom);
+            else if (atom >= 0xC000 && atom - 0xC000u < atoms.size() && refs[atom - 0xC000u] > 0)
+                name = atoms[atom - 0xC000u];
+            if (name.empty() || !buf || !size) { ctx->last_error = 6; *out = 0; return 1; }
+            const uint32_t n = std::min<uint32_t>((uint32_t)name.size(), size - 1);
+            for (uint32_t i = 0; i < n; ++i) x86_mem_write8(ctx, buf + i, (uint8_t)name[i]);
+            x86_mem_write8(ctx, buf + n, 0);
+            *out = n;
+            return 1;
+        }
+        // DeleteAtom: 0 on success
+        const uint32_t atom = args[0] & 0xFFFF;
+        if (atom >= 0xC000 && atom - 0xC000u < atoms.size() && refs[atom - 0xC000u] > 0)
+            --refs[atom - 0xC000u];
+        *out = 0;
+        return 1;
+    }
 
     if (mod_eq(module, "kernel32") && sym_eq(symbol, "ExitProcess")) {
         // An emulated guest can exit without ending the hosting UWP app.
@@ -2218,6 +2355,20 @@ extern "C" uint32_t x86_dispatch_import(x86_context* ctx, int trap_index,
 
     int cdecl_call = lookup_cdecl(module, symbol);
     int nargs = lookup_arg_count(module, symbol);
+    // A Windows API's real stack size wins over the hand table and over
+    // guessing (C runtime exports are cdecl; the caller pops those).
+    if (!cdecl_call && !is_crt_module(module)) {
+        const int sdk = x86_sdk_arg_slots(symbol);
+        if (sdk >= 0) {
+            if (nargs >= 0 && nargs != sdk && ctx->log) {
+                char buf[192];
+                snprintf(buf, sizeof(buf), "x86_bridge: %s!%s pops %d args (SDK), not %d",
+                         module, symbol, sdk, nargs);
+                ctx->log(buf);
+            }
+            nargs = sdk;
+        }
+    }
     if (nargs < 0) {
         nargs = trt_dynamic_deduce_arg_count(module, symbol);
         char buf[256];
@@ -2228,6 +2379,13 @@ extern "C" uint32_t x86_dispatch_import(x86_context* ctx, int trap_index,
     }
 
     uint32_t result = 0;
+    // 32-bit window layer (x86_user32.cpp): x86 WNDCLASS / MSG layouts and
+    // guest window procedures. Stack size comes from the SDK table above.
+    if (!cdecl_call && x86_user32_special(ctx, module, symbol, args, &result)) {
+        *out_nargs = nargs;
+        *out_cdecl = 0;
+        return result;
+    }
     {
         int com_nargs = 0;
         if (x86_com_special_import(ctx, module, symbol, args, &result, &com_nargs)) {

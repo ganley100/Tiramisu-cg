@@ -628,10 +628,67 @@ extern "C" uint32_t x86_com_dispatch(x86_context* ctx, int trap_index, int* out_
   return hr;
 }
 
+namespace {
+// COM factories whose interfaces the 32-bit bridge does not describe yet.
+// Their 64-bit bridges would write a 64-bit object pointer into the game's
+// 32-bit out-parameter; the game then calls through the truncated pointer and
+// the whole app dies. Until each is bridged they fail cleanly, the way a PC
+// without that component would, so games fall back (SDL: DirectDraw -> GDI;
+// no DirectSound -> no sound). {module prefix, symbol, stack args, out-param
+// index (-1: returns the object), failure HRESULT}
+struct com_factory_gap {
+  const char* module;
+  const char* symbol;
+  int nargs;
+  int out_arg;
+  uint32_t hr;
+};
+const com_factory_gap k_factory_gaps[] = {
+    {"ddraw", "DirectDrawCreate", 3, 1, 0x80004001u},        // E_NOTIMPL
+    {"ddraw", "DirectDrawCreateEx", 4, 1, 0x80004001u},
+    {"ddraw", "DirectDrawCreateClipper", 3, 1, 0x80004001u},
+    {"dsound", "DirectSoundCreate", 3, 1, 0x88780078u},      // DSERR_NODRIVER
+    {"dsound", "DirectSoundCreate8", 3, 1, 0x88780078u},
+    {"dsound", "DirectSoundCaptureCreate", 3, 1, 0x88780078u},
+    {"dsound", "DirectSoundCaptureCreate8", 3, 1, 0x88780078u},
+    {"dsound", "DirectSoundFullDuplexCreate", 10, 8, 0x88780078u},
+    {"dinput8", "DirectInput8Create", 5, 3, 0x80040154u},    // REGDB_E_CLASSNOTREG
+    {"dinput", "DirectInputCreateA", 4, 2, 0x80040154u},
+    {"dinput", "DirectInputCreateW", 4, 2, 0x80040154u},
+    {"dinput", "DirectInputCreateEx", 5, 3, 0x80040154u},
+    {"d3d8", "Direct3DCreate8", 1, -1, 0},
+    {"xaudio2", "XAudio2Create", 3, 0, 0x88960001u},         // XAUDIO2_E_INVALID_CALL
+    {"ole32", "CoCreateInstance", 5, 4, 0x80040154u},
+    {"combase", "CoCreateInstance", 5, 4, 0x80040154u},
+    {"ole32", "CoGetClassObject", 5, 4, 0x80040154u},
+};
+
+bool module_is(const char* module, const char* prefix) {
+  const size_t n = strlen(prefix);
+  if (strncasecmp(module, prefix, n) != 0) return false;
+  // "dinput8.dll" must not match "dinput"; "xaudio2_9.dll" matches "xaudio2"
+  const char c = module[n];
+  if (c == 0 || c == '.') return true;
+  return !strcmp(prefix, "xaudio2") && c == '_';
+}
+}  // namespace
+
 extern "C" int x86_com_special_import(x86_context* ctx, const char* module,
                                       const char* symbol, const uint32_t* args,
                                       uint32_t* out, int* out_nargs) {
   if (!module || !symbol) return 0;
+  for (const auto& g : k_factory_gaps) {
+    if (strcmp(symbol, g.symbol) != 0 || !module_is(module, g.module)) continue;
+    if (g.out_arg >= 0 && args[g.out_arg]) x86_mem_write32(ctx, args[g.out_arg], 0);
+    *out = g.hr;
+    *out_nargs = g.nargs;
+    char b[192];
+    snprintf(b, sizeof(b),
+             "x86 com: %s!%s is not bridged for 32-bit games yet - failed cleanly (0x%08X)",
+             module, symbol, g.hr);
+    log(ctx, b);
+    return 1;
+  }
   const bool d3d9 = !strncasecmp(module, "d3d9", 4) && (module[4] == 0 || module[4] == '.');
   if (!d3d9) return 0;
   if (!strcmp(symbol, "Direct3DCreate9")) {

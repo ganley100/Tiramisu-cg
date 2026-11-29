@@ -1,0 +1,39 @@
+// Headers whose __stdcall functions tools/gen-x86-abi.sh measures.
+#define _WIN32_WINNT 0x0A00
+#include <winsock2.h>
+#include <windows.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <mmsystem.h>
+#include <shlobj.h>
+#include <shellapi.h>
+#include <shlwapi.h>
+#include <objbase.h>
+#include <commctrl.h>
+#include <commdlg.h>
+#include <winver.h>
+#include <psapi.h>
+#include <tlhelp32.h>
+#include <dbghelp.h>
+#include <iphlpapi.h>
+#include <wininet.h>
+#include <winhttp.h>
+#include <setupapi.h>
+#include <imm.h>
+#include <d3d9.h>
+#include <d3d11.h>
+#include <dxgi.h>
+#include <dsound.h>
+#include <xinput.h>
+#include <xaudio2.h>
+#define DIRECTINPUT_VERSION 0x0800
+#include <dinput.h>
+#include <ddraw.h>
+#include <wincrypt.h>
+#include <bcrypt.h>
+#include <winternl.h>
+#include <powrprof.h>
+#include <dwmapi.h>
+#include <uxtheme.h>
+#include <hidsdi.h>
+#include <setupapi.h>

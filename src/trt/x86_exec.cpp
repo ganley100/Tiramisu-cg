@@ -719,9 +719,10 @@ uint32_t x86_call_guest(x86_context* ctx, uint32_t fn, const uint32_t* args, int
     ctx->regs.esp = sp;
     ctx->regs.eip = fn;
 
-    // Handlers are short; a bound keeps a broken handler from wedging us.
-    long guard = 0;
-    while (ctx->running && ctx->regs.eip != ctx->seh_sentinel && guard++ < 2000000L) {
+    // A bound keeps a broken handler from wedging us. Window procedures run
+    // here too, and a game may do real work in WM_CREATE, so it is generous.
+    long long guard = 0;
+    while (ctx->running && ctx->regs.eip != ctx->seh_sentinel && guard++ < 500000000LL) {
         int r = x86_jit_step(ctx);
         if (r < 0) break;
         if (r == 0 && x86_step(ctx) != 0) break;
@@ -1021,6 +1022,10 @@ int x86_step(x86_context* ctx) {
     if (op == 0xF9) { ctx->regs.eflags |= X86_CF; return 0; }
     if (op == 0xF8) { ctx->regs.eflags &= ~X86_CF; return 0; }
     if (op == 0xF5) { ctx->regs.eflags ^= X86_CF; return 0; }
+    // ---- CLD / STD (0xFC / 0xFD): the direction flag every MSVC memset,
+    // memcpy and string routine clears first ----
+    if (op == 0xFC) { ctx->regs.eflags &= ~(uint32_t)X86_DF; return 0; }
+    if (op == 0xFD) { ctx->regs.eflags |= (uint32_t)X86_DF; return 0; }
 
     // ---- INT imm8 (0xCD) ----
     // 0xCD 0x03 is a breakpoint; any other vector (0x29 = MSVC __fastfail, the
