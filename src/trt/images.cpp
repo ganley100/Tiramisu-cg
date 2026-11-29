@@ -57,6 +57,10 @@ std::mutex g_img_mu;
 const trt_backend* g_be = nullptr;
 trt_resolver g_rs;
 char g_search_dir[512] = "";
+// 32-bit runtime DLLs (Wine's msvcrt / msvcr* / msvcp*, built as PE32 by
+// tools/build-x86-runtime.sh and shipped in the package). Set only while a
+// PE32 game runs, so a 64-bit game never sees them.
+char g_x86_dll_dir[512] = "";
 char g_content_root[512] = "";
 char g_content_image_drive = 0;
 char g_set_dll_dir[512] = "";
@@ -267,6 +271,10 @@ int trt_runtime_find_dll(const char* name_or_rel, char* out, size_t cap) {
   if (g_search_dir[0] && probe_dll_in_dir(g_search_dir, name_or_rel, out, cap)) {
     return 0;
   }
+  // 2b. The 32-bit runtime DLLs (after the game's own copies)
+  if (g_x86_dll_dir[0] && probe_dll_in_dir(g_x86_dll_dir, name_or_rel, out, cap)) {
+    return 0;
+  }
   // 3. SetDllDirectoryW path
   if (g_set_dll_dir[0] &&
       probe_dll_in_dir(g_set_dll_dir, name_or_rel, out, cap)) {
@@ -301,6 +309,11 @@ int trt_runtime_find_dll(const char* name_or_rel, char* out, size_t cap) {
 const trt_backend* trt_runtime_backend(void) { return g_be; }
 
 const char* trt_runtime_search_dir(void) { return g_search_dir; }
+
+void trt_runtime_set_x86_dll_dir(const char* dir) {
+  if (dir) snprintf(g_x86_dll_dir, sizeof(g_x86_dll_dir), "%s", dir);
+  else g_x86_dll_dir[0] = 0;
+}
 
 trt_resolver* trt_runtime_resolver(void) { return &g_rs; }
 

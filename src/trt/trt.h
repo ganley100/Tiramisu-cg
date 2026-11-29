@@ -280,6 +280,9 @@ extern void trt_stub_thunk(void);
 void trt_modules_register_defaults(void);
 
 // bridge + vfs boot (declared for hosts/tests; defined in bridge_kernel32.cpp)
+// Directory of the 32-bit runtime DLLs (Wine msvcrt & co., PE32) searched
+// after the game's directory; set for PE32 games only, NULL clears it.
+void trt_runtime_set_x86_dll_dir(const char* dir);
 void trt_bridge_boot(const trt_backend* be);
 int trt_bridge_register_kernel32(void);
 void trt_bridge_new_thread_id(u32 id);

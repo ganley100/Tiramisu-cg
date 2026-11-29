@@ -1190,6 +1190,8 @@ int main(int argc, char** argv) {
     else { g_run32 = 1; exe_mode = 1; }  // --run32 implies the EXE boot phase
     ++first;
   }
+  // The 32-bit runtime DLLs (Wine msvcrt & co.), as the host sets for PE32 games.
+  if (const char* x86dir = getenv("TRT_X86_DLL_DIR")) trt_runtime_set_x86_dll_dir(x86dir);
   if (argc <= first) {
     printf("usage: test_corpus_run [--exe] [--mock-d3d11] [--run32] <pe> ...\n");
     printf("       test_corpus_run --synth <game-dir> ...\n");

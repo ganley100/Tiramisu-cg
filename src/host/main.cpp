@@ -2117,6 +2117,21 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
     snprintf(line, sizeof(line), "trt: launching %s (%zu bytes)", exe_path.c_str(),
              buf.size());
     longan::log_line(line);
+    // A 32-bit (PE32) game resolves msvcrt / msvcr* / msvcp* from the 32-bit
+    // runtime DLLs shipped in the package (x86\, Wine's, run on the x86
+    // engine); a 64-bit game never sees that folder.
+    {
+      bool pe32 = false;
+      if (buf.size() > 0x40) {
+        uint32_t lfanew = 0;
+        memcpy(&lfanew, buf.data() + 0x3C, 4);
+        if (lfanew + 6 < buf.size())
+          pe32 = buf[lfanew + 4] == 0x4C && buf[lfanew + 5] == 0x01;  // IMAGE_FILE_MACHINE_I386
+      }
+      static std::string x86_dir;
+      x86_dir = package_install_path() + "\\x86";
+      trt_runtime_set_x86_dll_dir(pe32 ? x86_dir.c_str() : nullptr);
+    }
     r.map_rc = trt_map_pe(&be, runtime_rs, buf.data(), buf.size(), &img);
   }
   log_guest_memory("after image load");
