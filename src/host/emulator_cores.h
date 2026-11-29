@@ -25,6 +25,16 @@ inline emulator_core_info emulator_core_for(const std::string& platform) {
     return {kPlatformPS3, "RPCS3", false,
             "PS3 core (RPCS3) is not built into this version of Tiramisu yet"};
   }
+  if (platform == kPlatformXbox360) {
+    // Xenia (BSD-3): native D3D12 backend; port notes in docs/xbox-cores.md.
+    return {kPlatformXbox360, "Xenia", false,
+            "Xbox 360 core (Xenia) is not built into this version of Tiramisu yet"};
+  }
+  if (platform == kPlatformXbox) {
+    // xemu (GPL-2.0): needs the user's own MCPX boot ROM, BIOS and HDD image.
+    return {kPlatformXbox, "xemu", false,
+            "Original Xbox core (xemu) is not built into this version of Tiramisu yet"};
+  }
   return {platform, "", false, "No emulator core for platform '" + platform + "'"};
 }
 

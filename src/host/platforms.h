@@ -19,15 +19,20 @@ namespace longan {
 // Stable ids (stored in game_entry::platform, used for collections & cores).
 inline constexpr const char* kPlatformPC = "pc";
 inline constexpr const char* kPlatformPS3 = "ps3";
+inline constexpr const char* kPlatformXbox360 = "xbox360";
+inline constexpr const char* kPlatformXbox = "xbox";  // original Xbox
 
 // Shelf order of platform collections.
 inline const std::vector<std::string>& platform_order() {
-  static const std::vector<std::string> order = {kPlatformPC, kPlatformPS3};
+  static const std::vector<std::string> order = {kPlatformPC, kPlatformXbox360,
+                                                  kPlatformXbox, kPlatformPS3};
   return order;
 }
 
 inline const wchar_t* platform_label(const std::string& id) {
   if (id == kPlatformPS3) return L"PS3";
+  if (id == kPlatformXbox360) return L"X360";
+  if (id == kPlatformXbox) return L"XBOX";
   return L"PC";
 }
 

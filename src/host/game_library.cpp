@@ -6,6 +6,7 @@
 #include "cover_art.h"
 #include "host_log.h"
 #include "platforms.h"
+#include "xbox_disc.h"
 #include "steam_install.h"
 #include "usb_storage.h"
 #include "../trt/engine_synthesizer.h"
@@ -23,6 +24,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <sstream>
 
 namespace longan {
@@ -274,6 +276,59 @@ void scan_compat_iso(trt_iso* iso, const std::string& rel, char* out,
   scan_compat_stream(is, out, cap);
 }
 
+namespace {
+
+// XDVDFS reader over a disc image file (64-bit offsets).
+struct image_file_reader {
+  std::shared_ptr<std::ifstream> f;
+  explicit image_file_reader(const std::string& path)
+      : f(std::make_shared<std::ifstream>(path, std::ios::binary)) {}
+  xdvdfs_reader fn() const {
+    auto file = f;
+    return [file](uint64_t off, void* dst, size_t n) {
+      if (!*file) file->clear();
+      file->seekg((std::streamoff)off, std::ios::beg);
+      if (!*file) return false;
+      file->read(static_cast<char*>(dst), (std::streamsize)n);
+      return (size_t)file->gcount() == n;
+    };
+  }
+};
+
+// Original Xbox / Xbox 360 disc image -> shelf entry (true when it was one).
+bool add_xbox_image(std::vector<game_entry>& games, const std::string& dir,
+                    const std::string& image, const std::string& fallback_name,
+                    char drive_tag, bool loose) {
+  image_file_reader rd(image);
+  if (!*rd.f) return false;
+  const xbox_disc_info info = probe_xbox_disc(rd.fn());
+  if (info.platform.empty()) return false;
+  game_entry ge;
+  ge.platform = info.platform;
+  ge.name = info.title.empty() ? fallback_name : info.title;
+  ge.title_id = info.title_id;
+  ge.dir = dir;
+  ge.image = image;
+  ge.exe = info.platform == kPlatformXbox360 ? "default.xex" : "default.xbe";
+  ge.exes.push_back(ge.exe);
+  ge.input_mode = "controller";
+  if (drive_tag) {
+    ge.is_external = true;
+    ge.source_label = std::string("USB ") + drive_tag + ":";
+  }
+  char line[800];
+  snprintf(line, sizeof(line), "shelf: %s is an %s disc image (%s%s%s)", image.c_str(),
+           info.platform == kPlatformXbox360 ? "Xbox 360" : "original Xbox",
+           ge.name.c_str(), ge.title_id.empty() ? "" : ", ", ge.title_id.c_str());
+  log_line(line);
+  // a loose image's "dir" is the whole games folder: no per-game cover.jpg there
+  cover_art_request(ge.name, loose ? std::string() : ge.dir, 0, ge.platform);
+  games.push_back(std::move(ge));
+  return true;
+}
+
+}  // namespace
+
 void scan_game_entry(
     std::vector<game_entry>& games,
     const std::string& root, const std::string& n, bool is_dir,
@@ -307,6 +362,10 @@ void scan_game_entry(
     for (const auto& existing : games)
       if (!_stricmp(existing.image.c_str(), img_path.c_str())) dup_img = true;
     if (dup_img) return;
+    // Xbox / Xbox 360 discs use XDVDFS, which the ISO9660/UDF reader rejects.
+    if (ext == ".iso" &&
+        add_xbox_image(games, root, img_path, n.substr(0, dot), drive_tag, true))
+      return;
     trt_iso* iso = trt_iso_open(img_path.c_str());
     if (!iso) {
       char line[600];
@@ -400,6 +459,58 @@ void scan_game_entry(
       cover_art_request(ge.name, ge.dir, 0, ge.platform);
       games.push_back(std::move(ge));
       return;
+    }
+  }
+  // Xbox / Xbox 360: extracted discs (default.xex / default.xbe at the top)
+  // or a folder holding the disc image.
+  {
+    auto file_exists = [&](const std::string& rel) {
+      const DWORD at = GetFileAttributesA((gdir + "\\" + rel).c_str());
+      return at != INVALID_FILE_ATTRIBUTES && !(at & FILE_ATTRIBUTE_DIRECTORY);
+    };
+    const bool xex = file_exists("default.xex");
+    const bool xbe = !xex && file_exists("default.xbe");
+    if (xex || xbe) {
+      game_entry ge;
+      ge.platform = xex ? kPlatformXbox360 : kPlatformXbox;
+      ge.name = disp;
+      ge.dir = gdir;
+      ge.exe = xex ? "default.xex" : "default.xbe";
+      ge.exes.push_back(ge.exe);
+      ge.input_mode = "controller";
+      if (drive_tag) {
+        ge.is_external = true;
+        ge.source_label = std::string("USB ") + drive_tag + ":";
+      }
+      if (xbe) {
+        std::ifstream xf(gdir + "\\default.xbe", std::ios::binary);
+        std::vector<uint8_t> hdr(64 * 1024);
+        xf.read(reinterpret_cast<char*>(hdr.data()), (std::streamsize)hdr.size());
+        hdr.resize((size_t)xf.gcount());
+        const xbe_info x = parse_xbe(hdr.data(), hdr.size());
+        if (x.ok) {
+          if (!x.title.empty()) ge.name = x.title;
+          ge.title_id = x.title_id;
+        }
+      }
+      char line[700];
+      snprintf(line, sizeof(line), "shelf: %s is an extracted %s game (%s)", gdir.c_str(),
+               xex ? "Xbox 360" : "original Xbox", ge.name.c_str());
+      log_line(line);
+      cover_art_request(ge.name, ge.dir, 0, ge.platform);
+      games.push_back(std::move(ge));
+      return;
+    }
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA((gdir + "\\*.iso").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+      bool added = false;
+      do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+          added = add_xbox_image(games, gdir, gdir + "\\" + fd.cFileName, disp, drive_tag, false);
+      } while (!added && FindNextFileA(h, &fd));
+      FindClose(h);
+      if (added) return;
     }
   }
   std::vector<exe_cand> cands;
@@ -578,6 +689,8 @@ std::vector<std::pair<std::string, std::string>> snapshot_prev_choice(
 
 std::wstring infer_engine_label(const game_entry& ge) {
   if (ge.platform == kPlatformPS3) return L"PlayStation 3";
+  if (ge.platform == kPlatformXbox360) return L"Xbox 360";
+  if (ge.platform == kPlatformXbox) return L"Original Xbox";
   const std::string c = lower_ascii(ge.compat);
   if (c.find("anti-cheat") != std::string::npos) return L"Anti-Cheat (Blocked)";
   if (ge.synthesized && !ge.engine_name.empty()) {

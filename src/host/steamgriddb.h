@@ -52,6 +52,8 @@ inline void platform_era(const std::string& platform, int* from, int* to) {
   *from = 0;
   *to = 0;
   if (platform == "ps3") { *from = 2006; *to = 2017; }
+  if (platform == "xbox360") { *from = 2005; *to = 2016; }
+  if (platform == "xbox") { *from = 2001; *to = 2009; }
 }
 
 // Pick the search result that is this game. Name similarity decides; for an

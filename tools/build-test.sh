@@ -855,6 +855,8 @@ clang++ -std=c++20 -O2 -Wall -no-pie tests/test_platforms.cpp -o "$out/test_plat
 "$out/test_platforms"
 clang++ -std=c++20 -O2 -Wall -no-pie tests/test_steamgriddb.cpp -o "$out/test_steamgriddb"
 "$out/test_steamgriddb"
+clang++ -std=c++20 -O2 -Wall -no-pie tests/test_xbox_disc.cpp -o "$out/test_xbox_disc"
+"$out/test_xbox_disc"
 
 # --- 34b. Settings linkage: the bridges' weak extern "C" hooks must resolve
 #          to settings.cpp and forward the stored values (they used to stay
