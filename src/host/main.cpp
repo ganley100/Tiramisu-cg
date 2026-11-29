@@ -3840,8 +3840,10 @@ struct tiramisu_host
         } else if (!g_guest_running.load() && g_screen == longan::UI_SHELF) {
           // Home screen: Left/Right (or Up/Down) moves across Continue Playing cards,
           // A launches (or opens Tools if empty), X cycles exe, Y jumps to Tools/Transfer.
-          if ((step_lt || step_up) && !g_games.empty() && g_selected > 0) --g_selected;
-          if ((step_rt || step_dn) && !g_games.empty() && g_selected + 1 < (int)g_games.size()) ++g_selected;
+          // PS4-style row: Left/Right move along the tiles, Down opens the Library.
+          if (step_lt && !g_games.empty() && g_selected > 0) --g_selected;
+          if (step_rt && !g_games.empty() && g_selected + 1 < (int)g_games.size()) ++g_selected;
+          if (step_dn && !g_setup_active) on_screen_enter(longan::UI_LIBRARY);
           if (want_go && !a_btn) {
             a_btn = true;
             if (g_setup_active && g_setup_done) {

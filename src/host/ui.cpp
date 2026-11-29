@@ -1033,397 +1033,235 @@ void draw_controller_footer(const std::vector<std::pair<wchar_t, const wchar_t*>
 // ============================================================================
 // SCREEN 1: HOME (Exact App.tsx + IMG_4524 layout with REAL installed games)
 // ============================================================================
+// PS4-style Home: the selected game's art fills the screen, one row of
+// square tiles (nearly touching; the selected one larger, always first),
+// then its title, details and actions. Shared by drawing and hit-testing.
+struct home_layout {
+  float x0, row_y, big, small, gap;
+  float title_y, meta_y;
+  float btn_y, btn_h, btn_x[3], btn_w[3];
+  float info_y;
+};
+inline home_layout home_layout_get() {
+  home_layout l{};
+  l.x0 = sx(64.0f);
+  l.row_y = sy(150.0f);
+  l.big = sy(232.0f);
+  l.small = sy(160.0f);
+  l.gap = sx(5.0f);
+  l.title_y = sy(398.0f);
+  l.meta_y = sy(452.0f);
+  l.btn_y = sy(498.0f);
+  l.btn_h = sy(54.0f);
+  const float bw[3] = {sx(170.0f), sx(200.0f), sx(210.0f)};
+  float x = l.x0;
+  for (int i = 0; i < 3; ++i) {
+    l.btn_x[i] = x;
+    l.btn_w[i] = bw[i];
+    x += bw[i] + sx(14.0f);
+  }
+  l.info_y = sy(598.0f);
+  return l;
+}
+// x of the tile showing game `idx` (selected first, then the rest).
+inline float home_tile_x(const home_layout& l, int idx, int sel) {
+  if (idx == sel) return l.x0;
+  return l.x0 + l.big + l.gap + (float)(idx - sel - 1) * (l.small + l.gap);
+}
+
+// Full-screen art of the selected game behind Home (drawn before the top
+// navigation, like the Library backdrop).
+void draw_home_backdrop() {
+  if (g_games.empty() || g_selected < 0 || g_selected >= (int)g_games.size()) return;
+  const auto& gm = g_games[g_selected];
+  const float xf = ease_out_quart(std::clamp(g_hero_xfade_t, 0.0f, 1.0f));
+  auto art = [](const std::string& key) {
+    ID2D1Bitmap* bmp = get_hero_bitmap(key);
+    return bmp ? bmp : get_cover_bitmap(key);
+  };
+  if (xf < 0.999f && !g_hero_prev_key.empty() && g_hero_prev_key != gm.key_utf8) {
+    if (ID2D1Bitmap* prev = art(g_hero_prev_key))
+      draw_clipped_cover(prev, 0, 0, g_w, g_h, 0.0f, 0.9f * (1.0f - xf));
+  }
+  if (ID2D1Bitmap* cur = art(gm.key_utf8)) draw_clipped_cover(cur, 0, 0, g_w, g_h, 0.0f, 0.9f * xf);
+  auto shade = [&](D2D1_POINT_2F from, D2D1_POINT_2F to, float a0, float a1, float a2) {
+    D2D1_GRADIENT_STOP st[3] = {{0.0f, D2D1::ColorF(0.04f, 0.04f, 0.055f, a0)},
+                                {0.5f, D2D1::ColorF(0.04f, 0.04f, 0.055f, a1)},
+                                {1.0f, D2D1::ColorF(0.04f, 0.04f, 0.055f, a2)}};
+    ID2D1GradientStopCollection* gsc = nullptr;
+    if (FAILED(g_ctx->CreateGradientStopCollection(st, 3, &gsc))) return;
+    ID2D1LinearGradientBrush* lgb = nullptr;
+    if (SUCCEEDED(g_ctx->CreateLinearGradientBrush(
+            D2D1::LinearGradientBrushProperties(from, to), gsc, &lgb))) {
+      g_ctx->FillRectangle(D2D1::RectF(0, 0, g_w, g_h), lgb);
+      lgb->Release();
+    }
+    gsc->Release();
+  };
+  shade({0, 0}, {g_w, 0}, 0.86f, 0.50f, 0.12f);      // left: text stays readable
+  shade({0, g_h}, {0, 0}, 0.92f, 0.20f, 0.55f);      // bottom and top
+}
+
 void draw_home_screen() {
-  const float pad_x = sx(44.0f);
-  const float top_y = sy(108.0f);
-  const float gap = sx(18.0f);
-  const float full_w = g_w - 2.0f * pad_x;
-
-  // Upper 9/12 Hero Spotlight + 3/12 Right Stat Cards
-  const float hero_w = full_w * 0.742f;
-  const float hero_h = sy(368.0f);
-  const float right_x = pad_x + hero_w + gap;
-  const float right_w = full_w - hero_w - gap;
-
+  const home_layout H = home_layout_get();
   const bool has_game =
       !g_games.empty() && g_selected >= 0 && g_selected < (int)g_games.size();
-  const ui_game* cur = has_game ? &g_games[g_selected] : nullptr;
 
+  if (!has_game) {
+    text_out_line(g_f_hero_md, H.x0, H.title_y, g_w - 2.0f * H.x0, sy(50.0f),
+                  L"No games yet", g_br_white, DWRITE_TEXT_ALIGNMENT_LEADING,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    text_out_line(g_f_body, H.x0, H.meta_y, g_w - 2.0f * H.x0, sy(30.0f),
+                  L"Add one with LAN Transfer, a USB drive, or Steam.", g_br_dim,
+                  DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    draw_champagne_pill(H.btn_x[0], H.btn_y, H.btn_w[0] + sx(60.0f), H.btn_h);
+    text_out_line(g_f_nav, H.btn_x[0], H.btn_y, H.btn_w[0] + sx(60.0f), H.btn_h,
+                  L"Add games", g_br_ink, DWRITE_TEXT_ALIGNMENT_CENTER,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    draw_controller_footer({{L'A', L"Add games"}, {L'Y', L"Tools"}});
+    return;
+  }
+
+  // ---- tile row ----
   const float anim_clk = std::min(g_intro_t, g_tab_t);
-
-  // --- HERO SPOTLIGHT CARD (1920px HD Key Art, Bright Vivid Exposure) ---
-  const float hero_rad = sc(28.0f);
-  {
-    anim_scope hero_a(anim_clk, 0.06f, 0.52f, 0.0f, sy(28.0f), 0.965f,
-                      pad_x + hero_w * 0.5f, top_y + hero_h * 0.5f);
-    if (hero_a.visible) {
-      fill_rrect(pad_x, top_y, hero_w, hero_h, hero_rad, g_br_glass);
-
-      if (cur) {
-        const float xf = ease_out_quart(std::clamp(g_hero_xfade_t, 0.0f, 1.0f));
-        if (xf < 0.999f && !g_hero_prev_key.empty() &&
-            g_hero_prev_key != cur->key_utf8) {
-          ID2D1Bitmap* prev_bmp = get_hero_bitmap(g_hero_prev_key);
-          if (!prev_bmp) prev_bmp = get_cover_bitmap(g_hero_prev_key);
-          if (prev_bmp) {
-            draw_clipped_cover(prev_bmp, pad_x, top_y, hero_w, hero_h, hero_rad,
-                               1.0f);
-          }
-        }
-        ID2D1Bitmap* hero_bmp = get_hero_bitmap(cur->key_utf8);
-        if (!hero_bmp) hero_bmp = get_cover_bitmap(cur->key_utf8);
-        if (hero_bmp) {
-          // Full-brightness 100% HD widescreen artwork with smooth crossfade
-          draw_clipped_cover(hero_bmp, pad_x, top_y, hero_w, hero_h, hero_rad,
-                             xf);
-        }
-        // Focused editorial scrim on the left side ONLY so right 60% of artwork
-        // shines bright, vibrant, and unmuted while title text stays razor-crisp.
-        ID2D1RoundedRectangleGeometry* hgeom = nullptr;
-        D2D1_ROUNDED_RECT hrr{{pad_x, top_y, pad_x + hero_w, top_y + hero_h},
-                              hero_rad, hero_rad};
-        if (g_factory &&
-            SUCCEEDED(g_factory->CreateRoundedRectangleGeometry(&hrr, &hgeom))) {
-          D2D1_LAYER_PARAMETERS1 hlp = D2D1::LayerParameters1(
-              D2D1::RectF(pad_x, top_y, pad_x + hero_w, top_y + hero_h), hgeom,
-              D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-          g_ctx->PushLayer(hlp, nullptr);
-
-          D2D1_GRADIENT_STOP scrim[4] = {
-              {0.00f, D2D1::ColorF(0.055f, 0.057f, 0.062f, 0.76f)},
-              {0.26f, D2D1::ColorF(0.055f, 0.057f, 0.062f, 0.44f)},
-              {0.50f, D2D1::ColorF(0.055f, 0.057f, 0.062f, 0.08f)},
-              {0.72f, D2D1::ColorF(0.055f, 0.057f, 0.062f, 0.00f)}};
-          ID2D1GradientStopCollection* gsc = nullptr;
-          if (SUCCEEDED(g_ctx->CreateGradientStopCollection(scrim, 4, &gsc))) {
-            ID2D1LinearGradientBrush* lgb = nullptr;
-            if (SUCCEEDED(g_ctx->CreateLinearGradientBrush(
-                    D2D1::LinearGradientBrushProperties(
-                        {pad_x, top_y}, {pad_x + hero_w, top_y}),
-                    gsc, &lgb))) {
-              g_ctx->FillRectangle(
-                  D2D1::RectF(pad_x, top_y, pad_x + hero_w, top_y + hero_h), lgb);
-              lgb->Release();
-            }
-            gsc->Release();
-          }
-          // Subtle neutral matte-black bottom anchor strip behind the action buttons
-          D2D1_GRADIENT_STOP bscrim[2] = {
-              {0.0f, D2D1::ColorF(0.052f, 0.054f, 0.058f, 0.00f)},
-              {1.0f, D2D1::ColorF(0.052f, 0.054f, 0.058f, 0.42f)}};
-          ID2D1GradientStopCollection* bgsc = nullptr;
-          if (SUCCEEDED(g_ctx->CreateGradientStopCollection(bscrim, 2, &bgsc))) {
-            ID2D1LinearGradientBrush* blgb = nullptr;
-            if (SUCCEEDED(g_ctx->CreateLinearGradientBrush(
-                    D2D1::LinearGradientBrushProperties(
-                        {pad_x, top_y + hero_h * 0.70f}, {pad_x, top_y + hero_h}),
-                    bgsc, &blgb))) {
-              g_ctx->FillRectangle(
-                  D2D1::RectF(pad_x, top_y + hero_h * 0.70f, pad_x + hero_w,
-                              top_y + hero_h),
-                  blgb);
-              blgb->Release();
-            }
-            bgsc->Release();
-          }
-          g_ctx->PopLayer();
-          hgeom->Release();
-        }
-      }
-      draw_top_specular_rim(pad_x, top_y, hero_w, hero_rad, 0.36f);
-      stroke_rrect(pad_x, top_y, hero_w, hero_h, hero_rad, g_br_border_hi, sc(1.3f));
-
-      // Layered parallax foreground elements cascade cleanly inside the Hero card
-      const float hp_x = pad_x + sx(32.0f);
-      const float hp_y = top_y + sy(26.0f);
-      {
-        anim_scope fg_a(anim_clk, 0.16f, 0.44f, -sx(14.0f), sy(14.0f), 1.0f);
-        if (fg_a.visible) {
-          std::wstring pill_txt = L"▶  Ready";
-          if (cur && !cur->engine_type.empty()) pill_txt = L"▶  " + cur->engine_type;
-          const float pill_tw = measure_text_width(g_f_small, pill_txt.c_str());
-          const float hp_w = std::clamp(pill_tw + sx(36.0f), sx(124.0f), hero_w * 0.44f);
-          fill_rrect(hp_x, hp_y, hp_w, sy(36.0f), sy(18.0f), g_br_glass2);
-          stroke_rrect(hp_x, hp_y, hp_w, sy(36.0f), sy(18.0f), g_br_border_hi, sc(1.1f));
-          text_out_line(g_f_small, hp_x + sx(16.0f), hp_y, hp_w - sx(32.0f), sy(36.0f),
-                        pill_txt.c_str(), g_br_white, DWRITE_TEXT_ALIGNMENT_CENTER,
-                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
-          const float title_max_w = hero_w * 0.58f;
-          if (cur) {
-            const float hero_tw = measure_text_width(g_f_hero, cur->name.c_str());
-            IDWriteTextFormat* title_fmt =
-                (hero_tw > title_max_w && g_f_hero_md) ? g_f_hero_md : g_f_hero;
-            text_out_line(title_fmt, hp_x, top_y + sy(108.0f), title_max_w, sy(74.0f),
-                          cur->name.c_str(), g_br_white, DWRITE_TEXT_ALIGNMENT_LEADING,
-                          DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
-            std::wstring sub = cur->exe;
-            if (!cur->meta.empty()) sub += L"  ·  Input: " + cur->meta;
-            text_out_line(g_f_body, hp_x, top_y + sy(192.0f), title_max_w, sy(30.0f),
-                          sub.c_str(), g_br_sub, DWRITE_TEXT_ALIGNMENT_LEADING,
-                          DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
-          } else {
-            text_out_line(g_f_hero, hp_x, top_y + sy(108.0f), hero_w * 0.72f, sy(74.0f),
-                          L"Tiramisu", g_br_white, DWRITE_TEXT_ALIGNMENT_LEADING,
-                          DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
-            text_out(g_f_body, hp_x, top_y + sy(194.0f), hero_w * 0.72f, sy(50.0f),
-                     L"No games installed yet — Open Tools to transfer via QR / LAN, or open Steam.",
-                     g_br_sub);
-          }
-        }
-      }
-
-      // Hero Bottom-Left Action Row: Play Pill + Circular Exe + Circular Tools
-      {
-        const float act_y = top_y + hero_h - sy(78.0f);
-        const float play_w = sx(184.0f);
-        const float play_h = sy(50.0f);
-        anim_scope act_a(anim_clk, 0.22f, 0.42f, 0.0f, sy(18.0f), 0.96f,
-                         hp_x + play_w * 0.5f, act_y + play_h * 0.5f);
-        if (act_a.visible) {
-          draw_champagne_pill(hp_x, act_y, play_w, play_h);
-          if (g_controller_active) {
-            draw_xbox_btn(hp_x + sx(28.0f), act_y + play_h * 0.5f, sc(12.0f), L'A',
-                          g_br_xbox_a, true);
-            text_out(g_f_nav, hp_x + sx(46.0f), act_y, play_w - sx(54.0f), play_h,
-                     has_game ? L"▶  Play" : L"Transfer", g_br_ink,
-                     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-          } else {
-            text_out(g_f_nav, hp_x, act_y, play_w, play_h,
-                     has_game ? L"▶  Play" : L"Open Transfer", g_br_ink,
-                     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-          }
-
-          const float cbtn_sz = play_h;
-          const float c1_x = hp_x + play_w + sx(16.0f);
-          fill_rrect(c1_x, act_y, cbtn_sz, cbtn_sz, cbtn_sz * 0.5f, g_br_glass2);
-          stroke_rrect(c1_x, act_y, cbtn_sz, cbtn_sz, cbtn_sz * 0.5f, g_br_border_hi, sc(1.1f));
-          text_out(g_f_h2, c1_x, act_y, cbtn_sz, cbtn_sz, L"≡", g_br_white,
-                   DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-          if (g_controller_active) {
-            draw_xbox_btn(c1_x + cbtn_sz - sc(4.0f), act_y + sc(4.0f), sc(10.0f), L'X',
-                          g_br_xbox_x, false);
-          }
-
-          const float c2_x = c1_x + cbtn_sz + sx(14.0f);
-          fill_rrect(c2_x, act_y, cbtn_sz, cbtn_sz, cbtn_sz * 0.5f, g_br_glass2);
-          stroke_rrect(c2_x, act_y, cbtn_sz, cbtn_sz, cbtn_sz * 0.5f, g_br_border_hi, sc(1.1f));
-          text_out(g_f_h2, c2_x, act_y, cbtn_sz, cbtn_sz, L"⚙", g_br_white,
-                   DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-          if (g_controller_active) {
-            draw_xbox_btn(c2_x + cbtn_sz - sc(4.0f), act_y + sc(4.0f), sc(10.0f), L'Y',
-                          g_br_xbox_y, true);
-          }
-        }
-      }
-
-      // Hero Bottom-Right Carousel Dots (real game count, max 6 dots)
-      const int dot_n = std::max(1, std::min(6, (int)g_games.size()));
-      float dot_x = pad_x + hero_w - sx(30.0f);
-      const float dot_y = top_y + hero_h - sy(36.0f);
-      for (int i = dot_n - 1; i >= 0; --i) {
-        const bool active_dot = (i == (g_selected % dot_n));
-        const float dw = active_dot ? sx(28.0f) : sx(9.0f);
-        const float dh = sy(8.0f);
-        dot_x -= dw;
-        fill_rrect(dot_x, dot_y, dw, dh, dh * 0.5f,
-                   active_dot ? g_br_white : g_br_border_hi);
-        dot_x -= sx(8.0f);
-      }
-    }
-  }
-
-  // --- RIGHT STACKED GLASS STAT CARDS (Glide smoothly in from right) ---
-  const float card_h = (hero_h - gap) * 0.5f;
-
-  // Top Card: Library (REAL installed game count + animated growing pill bars)
-  {
-    anim_scope lib_a(anim_clk, 0.14f, 0.48f, sx(44.0f), sy(10.0f), 0.96f,
-                     right_x + right_w * 0.5f, top_y + card_h * 0.5f);
-    if (lib_a.visible) {
-      draw_glass_card(right_x, top_y, right_w, card_h, 24.0f, false);
-      text_out(g_f_nav, right_x + sx(22.0f), top_y + sy(18.0f), right_w - sx(60.0f),
-               sy(28.0f), L"◫  Library", g_br_white);
-      text_out(g_f_nav, right_x + right_w - sx(34.0f), top_y + sy(18.0f), sx(20.0f),
-               sy(28.0f), L"›", g_br_dim, DWRITE_TEXT_ALIGNMENT_TRAILING);
-
-      wchar_t cnt_buf[32];
-      swprintf(cnt_buf, 32, L"%zu", g_games.size());
-      text_out(g_f_stat, right_x + sx(22.0f), top_y + sy(66.0f), sx(120.0f),
-               sy(56.0f), cnt_buf, g_br_white);
-      text_out(g_f_small, right_x + sx(22.0f), top_y + sy(124.0f), sx(120.0f),
-               sy(24.0f), g_games.size() == 1 ? L"Game" : L"Games", g_br_dim);
-
-      static const float kBars[7] = {0.24f, 0.34f, 0.48f, 0.56f, 0.86f, 0.62f, 0.68f};
-      const float bars_max_h = sy(74.0f);
-      const float bars_base_y = top_y + card_h - sy(22.0f);
-      const float bar_w = sx(8.0f);
-      const float bar_gap = sx(9.0f);
-      const float bars_start_x =
-          right_x + right_w - sx(24.0f) - (7 * bar_w + 6 * bar_gap);
-      for (int i = 0; i < 7; ++i) {
-        const float bp = ease_out_quart(
-            std::clamp((anim_clk - (0.24f + i * 0.035f)) / 0.36f, 0.0f, 1.0f));
-        const float bh = std::max(bar_w, bars_max_h * kBars[i] * bp);
-        const float bx = bars_start_x + i * (bar_w + bar_gap);
-        const bool hi = (i >= 2 && i <= 4);
-        fill_rrect(bx, bars_base_y - bh, bar_w, bh, bar_w * 0.5f,
-                   hi ? g_br_white : g_br_border_hi);
-      }
-    }
-  }
-
-  // Bottom Card: Storage (REAL Xbox LocalState disk usage + animated sweeping bar)
-  const float st_y = top_y + card_h + gap;
-  {
-    anim_scope sto_a(anim_clk, 0.22f, 0.48f, sx(50.0f), sy(16.0f), 0.96f,
-                     right_x + right_w * 0.5f, st_y + card_h * 0.5f);
-    if (sto_a.visible) {
-      draw_glass_card(right_x, st_y, right_w, card_h, 24.0f, false);
-      text_out(g_f_nav, right_x + sx(22.0f), st_y + sy(18.0f), right_w - sx(60.0f),
-               sy(28.0f), L"▤  Storage", g_br_white);
-      text_out(g_f_nav, right_x + right_w - sx(34.0f), st_y + sy(18.0f), sx(20.0f),
-               sy(28.0f), L"›", g_br_dim, DWRITE_TEXT_ALIGNMENT_TRAILING);
-
-      wchar_t st_buf[64];
-      float pct = 0.0f;
-      if (g_storage_total_gb > 0.1) {
-        pct = (float)std::clamp(g_storage_used_gb / g_storage_total_gb, 0.0, 1.0);
-        if (g_storage_total_gb >= 900.0) {
-          swprintf(st_buf, 64, L"%.1f GB / %.1f TB", g_storage_used_gb,
-                   g_storage_total_gb / 1000.0);
-        } else {
-          swprintf(st_buf, 64, L"%.1f GB / %.0f GB", g_storage_used_gb,
-                   g_storage_total_gb);
-        }
+  for (int pass = 0; pass < 2; ++pass) {  // selected tile last, on top
+    for (int i = g_selected; i < (int)g_games.size(); ++i) {
+      const bool sel = (i == g_selected);
+      if ((pass == 0) == sel) continue;
+      const float tx = home_tile_x(H, i, g_selected);
+      if (tx > g_w) break;
+      const float ts = sel ? H.big : H.small;
+      const float ty = H.row_y;
+      const bool hov = !sel && ptr_in(tx, ty, ts, ts);
+      const float rad = sc(4.0f);
+      anim_scope ta(anim_clk, 0.20f + (float)(i - g_selected) * 0.05f, 0.40f, 0.0f, sy(30.0f),
+                    0.94f, tx + ts * 0.5f, ty + ts * 0.5f);
+      if (!ta.visible) continue;
+      ID2D1Bitmap* square = get_square_bitmap(g_games[i].key_utf8);
+      ID2D1Bitmap* cover = square ? nullptr : get_cover_bitmap(g_games[i].key_utf8);
+      if (square) {
+        draw_clipped_cover(square, tx, ty, ts, ts, rad, 1.0f, false);
+      } else if (cover) {
+        draw_clipped_cover(cover, tx, ty, ts, ts, rad, 1.0f, false, true);
       } else {
-        swprintf(st_buf, 64, L"Storage usage unavailable");
-      }
-      text_out(g_f_nav, right_x + sx(22.0f), st_y + sy(60.0f), right_w - sx(44.0f),
-               sy(28.0f), st_buf, g_br_white);
-      const std::wstring usb_line =
-          g_usb_volumes.empty()
-              ? std::wstring(L"USB: Ready (NTFS / exFAT)")
-              : (L"USB: " + g_usb_volumes[0]);
-      text_out_line(g_f_small, right_x + sx(22.0f), st_y + sy(92.0f),
-                    right_w - sx(44.0f), sy(22.0f), usb_line.c_str(),
-                    g_usb_volumes.empty() ? g_br_dim : g_br_accent);
-
-      const float trk_x = right_x + sx(22.0f);
-      const float trk_y = st_y + card_h - sy(42.0f);
-      const float trk_w = right_w - sx(44.0f);
-      const float trk_h = sy(22.0f);
-      const float fill_p =
-          ease_out_quart(std::clamp((anim_clk - 0.34f) / 0.50f, 0.0f, 1.0f));
-      fill_rrect(trk_x, trk_y, trk_w, trk_h, trk_h * 0.5f, g_br_pill_bg);
-      if (pct > 0.0f && fill_p > 0.0f) {
-        const float width = (trk_w - sc(4.0f)) * pct * fill_p;
-        fill_rrect(trk_x + sc(2.0f), trk_y + sc(2.0f), width,
-                   trk_h - sc(4.0f), std::min(width, trk_h - sc(4.0f)) * 0.5f, g_br_white);
-      }
-    }
-  }
-
-  // --- BOTTOM ROW: CONTINUE PLAYING (Header slides in, cards cascade up!) ---
-  const float row_hdr_y = top_y + hero_h + sy(22.0f);
-  {
-    anim_scope hdr_a(anim_clk, 0.25f, 0.40f, -sx(20.0f), sy(8.0f));
-    if (hdr_a.visible) {
-      text_out(g_f_h2, pad_x + sx(4.0f), row_hdr_y, sx(320.0f), sy(32.0f),
-               L"🔖  Continue Playing", g_br_white);
-
-      if (!g_transfer_url.empty()) {
-        std::wstring lan_hint = L"LAN Transfer: " + g_transfer_url;
-        if (g_upload_total > 0 && g_upload_done < g_upload_total) {
-          int upct = (int)((double)g_upload_done * 100.0 / (double)g_upload_total);
-          wchar_t ub[128];
-          swprintf(ub, 128, L"Uploading %d%%  ·  %s", upct, g_upload_label.c_str());
-          lan_hint = ub;
-        }
-        text_out(g_f_small, pad_x + full_w - sx(460.0f), row_hdr_y + sy(5.0f),
-                 sx(456.0f), sy(26.0f), lan_hint.c_str(), g_br_accent,
-                 DWRITE_TEXT_ALIGNMENT_TRAILING);
-      }
-    }
-  }
-
-  const float cards_y = row_hdr_y + sy(42.0f);
-  // A row of 600x900 Steam library posters (2:3).
-  const shelf_layout shelf = home_shelf_layout(full_w);
-  const int max_cards = shelf.count;
-  const float card_gap = shelf.gap;
-  const float card_w = shelf.card_w;
-  const float card_h2 = shelf.card_h;
-
-  if (g_games.empty()) {
-    anim_scope ec_a(anim_clk, 0.28f, 0.45f, 0.0f, sy(36.0f), 0.96f,
-                    pad_x + full_w * 0.5f, cards_y + card_h2 * 0.5f);
-    if (ec_a.visible) {
-      draw_glass_card(pad_x, cards_y, full_w, card_h2, 22.0f, false);
-      text_out_line(g_f_h2, pad_x + sx(24.0f), cards_y + sy(44.0f), full_w - sx(48.0f),
-                    sy(36.0f), L"Your installed Xbox games will appear here", g_br_white,
-                    DWRITE_TEXT_ALIGNMENT_CENTER);
-      text_out_line(g_f_body, pad_x + sx(24.0f), cards_y + sy(88.0f), full_w - sx(48.0f),
-                    sy(32.0f),
-                    L"Open Tools to scan the QR code and drop a game from your phone/PC, or open Steam to download.",
-                    g_br_dim, DWRITE_TEXT_ALIGNMENT_CENTER);
-    }
-  } else {
-    const int total = (int)g_games.size();
-    int start = 0;
-    if (total > max_cards) {
-      start = std::clamp(g_selected - 1, 0, total - max_cards);
-    }
-    for (int slot = 0; slot < max_cards && (start + slot) < total; ++slot) {
-      const int idx = start + slot;
-      const auto& gm = g_games[idx];
-      const bool sel = (idx == g_selected);
-      const bool hov = !sel && ptr_in(pad_x + slot * (card_w + card_gap),
-                                      cards_y, card_w, card_h2);
-      const float cx = pad_x + slot * (card_w + card_gap);
-      const float cy = cards_y - (sel ? sy(5.0f) : (hov ? sy(2.0f) : 0.0f));
-      const float rad = sc(20.0f);
-
-      // Sequential left-to-right rising cascade for each game icon/card!
-      anim_scope card_a(anim_clk, 0.28f + slot * 0.09f, 0.46f, 0.0f, sy(46.0f),
-                        0.91f, cx + card_w * 0.5f, cy + card_h2 * 0.5f);
-      if (!card_a.visible) continue;
-
-      if (sel) {
-        ID2D1SolidColorBrush* glow = nullptr;
-        g_ctx->CreateSolidColorBrush(D2D1::ColorF(0.90f, 0.87f, 0.86f, 0.22f), &glow);
-        if (glow) {
-          stroke_rrect(cx - sc(3.0f), cy - sc(3.0f), card_w + sc(6.0f),
-                       card_h2 + sc(6.0f), rad + sc(3.0f), glow, sc(4.5f));
-          glow->Release();
-        }
-      }
-
-      draw_glass_card(cx, cy, card_w, card_h2, 20.0f, sel);
-      ID2D1Bitmap* cover = get_cover_bitmap(gm.key_utf8);
-      if (cover) {
-        // The poster carries the title art, so no name label over it.
-        draw_clipped_cover(cover, cx, cy, card_w, card_h2, rad, 1.0f, false);
-      } else {
-        std::wstring mono_ch = gm.name.empty() ? L"T" : gm.name.substr(0, 1);
-        text_out_line(g_f_stat, cx, cy + card_h2 * 0.5f - sy(48.0f), card_w,
-                      sy(66.0f), mono_ch.c_str(), g_br_accent,
-                      DWRITE_TEXT_ALIGNMENT_CENTER);
-        text_out_line(g_f_small, cx + sx(10.0f), cy + card_h2 - sy(40.0f),
-                      card_w - sx(20.0f), sy(28.0f), gm.name.c_str(), g_br_white,
-                      DWRITE_TEXT_ALIGNMENT_CENTER,
+        fill_rrect(tx, ty, ts, ts, rad, g_br_glass2);
+        text_out_line(g_f_body, tx + sx(8.0f), ty, ts - sx(16.0f), ts,
+                      g_games[i].name.c_str(), g_br_white, DWRITE_TEXT_ALIGNMENT_CENTER,
                       DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
       }
-      draw_top_specular_rim(cx, cy, card_w, rad, sel ? 0.45f : 0.22f);
-      stroke_rrect(cx, cy, card_w, card_h2, rad,
-                   sel ? g_br_white : (hov ? g_br_border_hi : g_br_border),
-                   sel ? sc(2.6f) : sc(1.2f));
+      // badges bottom-right (platform for emulated games, USB for drive games)
+      float bx = tx + ts - sx(54.0f);
+      auto badge = [&](const wchar_t* txt) {
+        fill_rrect(bx, ty + ts - sy(30.0f), sx(46.0f), sy(22.0f), sy(11.0f), g_br_glass2);
+        text_out_line(g_f_btn, bx, ty + ts - sy(30.0f), sx(46.0f), sy(22.0f), txt, g_br_accent,
+                      DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        bx -= sx(52.0f);
+      };
+      if (g_games[i].platform != kPlatformPC) badge(platform_label(g_games[i].platform));
+      if (g_games[i].is_external) badge(L"USB");
+      if (sel) {
+        ID2D1SolidColorBrush* glow = nullptr;
+        g_ctx->CreateSolidColorBrush(D2D1::ColorF(0.90f, 0.87f, 0.86f, 0.30f), &glow);
+        if (glow) {
+          stroke_rrect(tx - sc(7.0f), ty - sc(7.0f), ts + sc(14.0f), ts + sc(14.0f),
+                       rad + sc(7.0f), glow, sc(6.0f));
+          glow->Release();
+        }
+        stroke_rrect(tx - sc(3.5f), ty - sc(3.5f), ts + sc(7.0f), ts + sc(7.0f), rad + sc(3.0f),
+                     g_br_white, sc(3.0f));
+      } else if (hov) {
+        stroke_rrect(tx, ty, ts, ts, rad, g_br_border_hi, sc(1.5f));
+      }
     }
   }
 
-  draw_controller_footer({{L'A', L"Launch Game"},
-                          {L'X', L"Switch Exe"},
-                          {L'Y', L"Transfer / QR"}});
+  // ---- title, details, actions ----
+  const auto& gm = g_games[g_selected];
+  const bool pc = gm.platform == kPlatformPC;
+  anim_scope ia(anim_clk, 0.30f, 0.40f, 0.0f, sy(16.0f), 1.0f);
+  if (!ia.visible) return;
+  text_out_line(g_f_hero_md, H.x0, H.title_y, g_w * 0.62f, sy(52.0f), gm.name.c_str(),
+                g_br_white, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                true);
+  const std::wstring where =
+      gm.is_external ? (L"On " + (gm.source_badge.empty() ? std::wstring(L"USB drive")
+                                                          : gm.source_badge))
+                     : std::wstring(L"Installed on Xbox");
+  const std::wstring meta = std::wstring(pc ? L"PC" : platform_label(gm.platform)) +
+                            L"  ·  " + gm.engine_type + L"  ·  " + where;
+  text_out_line(g_f_body, H.x0 + sx(2.0f), H.meta_y, g_w * 0.7f, sy(30.0f), meta.c_str(),
+                g_br_sub, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                true);
+
+  auto button = [&](int i, const wchar_t* label, bool primary, wchar_t key,
+                    ID2D1SolidColorBrush* key_br) {
+    const float x = H.btn_x[i], y = H.btn_y, w = H.btn_w[i], h = H.btn_h;
+    if (primary) {
+      draw_champagne_pill(x, y, w, h);
+    } else {
+      fill_rrect(x, y, w, h, h * 0.5f, g_br_glass2);
+      stroke_rrect(x, y, w, h, h * 0.5f, ptr_in(x, y, w, h) ? g_br_white : g_br_border_hi,
+                   sc(1.1f));
+    }
+    float tx = x, tw = w;
+    if (g_controller_active && key) {
+      draw_xbox_btn(x + sx(28.0f), y + h * 0.5f, sc(12.0f), key, key_br, primary);
+      tx += sx(40.0f);
+      tw -= sx(48.0f);
+    }
+    text_out_line(g_f_nav, tx, y, tw, h, label, primary ? g_br_ink : g_br_white,
+                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  };
+  button(0, (!gm.win32_readable && gm.is_external) ? L"⬇  Install" : L"▶  Play", true, L'A',
+         g_br_xbox_a);
+  if (pc) {
+    button(1, L"Switch Exe", false, L'X', g_br_xbox_x);
+    const std::wstring inp = L"Input: " + (gm.meta.empty() ? std::wstring(L"auto") : gm.meta);
+    button(2, inp.c_str(), false, 0, nullptr);
+  } else {
+    const std::wstring core = L"Core: " + (gm.core_name.empty() ? std::wstring(L"none")
+                                                                : gm.core_name);
+    button(1, core.c_str(), false, 0, nullptr);
+    button(2, L"Library", false, 0, nullptr);
+  }
+
+  // ---- details row ----
+  const std::wstring input = gm.meta.empty() ? std::wstring(L"auto") : gm.meta;
+  const std::wstring info[4][2] = {
+      {L"Platform", pc ? L"PC" : gm.engine_type},
+      {L"Engine", pc ? gm.engine_type : (gm.core_name.empty() ? L"—" : gm.core_name)},
+      {L"Input", input},
+      {L"Location", gm.is_external ? (gm.source_badge.empty() ? L"USB" : gm.source_badge)
+                                   : L"Xbox"}};
+  float ix = H.x0;
+  for (const auto& kv : info) {
+    text_out_line(g_f_small, ix, H.info_y, sx(220.0f), sy(22.0f), kv[0].c_str(), g_br_dim,
+                  DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    text_out_line(g_f_nav, ix, H.info_y + sy(24.0f), sx(220.0f), sy(28.0f), kv[1].c_str(),
+                  g_br_white, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                  true);
+    ix += sx(200.0f);
+  }
+
+  // LAN transfer address / upload progress, bottom right
+  if (!g_transfer_url.empty()) {
+    std::wstring lan = L"LAN Transfer: " + g_transfer_url;
+    if (g_upload_total > 0 && g_upload_done < g_upload_total) {
+      wchar_t ub[160];
+      swprintf(ub, 160, L"Uploading %d%%  ·  %ls",
+               (int)((double)g_upload_done * 100.0 / (double)g_upload_total),
+               g_upload_label.c_str());
+      lan = ub;
+    }
+    text_out(g_f_small, g_w - H.x0 - sx(520.0f), sy(724.0f), sx(520.0f), sy(26.0f),
+             lan.c_str(), g_br_accent, DWRITE_TEXT_ALIGNMENT_TRAILING);
+  }
+
+  draw_controller_footer(pc ? std::vector<std::pair<wchar_t, const wchar_t*>>{
+                                  {L'A', L"Play"}, {L'X', L"Switch Exe"},
+                                  {L'⇣', L"Library"}, {L'Y', L"Tools"}}
+                            : std::vector<std::pair<wchar_t, const wchar_t*>>{
+                                  {L'A', L"Play"}, {L'⇣', L"Library"}, {L'Y', L"Tools"}});
 }
 
 // ============================================================================
@@ -2958,54 +2796,31 @@ ui_click ui_hit_test(int x, int y) {
   const float full_w = g_w - 2.0f * pad_x;
 
   if (g_screen == UI_SHELF) {
-    const float hero_w = full_w * 0.742f;
-    const float hero_h = sy(368.0f);
-    const float right_x = pad_x + hero_w + gap;
-    const float right_w = full_w - hero_w - gap;
-    const float card_h = (hero_h - gap) * 0.5f;
-
-    // Right cards: Library -> tab 1, Storage -> Tools tab 3
-    if (hits(right_x, top_y, right_w, card_h)) {
-      return {ui_click_type::tab, UI_LIBRARY};
+    // Same rectangles as draw_home_screen (home_layout_get).
+    const home_layout H = home_layout_get();
+    const bool has_game =
+        !g_games.empty() && g_selected >= 0 && g_selected < (int)g_games.size();
+    if (!has_game) {
+      if (hits(H.btn_x[0], H.btn_y, H.btn_w[0] + sx(60.0f), H.btn_h))
+        return {ui_click_type::open_transfer, 0};
+      return {ui_click_type::none, 0};
     }
-    if (hits(right_x, top_y + card_h + gap, right_w, card_h)) {
-      return {ui_click_type::open_transfer, 0};
+    for (int i = g_selected; i < (int)g_games.size(); ++i) {
+      const float tx = home_tile_x(H, i, g_selected);
+      if (tx > g_w) break;
+      const float ts = (i == g_selected) ? H.big : H.small;
+      if (hits(tx, H.row_y, ts, ts))
+        return (i == g_selected) ? ui_click{ui_click_type::play, i}
+                                 : ui_click{ui_click_type::select_game, i};
     }
-
-    // Hero buttons
-    const float hp_x = pad_x + sx(32.0f);
-    const float act_y = top_y + hero_h - sy(78.0f);
-    const float play_w = sx(184.0f), play_h = sy(50.0f);
-    if (hits(hp_x, act_y, play_w, play_h)) {
-      return g_games.empty() ? ui_click{ui_click_type::open_transfer, 0}
-                             : ui_click{ui_click_type::play, g_selected};
-    }
-    const float c1_x = hp_x + play_w + sx(16.0f);
-    if (hits(c1_x, act_y, play_h, play_h)) {
-      return {ui_click_type::cycle_exe, g_selected};
-    }
-    const float c2_x = c1_x + play_h + sx(14.0f);
-    if (hits(c2_x, act_y, play_h, play_h)) {
-      return {ui_click_type::open_transfer, 0};
-    }
-
-    // Poster row (same layout as draw_home_screen)
-    const float cards_y = top_y + hero_h + sy(64.0f);
-    const shelf_layout shelf = home_shelf_layout(full_w);
-    const int max_cards = shelf.count;
-    const float card_gap = shelf.gap;
-    const float card_w = shelf.card_w;
-    const float card_h2 = shelf.card_h;
-    const int total = (int)g_games.size();
-    int start = (total > max_cards) ? std::clamp(g_selected - 1, 0, total - max_cards) : 0;
-    for (int slot = 0; slot < max_cards && (start + slot) < total; ++slot) {
-      const float cx = pad_x + slot * (card_w + card_gap);
-      if (hits(cx, cards_y - sy(6.0f), card_w, card_h2 + sy(6.0f))) {
-        const int idx = start + slot;
-        return (idx == g_selected) ? ui_click{ui_click_type::play, idx}
-                                   : ui_click{ui_click_type::select_game, idx};
-      }
-    }
+    const bool pc = g_games[g_selected].platform == kPlatformPC;
+    if (hits(H.btn_x[0], H.btn_y, H.btn_w[0], H.btn_h))
+      return {ui_click_type::play, g_selected};
+    if (hits(H.btn_x[1], H.btn_y, H.btn_w[1], H.btn_h))
+      return pc ? ui_click{ui_click_type::cycle_exe, g_selected} : ui_click{ui_click_type::none, 0};
+    if (hits(H.btn_x[2], H.btn_y, H.btn_w[2], H.btn_h))
+      return pc ? ui_click{ui_click_type::cycle_input, g_selected}
+                : ui_click{ui_click_type::tab, UI_LIBRARY};
   } else if (g_screen == UI_LIBRARY) {
     // Same rectangles as draw_library_screen (lib_layout / library_grid_layout).
     const std::vector<lib_tab> tabs = lib_tabs();
@@ -3232,6 +3047,7 @@ void ui_render() {
       } else {
         draw_ambient_background();
         if (g_screen == UI_LIBRARY) draw_library_backdrop();
+        if (g_screen == UI_SHELF) draw_home_backdrop();
         draw_top_navigation();
         switch (g_screen) {
           case UI_SHELF:
