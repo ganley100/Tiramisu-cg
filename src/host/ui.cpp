@@ -1037,7 +1037,7 @@ void draw_controller_footer(const std::vector<std::pair<wchar_t, const wchar_t*>
 // square tiles (nearly touching; the selected one larger, always first),
 // then its title, details and actions. Shared by drawing and hit-testing.
 struct home_layout {
-  float x0, row_y, big, small, gap;
+  float x0, row_y, big, tile_sm, gap;
   float title_y, meta_y;
   float btn_y, btn_h, btn_x[3], btn_w[3];
   float info_y;
@@ -1047,7 +1047,7 @@ inline home_layout home_layout_get() {
   l.x0 = sx(64.0f);
   l.row_y = sy(150.0f);
   l.big = sy(232.0f);
-  l.small = sy(160.0f);
+  l.tile_sm = sy(160.0f);
   l.gap = sx(5.0f);
   l.title_y = sy(398.0f);
   l.meta_y = sy(452.0f);
@@ -1066,7 +1066,7 @@ inline home_layout home_layout_get() {
 // x of the tile showing game `idx` (selected first, then the rest).
 inline float home_tile_x(const home_layout& l, int idx, int sel) {
   if (idx == sel) return l.x0;
-  return l.x0 + l.big + l.gap + (float)(idx - sel - 1) * (l.small + l.gap);
+  return l.x0 + l.big + l.gap + (float)(idx - sel - 1) * (l.tile_sm + l.gap);
 }
 
 // Full-screen art of the selected game behind Home (drawn before the top
@@ -1130,7 +1130,7 @@ void draw_home_screen() {
       if ((pass == 0) == sel) continue;
       const float tx = home_tile_x(H, i, g_selected);
       if (tx > g_w) break;
-      const float ts = sel ? H.big : H.small;
+      const float ts = sel ? H.big : H.tile_sm;
       const float ty = H.row_y;
       const bool hov = !sel && ptr_in(tx, ty, ts, ts);
       const float rad = sc(4.0f);
@@ -2808,7 +2808,7 @@ ui_click ui_hit_test(int x, int y) {
     for (int i = g_selected; i < (int)g_games.size(); ++i) {
       const float tx = home_tile_x(H, i, g_selected);
       if (tx > g_w) break;
-      const float ts = (i == g_selected) ? H.big : H.small;
+      const float ts = (i == g_selected) ? H.big : H.tile_sm;
       if (hits(tx, H.row_y, ts, ts))
         return (i == g_selected) ? ui_click{ui_click_type::play, i}
                                  : ui_click{ui_click_type::select_game, i};
