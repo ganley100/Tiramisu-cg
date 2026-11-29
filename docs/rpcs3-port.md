@@ -37,8 +37,23 @@ as its author asks of forks.
   MSVC one, so RPCS3 is built as `librpcs3core.dll` inside the package with a
   small `extern "C"` API (init with paths, boot an EBOOT.BIN, stop, pad input,
   present on the CoreWindow). Both sides use UCRT.
-- **Display:** while a PS3 game runs, the app releases its own swapchain and
-  RPCS3 (Dozen) presents on the same CoreWindow; it is recreated on exit.
+- **Display:** rpcs3-xbox's renderer never owns the window: it hands each
+  finished frame to the shell as BGRA pixels (`uwp_present_frame` in
+  `uwp/app/uwp_main.cpp`), and the shell draws them. Our DLL keeps the latest
+  frame; Chris Game Library uploads it to a texture and draws it on its own
+  existing swapchain. No swapchain hand-over.
+- **Input:** rpcs3-xbox's XInput pad handler reads the controller directly;
+  in the same process that works unchanged.
+- **DLL API (planned, `extern "C"`):**
+  `rpcs3core_init(local_state_dir, games_dir)`, `rpcs3core_install_firmware(pup_path)`,
+  `rpcs3core_boot(eboot_or_dir_path)`, `rpcs3core_frame(dst, cap, &w, &h, &serial)`,
+  `rpcs3core_state()`, `rpcs3core_stop()`. The DLL runs RPCS3's "main thread"
+  queue (rpcs3-xbox's `g_main_thread_id` loop) on its own thread.
+- **Source split:** keep `rpcs3_emu` + the shell's non-UI parts (`uwp_input`,
+  `uwp_firmware`, `uwp_patches*`, `uwp_textinput`, `uwp_stubs`, `uwp_sysstubs`,
+  `uwp_lazy*`, `uwp_heap_guard`, `uwp_d3d12_watch`, the boot/VFS/config code
+  from `uwp_main.cpp`); drop the XAML/software menus, `uwp_update`,
+  `uwp_telemetry*`.
 - **Memory:** RPCS3 shares the app's 5 GB Game-mode budget; heavy titles that
   already exceed 5 GB in rpcs3-xbox will not run.
 - **Firmware:** the user installs their own `PS3UPDAT.PUP` (dashboard
