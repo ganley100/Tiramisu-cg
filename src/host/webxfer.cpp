@@ -101,6 +101,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <functional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -2997,6 +2998,34 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
         zip_add_file_if_present(&zip, g_local_state_dir + sep + e.name,
                                 e.name.c_str(), 256ull * 1024);
       }
+    }
+    // Game-side logs in the virtual C: drive (drive_c): Unity's unity.log /
+    // Player.log, DOSBox / stdout captures - why a game quit on its own.
+    {
+      int added = 0;
+      std::function<void(const std::string&, const std::string&, int)> walk =
+          [&](const std::string& dir, const std::string& rel, int depth) {
+            if (depth > 7 || added >= 24) return;
+            std::vector<dir_ent> ents;
+            list_dir_entries(dir, &ents);
+            for (const auto& e : ents) {
+              if (added >= 24) return;
+              if (e.name == "." || e.name == "..") continue;
+              const std::string path = dir + sep + e.name;
+              const std::string r = rel.empty() ? e.name : rel + "/" + e.name;
+              if (e.is_dir) {
+                walk(path, r, depth + 1);
+                continue;
+              }
+              const std::string low = xfer_lower(e.name);
+              const bool is_log = low.size() > 4 && (low.compare(low.size() - 4, 4, ".log") == 0 ||
+                                                     low == "stdout.txt" || low == "stderr.txt");
+              if (!is_log) continue;
+              zip_add_file_if_present(&zip, path, ("game-logs/" + r).c_str(), 256ull * 1024);
+              ++added;
+            }
+          };
+      walk(g_local_state_dir + sep + "drive_c", "", 0);
     }
     std::string run_game, last_res, last_err;
     {
