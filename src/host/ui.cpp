@@ -1040,34 +1040,61 @@ void draw_controller_footer(const std::vector<std::pair<wchar_t, const wchar_t*>
 struct home_layout {
   float x0, row_y, big, tile_sm, gap;
   float title_y, meta_y;
-  float btn_y, btn_h, btn_x[3], btn_w[3];
+  float btn_y, btn_h;
   float info_y;
 };
-inline home_layout home_layout_get() {
+// dy shifts everything down (the Library has collection tabs above the row).
+inline home_layout home_layout_get(float dy = 0.0f) {
   home_layout l{};
   l.x0 = sx(64.0f);
-  l.row_y = sy(150.0f);
+  l.row_y = sy(150.0f) + dy;
   l.big = sy(232.0f);
   l.tile_sm = sy(160.0f);
   l.gap = sx(5.0f);
-  l.title_y = sy(398.0f);
-  l.meta_y = sy(452.0f);
-  l.btn_y = sy(498.0f);
+  l.title_y = sy(398.0f) + dy;
+  l.meta_y = sy(452.0f) + dy;
+  l.btn_y = sy(498.0f) + dy;
   l.btn_h = sy(54.0f);
-  const float bw[3] = {sx(170.0f), sx(200.0f), sx(210.0f)};
-  float x = l.x0;
-  for (int i = 0; i < 3; ++i) {
-    l.btn_x[i] = x;
-    l.btn_w[i] = bw[i];
-    x += bw[i] + sx(14.0f);
-  }
-  l.info_y = sy(598.0f);
+  l.info_y = sy(598.0f) + dy;
   return l;
 }
-// x of the tile showing game `idx` (selected first, then the rest).
-inline float home_tile_x(const home_layout& l, int idx, int sel) {
-  if (idx == sel) return l.x0;
-  return l.x0 + l.big + l.gap + (float)(idx - sel - 1) * (l.tile_sm + l.gap);
+// x of the tile at position `pos` of the row when `sel_pos` is selected
+// (the selected tile is always first; earlier ones scroll off to the left).
+inline float home_tile_x(const home_layout& l, int pos, int sel_pos) {
+  if (pos == sel_pos) return l.x0;
+  return l.x0 + l.big + l.gap + (float)(pos - sel_pos - 1) * (l.tile_sm + l.gap);
+}
+// Buttons under the row, shared by drawing and hit-testing.
+enum class row_btn { play, switch_exe, input, core, library, uninstall };
+struct row_button {
+  row_btn kind;
+  float x, w;
+};
+inline std::vector<row_button> row_buttons(const home_layout& l, const ui_game& g,
+                                           bool library_tab) {
+  std::vector<row_btn> kinds = {row_btn::play};
+  if (g.platform == kPlatformPC) {
+    kinds.push_back(row_btn::switch_exe);
+    kinds.push_back(row_btn::input);
+  } else {
+    kinds.push_back(row_btn::core);
+  }
+  if (library_tab)
+    kinds.push_back(row_btn::uninstall);
+  else if (g.platform != kPlatformPC)
+    kinds.push_back(row_btn::library);
+  std::vector<row_button> out;
+  float x = l.x0;
+  for (row_btn k : kinds) {
+    const float w = k == row_btn::play         ? sx(170.0f)
+                    : k == row_btn::switch_exe ? sx(200.0f)
+                    : k == row_btn::input      ? sx(210.0f)
+                    : k == row_btn::core       ? sx(200.0f)
+                                               : sx(190.0f);
+    out.push_back({k, x, w});
+    x += w + sx(14.0f);
+  }
+  return out;
 }
 
 // Full-screen art of the selected game behind Home (drawn before the top
@@ -1103,39 +1130,29 @@ void draw_home_backdrop() {
   shade({0, g_h}, {0, 0}, 0.92f, 0.20f, 0.55f);      // bottom and top
 }
 
-void draw_home_screen() {
-  const home_layout H = home_layout_get();
-  const bool has_game =
-      !g_games.empty() && g_selected >= 0 && g_selected < (int)g_games.size();
-
-  if (!has_game) {
-    text_out_line(g_f_hero_md, H.x0, H.title_y, g_w - 2.0f * H.x0, sy(50.0f),
-                  L"No games yet", g_br_white, DWRITE_TEXT_ALIGNMENT_LEADING,
-                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    text_out_line(g_f_body, H.x0, H.meta_y, g_w - 2.0f * H.x0, sy(30.0f),
-                  L"Add one with LAN Transfer, a USB drive, or Steam.", g_br_dim,
-                  DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    draw_champagne_pill(H.btn_x[0], H.btn_y, H.btn_w[0] + sx(60.0f), H.btn_h);
-    text_out_line(g_f_nav, H.btn_x[0], H.btn_y, H.btn_w[0] + sx(60.0f), H.btn_h,
-                  L"Add games", g_br_ink, DWRITE_TEXT_ALIGNMENT_CENTER,
-                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    draw_controller_footer({{L'A', L"Add games"}, {L'Y', L"Tools"}});
-    return;
-  }
+// The PS4-style row (tiles, title, details, buttons) for the games in
+// `view` (indices into g_games). Home passes every game; the Library passes
+// the active collection.
+void draw_game_row(const home_layout& H, const std::vector<int>& view, bool library_tab) {
+  int sel_pos = 0;
+  for (int p = 0; p < (int)view.size(); ++p)
+    if (view[p] == g_selected) sel_pos = p;
+  const int sel = view[sel_pos];
 
   // ---- tile row ----
   const float anim_clk = std::min(g_intro_t, g_tab_t);
   for (int pass = 0; pass < 2; ++pass) {  // selected tile last, on top
-    for (int i = g_selected; i < (int)g_games.size(); ++i) {
-      const bool sel = (i == g_selected);
-      if ((pass == 0) == sel) continue;
-      const float tx = home_tile_x(H, i, g_selected);
+    for (int pos = sel_pos; pos < (int)view.size(); ++pos) {
+      const int i = view[pos];
+      const bool is_sel = (pos == sel_pos);
+      if ((pass == 0) == is_sel) continue;
+      const float tx = home_tile_x(H, pos, sel_pos);
       if (tx > g_w) break;
-      const float ts = sel ? H.big : H.tile_sm;
+      const float ts = is_sel ? H.big : H.tile_sm;
       const float ty = H.row_y;
-      const bool hov = !sel && ptr_in(tx, ty, ts, ts);
+      const bool hov = !is_sel && ptr_in(tx, ty, ts, ts);
       const float rad = sc(4.0f);
-      anim_scope ta(anim_clk, 0.20f + (float)(i - g_selected) * 0.05f, 0.40f, 0.0f, sy(30.0f),
+      anim_scope ta(anim_clk, 0.20f + (float)(pos - sel_pos) * 0.05f, 0.40f, 0.0f, sy(30.0f),
                     0.94f, tx + ts * 0.5f, ty + ts * 0.5f);
       if (!ta.visible) continue;
       ID2D1Bitmap* square = get_square_bitmap(g_games[i].key_utf8);
@@ -1160,7 +1177,7 @@ void draw_home_screen() {
       };
       if (g_games[i].platform != kPlatformPC) badge(platform_label(g_games[i].platform));
       if (g_games[i].is_external) badge(L"USB");
-      if (sel) {
+      if (is_sel) {
         ID2D1SolidColorBrush* glow = nullptr;
         g_ctx->CreateSolidColorBrush(D2D1::ColorF(0.90f, 0.87f, 0.86f, 0.30f), &glow);
         if (glow) {
@@ -1177,7 +1194,7 @@ void draw_home_screen() {
   }
 
   // ---- title, details, actions ----
-  const auto& gm = g_games[g_selected];
+  const auto& gm = g_games[sel];
   const bool pc = gm.platform == kPlatformPC;
   anim_scope ia(anim_clk, 0.30f, 0.40f, 0.0f, sy(16.0f), 1.0f);
   if (!ia.visible) return;
@@ -1188,21 +1205,65 @@ void draw_home_screen() {
       gm.is_external ? (L"On " + (gm.source_badge.empty() ? std::wstring(L"USB drive")
                                                           : gm.source_badge))
                      : std::wstring(L"Installed on Xbox");
-  const std::wstring meta = std::wstring(pc ? L"PC" : platform_label(gm.platform)) +
-                            L"  ·  " + gm.engine_type + L"  ·  " + where;
-  text_out_line(g_f_body, H.x0 + sx(2.0f), H.meta_y, g_w * 0.7f, sy(30.0f), meta.c_str(),
+  std::wstring meta = std::wstring(pc ? L"PC" : platform_label(gm.platform)) + L"  ·  " +
+                      gm.engine_type + L"  ·  " + where;
+  if (library_tab) meta += L"  ·  " + gm.exe;
+  text_out_line(g_f_body, H.x0 + sx(2.0f), H.meta_y, g_w * 0.8f, sy(30.0f), meta.c_str(),
                 g_br_sub, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 true);
 
-  auto button = [&](int i, const wchar_t* label, bool primary, wchar_t key,
-                    ID2D1SolidColorBrush* key_br) {
-    const float x = H.btn_x[i], y = H.btn_y, w = H.btn_w[i], h = H.btn_h;
+  for (const row_button& b : row_buttons(H, gm, library_tab)) {
+    const float x = b.x, y = H.btn_y, w = b.w, h = H.btn_h;
+    const bool primary = b.kind == row_btn::play;
+    std::wstring label;
+    wchar_t key = 0;
+    ID2D1SolidColorBrush* key_br = nullptr;
+    ID2D1Brush* text_br = primary ? g_br_ink : g_br_white;
+    ID2D1Brush* edge_br = g_br_border_hi;
+    switch (b.kind) {
+      case row_btn::play:
+        label = (!gm.win32_readable && gm.is_external) ? L"⬇  Install" : L"▶  Play";
+        key = L'A';
+        key_br = g_br_xbox_a;
+        break;
+      case row_btn::switch_exe:
+        label = L"Switch Exe";
+        key = L'X';
+        key_br = g_br_xbox_x;
+        break;
+      case row_btn::input:
+        label = L"Input: " + (gm.meta.empty() ? std::wstring(L"auto") : gm.meta);
+        text_br = g_br_accent;
+        break;
+      case row_btn::core:
+        label = L"Core: " + (gm.core_name.empty() ? std::wstring(L"none") : gm.core_name);
+        text_br = g_br_accent;
+        break;
+      case row_btn::library:
+        label = L"Library";
+        break;
+      case row_btn::uninstall:
+        if (gm.is_external) {
+          label = g_usb_installing ? L"Installing…" : L"⬇  Save to Xbox";
+          text_br = g_br_accent;
+          edge_br = g_br_accent;
+        } else if (g_delete_confirm_idx == sel) {
+          fill_rrect(x, y, w, h, h * 0.5f, g_br_xbox_b);
+          text_out_line(g_f_nav, x, y, w, h, L"Confirm Delete?", g_br_white,
+                        DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+          continue;
+        } else {
+          label = L"Uninstall";
+          text_br = g_br_xbox_b;
+          edge_br = g_br_xbox_b;
+        }
+        break;
+    }
     if (primary) {
       draw_champagne_pill(x, y, w, h);
     } else {
       fill_rrect(x, y, w, h, h * 0.5f, g_br_glass2);
-      stroke_rrect(x, y, w, h, h * 0.5f, ptr_in(x, y, w, h) ? g_br_white : g_br_border_hi,
-                   sc(1.1f));
+      stroke_rrect(x, y, w, h, h * 0.5f, ptr_in(x, y, w, h) ? g_br_white : edge_br, sc(1.1f));
     }
     float tx = x, tw = w;
     if (g_controller_active && key) {
@@ -1210,20 +1271,8 @@ void draw_home_screen() {
       tx += sx(40.0f);
       tw -= sx(48.0f);
     }
-    text_out_line(g_f_nav, tx, y, tw, h, label, primary ? g_br_ink : g_br_white,
-                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-  };
-  button(0, (!gm.win32_readable && gm.is_external) ? L"⬇  Install" : L"▶  Play", true, L'A',
-         g_br_xbox_a);
-  if (pc) {
-    button(1, L"Switch Exe", false, L'X', g_br_xbox_x);
-    const std::wstring inp = L"Input: " + (gm.meta.empty() ? std::wstring(L"auto") : gm.meta);
-    button(2, inp.c_str(), false, 0, nullptr);
-  } else {
-    const std::wstring core = L"Core: " + (gm.core_name.empty() ? std::wstring(L"none")
-                                                                : gm.core_name);
-    button(1, core.c_str(), false, 0, nullptr);
-    button(2, L"Library", false, 0, nullptr);
+    text_out_line(g_f_nav, tx, y, tw, h, label.c_str(), text_br, DWRITE_TEXT_ALIGNMENT_CENTER,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
   }
 
   // ---- details row ----
@@ -1243,6 +1292,30 @@ void draw_home_screen() {
                   true);
     ix += sx(200.0f);
   }
+}
+
+void draw_home_screen() {
+  const home_layout H = home_layout_get();
+  const bool has_game =
+      !g_games.empty() && g_selected >= 0 && g_selected < (int)g_games.size();
+
+  if (!has_game) {
+    text_out_line(g_f_hero_md, H.x0, H.title_y, g_w - 2.0f * H.x0, sy(50.0f),
+                  L"No games yet", g_br_white, DWRITE_TEXT_ALIGNMENT_LEADING,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    text_out_line(g_f_body, H.x0, H.meta_y, g_w - 2.0f * H.x0, sy(30.0f),
+                  L"Add one with LAN Transfer, a USB drive, or Steam.", g_br_dim,
+                  DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    draw_champagne_pill(H.x0, H.btn_y, sx(230.0f), H.btn_h);
+    text_out_line(g_f_nav, H.x0, H.btn_y, sx(230.0f), H.btn_h, L"Add games", g_br_ink,
+                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    draw_controller_footer({{L'A', L"Add games"}, {L'Y', L"Tools"}});
+    return;
+  }
+  std::vector<int> all(g_games.size());
+  for (int i = 0; i < (int)all.size(); ++i) all[i] = i;
+  draw_game_row(H, all, false);
+  const bool pc = g_games[g_selected].platform == kPlatformPC;
 
   // LAN transfer address / upload progress, bottom right
   if (!g_transfer_url.empty()) {
@@ -1407,164 +1480,17 @@ void draw_library_screen() {
     return;
   }
 
-  // ================= ALL GAMES: poster grid =================
-  const grid_layout grid = library_grid_layout(L.pad_x, L.full_w, L.grid_h);
-  g_lib_cols = grid.cols;
+  // ================= games collection: the PS4-style row =================
   const std::vector<int> view = lib_view();
-  int sel_pos = 0;
-  for (int p = 0; p < (int)view.size(); ++p)
-    if (view[p] == g_selected) sel_pos = p;
   if (view.empty()) {
-    text_out_line(g_f_h2, L.pad_x, L.grid_y + L.grid_h * 0.36f, L.full_w, sy(36.0f),
-                  L"No games installed yet", g_br_white, DWRITE_TEXT_ALIGNMENT_CENTER);
-    text_out_line(g_f_body, L.pad_x, L.grid_y + L.grid_h * 0.36f + sy(44.0f), L.full_w,
-                  sy(30.0f), L"Use LAN Transfer, a USB drive, or Steam to add one.",
-                  g_br_dim, DWRITE_TEXT_ALIGNMENT_CENTER);
+    text_out_line(g_f_h2, L.pad_x, sy(380.0f), L.full_w, sy(36.0f),
+                  L"No games in this collection", g_br_white, DWRITE_TEXT_ALIGNMENT_CENTER);
+    text_out_line(g_f_body, L.pad_x, sy(424.0f), L.full_w, sy(30.0f),
+                  L"Use LAN Transfer, a USB drive, or Steam to add one.", g_br_dim,
+                  DWRITE_TEXT_ALIGNMENT_CENTER);
+  } else {
+    draw_game_row(home_layout_get(sy(40.0f)), view, true);
   }
-  const int total_rows = ((int)view.size() + grid.cols - 1) / grid.cols;
-  lib_follow_selection(sel_pos / grid.cols, grid.vis_rows, total_rows);
-  {
-    // ease the scroll toward the target row (about 0.2 s)
-    const float target = (float)g_lib_first_row;
-    g_lib_scroll += (target - g_lib_scroll) * 0.22f;
-    if (std::fabs(target - g_lib_scroll) < 0.002f) g_lib_scroll = target;
-    g_lib_scroll = std::clamp(g_lib_scroll, 0.0f, (float)std::max(0, total_rows - 1));
-  }
-  const float row_pitch = grid.ch + grid.rgap;
-  const int row0 = (int)std::floor(g_lib_scroll);
-  // rows scroll inside the grid area (the selected poster may grow past it)
-  g_ctx->PushAxisAlignedClip(D2D1::RectF(0.0f, L.grid_y - sy(8.0f), g_w,
-                                         L.grid_y + L.grid_h + sy(8.0f)),
-                             D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-  int sel_vis = -1;
-  for (int pass = 0; pass < 2; ++pass) {  // selected poster last, on top
-    for (int pos = row0 * grid.cols; pos < (int)view.size(); ++pos) {
-      const int i = view[pos];
-      const int row = pos / grid.cols, c = pos % grid.cols;
-      if (row > row0 + grid.vis_rows) break;
-      const int r = row - g_lib_first_row;  // for the reveal stagger
-      const bool sel = (i == g_selected);
-      if ((pass == 0) == sel) continue;
-      const float cx = grid.x0 + c * (grid.cw + grid.cgap);
-      const float cy = L.grid_y + grid.gpad + ((float)row - g_lib_scroll) * row_pitch;
-      const bool hov = !sel && ptr_in(cx, cy, grid.cw, grid.ch);
-      const float rad = sc(14.0f);
-      const int vis_idx = std::max(0, r) * grid.cols + c;
-      anim_scope lc_a(g_tab_t, 0.04f + vis_idx * 0.035f, 0.36f, 0.0f, sy(26.0f), 0.94f,
-                      cx + grid.cw * 0.5f, cy + grid.ch * 0.5f);
-      if (!lc_a.visible) continue;
-      D2D1_MATRIX_3X2_F prev_xf{};
-      if (sel) {
-        sel_vis = i;
-        g_ctx->GetTransform(&prev_xf);
-        g_ctx->SetTransform(D2D1::Matrix3x2F::Scale(
-                                1.06f, 1.06f,
-                                D2D1::Point2F(cx + grid.cw * 0.5f, cy + grid.ch * 0.5f)) *
-                            prev_xf);
-        ID2D1SolidColorBrush* glow = nullptr;
-        g_ctx->CreateSolidColorBrush(D2D1::ColorF(0.90f, 0.87f, 0.86f, 0.24f), &glow);
-        if (glow) {
-          stroke_rrect(cx - sc(4.0f), cy - sc(4.0f), grid.cw + sc(8.0f),
-                       grid.ch + sc(8.0f), rad + sc(4.0f), glow, sc(5.0f));
-          glow->Release();
-        }
-      }
-      draw_glass_card(cx, cy, grid.cw, grid.ch, 14.0f, sel);
-      // square SteamGridDB tile; else the poster cropped from the top
-      ID2D1Bitmap* square = get_square_bitmap(g_games[i].key_utf8);
-      ID2D1Bitmap* cover = square ? nullptr : get_cover_bitmap(g_games[i].key_utf8);
-      if (square) {
-        draw_clipped_cover(square, cx, cy, grid.cw, grid.ch, rad, 1.0f, false);
-      } else if (cover) {
-        draw_clipped_cover(cover, cx, cy, grid.cw, grid.ch, rad, 1.0f, false, true);
-      } else {
-        text_out_line(g_f_body, cx + sx(10.0f), cy + grid.ch * 0.5f - sy(30.0f),
-                      grid.cw - sx(20.0f), sy(60.0f), g_games[i].name.c_str(), g_br_white,
-                      DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
-      }
-      // badges bottom-right, as on Home: platform (non-PC), then USB
-      float bx = cx + grid.cw - sx(54.0f);
-      const float by = cy + grid.ch - sy(30.0f);
-      auto badge = [&](const wchar_t* txt) {
-        fill_rrect(bx, by, sx(46.0f), sy(22.0f), sy(11.0f), g_br_glass2);
-        text_out_line(g_f_btn, bx, by, sx(46.0f), sy(22.0f), txt, g_br_accent,
-                      DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        bx -= sx(52.0f);
-      };
-      if (g_games[i].platform != kPlatformPC) badge(platform_label(g_games[i].platform));
-      if (g_games[i].is_external) badge(L"USB");
-      if (sel) {
-        stroke_rrect(cx - sc(3.5f), cy - sc(3.5f), grid.cw + sc(7.0f), grid.ch + sc(7.0f),
-                     rad + sc(3.0f), g_br_white, sc(3.0f));
-      } else if (hov) {
-        stroke_rrect(cx, cy, grid.cw, grid.ch, rad, g_br_border_hi, sc(1.5f));
-      }
-      if (sel) g_ctx->SetTransform(prev_xf);
-    }
-  }
-  g_ctx->PopAxisAlignedClip();
-  (void)sel_vis;
-
-  // scroll bar when there are more rows than fit
-  if (total_rows > grid.vis_rows) {
-    const float bx = L.pad_x + L.full_w + sx(14.0f), bw = sx(4.0f);
-    const float by = L.grid_y + grid.gpad, bh = L.grid_h - 2.0f * grid.gpad;
-    fill_rrect(bx, by, bw, bh, bw * 0.5f, g_br_pill_bg);
-    const float th = std::max(sy(24.0f), bh * (float)grid.vis_rows / (float)total_rows);
-    const float span = (float)(total_rows - grid.vis_rows);
-    const float ty = by + (bh - th) * std::clamp(g_lib_scroll / span, 0.0f, 1.0f);
-    fill_rrect(bx, ty, bw, th, bw * 0.5f, g_br_accent);
-  }
-
-  // bar: selected game + Play / Switch Exe / Input / Uninstall
-  const bool has_game =
-      !g_games.empty() && g_selected >= 0 && g_selected < (int)g_games.size();
-  if (has_game) {
-    const auto& gm = g_games[g_selected];
-    // PS4-style header: big title, details line, then the buttons
-    text_out_line(g_f_hero_md, L.pad_x + sx(4.0f), L.bar_y, L.full_w * 0.7f, sy(50.0f),
-                  gm.name.c_str(), g_br_white, DWRITE_TEXT_ALIGNMENT_LEADING,
-                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
-    std::wstring meta = std::wstring(gm.platform == kPlatformPC ? L"PC"
-                                                                 : platform_label(gm.platform));
-    if (!gm.engine_type.empty()) meta += L"  ·  " + gm.engine_type;
-    meta += L"  ·  " + (gm.is_external ? (gm.source_badge.empty() ? std::wstring(L"USB")
-                                                                  : gm.source_badge)
-                                       : std::wstring(L"Installed on Xbox"));
-    meta += L"  ·  " + gm.exe;
-    text_out_line(g_f_body, L.pad_x + sx(6.0f), L.bar_y + sy(50.0f), L.full_w * 0.8f,
-                  sy(28.0f), meta.c_str(), g_br_sub, DWRITE_TEXT_ALIGNMENT_LEADING,
-                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
-
-    draw_bar_btn(0, (!gm.win32_readable && gm.is_external) ? L"⬇  Install" : L"▶  Play",
-                 g_br_ink, g_br_border_hi, true, L'A', g_br_xbox_a);
-    if (gm.platform == kPlatformPC) {
-      draw_bar_btn(1, L"Switch Exe", g_br_white, g_br_border_hi, false, L'X', g_br_xbox_x);
-      const std::wstring inp =
-          L"Input: " + (gm.meta.empty() ? std::wstring(L"auto") : gm.meta);
-      draw_bar_btn(2, inp.c_str(), g_br_accent, g_br_border_hi, false, 0, nullptr);
-    } else {
-      // emulated: the core in place of Switch Exe / Input
-      const std::wstring core = L"Core: " + (gm.core_name.empty() ? std::wstring(L"none")
-                                                                  : gm.core_name);
-      draw_bar_btn(1, core.c_str(), g_br_accent, g_br_border_hi, false, 0, nullptr);
-    }
-    if (gm.is_external) {
-      draw_bar_btn(3, g_usb_installing ? L"Installing…" : L"⬇  Save to Xbox", g_br_accent,
-                   g_br_accent, false, 0, nullptr);
-    } else {
-      const bool armed = (g_delete_confirm_idx == g_selected);
-      if (armed) {
-        fill_rrect(L.btn_x[3], L.btn_y, L.btn_w[3], L.btn_h, L.btn_h * 0.5f, g_br_xbox_b);
-        text_out_line(g_f_small, L.btn_x[3], L.btn_y, L.btn_w[3], L.btn_h,
-                      L"Confirm Delete?", g_br_white, DWRITE_TEXT_ALIGNMENT_CENTER,
-                      DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-      } else {
-        draw_bar_btn(3, L"Uninstall", g_br_xbox_b, g_br_xbox_b, false, 0, nullptr);
-      }
-    }
-  }
-
   draw_controller_footer({{L'A', L"Play"},
                           {L'X', L"Switch Exe"},
                           {L'Y', L"Rescan"},
@@ -2779,32 +2705,49 @@ ui_click ui_hit_test(int x, int y) {
   const float gap = sx(18.0f);
   const float full_w = g_w - 2.0f * pad_x;
 
+  // Row + buttons (draw_game_row): tile clicks select / play, buttons act.
+  auto row_hit = [&](const home_layout& H, const std::vector<int>& view,
+                     bool library_tab) -> ui_click {
+    int sel_pos = 0;
+    for (int p = 0; p < (int)view.size(); ++p)
+      if (view[p] == g_selected) sel_pos = p;
+    for (int pos = sel_pos; pos < (int)view.size(); ++pos) {
+      const float tx = home_tile_x(H, pos, sel_pos);
+      if (tx > g_w) break;
+      const float ts = (pos == sel_pos) ? H.big : H.tile_sm;
+      if (hits(tx, H.row_y, ts, ts))
+        return (pos == sel_pos) ? ui_click{ui_click_type::play, view[pos]}
+                                : ui_click{ui_click_type::select_game, view[pos]};
+    }
+    const int sel = view[sel_pos];
+    for (const row_button& b : row_buttons(H, g_games[sel], library_tab)) {
+      if (!hits(b.x, H.btn_y, b.w, H.btn_h)) continue;
+      switch (b.kind) {
+        case row_btn::play: return {ui_click_type::play, sel};
+        case row_btn::switch_exe: return {ui_click_type::cycle_exe, sel};
+        case row_btn::input: return {ui_click_type::cycle_input, sel};
+        case row_btn::core: return {ui_click_type::none, 0};
+        case row_btn::library: return {ui_click_type::tab, UI_LIBRARY};
+        case row_btn::uninstall:
+          return {g_games[sel].is_external ? ui_click_type::install_usb_game
+                                           : ui_click_type::delete_game,
+                  sel};
+      }
+    }
+    return {ui_click_type::none, 0};
+  };
   if (g_screen == UI_SHELF) {
-    // Same rectangles as draw_home_screen (home_layout_get).
     const home_layout H = home_layout_get();
     const bool has_game =
         !g_games.empty() && g_selected >= 0 && g_selected < (int)g_games.size();
     if (!has_game) {
-      if (hits(H.btn_x[0], H.btn_y, H.btn_w[0] + sx(60.0f), H.btn_h))
-        return {ui_click_type::open_transfer, 0};
+      if (hits(H.x0, H.btn_y, sx(230.0f), H.btn_h)) return {ui_click_type::open_transfer, 0};
       return {ui_click_type::none, 0};
     }
-    for (int i = g_selected; i < (int)g_games.size(); ++i) {
-      const float tx = home_tile_x(H, i, g_selected);
-      if (tx > g_w) break;
-      const float ts = (i == g_selected) ? H.big : H.tile_sm;
-      if (hits(tx, H.row_y, ts, ts))
-        return (i == g_selected) ? ui_click{ui_click_type::play, i}
-                                 : ui_click{ui_click_type::select_game, i};
-    }
-    const bool pc = g_games[g_selected].platform == kPlatformPC;
-    if (hits(H.btn_x[0], H.btn_y, H.btn_w[0], H.btn_h))
-      return {ui_click_type::play, g_selected};
-    if (hits(H.btn_x[1], H.btn_y, H.btn_w[1], H.btn_h))
-      return pc ? ui_click{ui_click_type::cycle_exe, g_selected} : ui_click{ui_click_type::none, 0};
-    if (hits(H.btn_x[2], H.btn_y, H.btn_w[2], H.btn_h))
-      return pc ? ui_click{ui_click_type::cycle_input, g_selected}
-                : ui_click{ui_click_type::tab, UI_LIBRARY};
+    std::vector<int> all(g_games.size());
+    for (int i = 0; i < (int)all.size(); ++i) all[i] = i;
+    const ui_click c = row_hit(H, all, false);
+    if (c.type != ui_click_type::none) return c;
   } else if (g_screen == UI_LIBRARY) {
     // Same rectangles as draw_library_screen (lib_layout / library_grid_layout).
     const std::vector<lib_tab> tabs = lib_tabs();
@@ -2844,35 +2787,11 @@ ui_click ui_hit_test(int x, int y) {
       return {ui_click_type::none, 0};
     }
 
-    const bool sel_pc = g_selected < 0 || g_selected >= (int)g_games.size() ||
-                        g_games[g_selected].platform == kPlatformPC;
-    if (bar_btn(0)) return {ui_click_type::play, g_selected};
-    if (sel_pc && bar_btn(1)) return {ui_click_type::cycle_exe, g_selected};
-    if (sel_pc && bar_btn(2)) return {ui_click_type::cycle_input, g_selected};
-    if (bar_btn(3)) {
-      const bool ext = !g_games.empty() && g_selected >= 0 &&
-                       g_selected < (int)g_games.size() &&
-                       g_games[g_selected].is_external;
-      return {ext ? ui_click_type::install_usb_game : ui_click_type::delete_game, g_selected};
-    }
-    const grid_layout grid = library_grid_layout(L.pad_x, L.full_w, L.grid_h);
+    // games collection: the PS4-style row (draw_library_screen)
     const std::vector<int> view = lib_view();
-    int sel_pos = 0;
-    for (int p = 0; p < (int)view.size(); ++p)
-      if (view[p] == g_selected) sel_pos = p;
-    (void)sel_pos;
-    const int row0 = (int)std::floor(g_lib_scroll);
-    for (int pos = row0 * grid.cols; pos < (int)view.size(); ++pos) {
-      const int i = view[pos];
-      const int row = pos / grid.cols, c = pos % grid.cols;
-      if (row > row0 + grid.vis_rows) break;
-      const float cx = grid.x0 + c * (grid.cw + grid.cgap);
-      const float cy = L.grid_y + grid.gpad + ((float)row - g_lib_scroll) * (grid.ch + grid.rgap);
-      if (cy + grid.ch <= L.grid_y || cy >= L.grid_y + L.grid_h) continue;  // scrolled out
-      if (hits(cx, cy, grid.cw, grid.ch)) {
-        return (i == g_selected) ? ui_click{ui_click_type::play, i}
-                                 : ui_click{ui_click_type::select_game, i};
-      }
+    if (!view.empty()) {
+      const ui_click c = row_hit(home_layout_get(sy(40.0f)), view, true);
+      if (c.type != ui_click_type::none) return c;
     }
   } else if (g_screen == UI_STEAM) {
     const float full_h = g_h - top_y - sy(54.0f);
