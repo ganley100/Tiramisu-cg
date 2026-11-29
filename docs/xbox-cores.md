@@ -39,6 +39,28 @@ Phases: build Xenia's core libraries with the uwp-crossbuild wrapper → boot to
 the D3D12 swapchain inside Tiramisu's CoreWindow → XInput / XAudio2 → per-game
 config and caches on the games drive.
 
+### Port status (built into Tiramisu)
+
+Base: the Xbox Dev Mode port of Xenia Canary used by Game Vault
+(`skitzellez/Xenia-GameVault`, BSD-3), pinned in `tools/build-xenia.sh`.
+
+| Module | Status |
+|---|---|
+| `xenia-base` | **builds** for UWP with clang-cl (36 sources, 0 errors) |
+| cpu, cpu-backend-x64, kernel, vfs, apu (+xaudio2), hid (+xinput), gpu (+d3d12), ui (+d3d12), patcher | next |
+| Tiramisu glue (launch a 360 game in-process, present in the CoreWindow) | after the modules link |
+
+What it took so far (all in `third_party/xenia-uwp/`):
+- `xe_uwp_compat.h` (force-included): `Add/RemoveVectored{Exception,Continue}Handler`
+  and `TerminateThread` resolved from kernelbase at runtime (hidden by the app
+  SDK, present on console — Tiramisu's trt layer does the same); `CreateFileW`
+  mapped to `CreateFile2`; `GetFileSize` via `GetFileSizeEx`;
+  `CommandLineToArgvW` stubbed (Tiramisu passes the game path directly).
+- Case aliases for Windows SDK headers Xenia includes in mixed case.
+- `/arch:AVX` (Xenia's own build setting).
+- Patch 0001: `constexpr HANDLE = INVALID_HANDLE_VALUE` is accepted by MSVC
+  but not clang → `const`.
+
 ## Original Xbox — xemu (or Cxbx-Reloaded)
 
 | Topic | xemu | Cxbx-Reloaded |
