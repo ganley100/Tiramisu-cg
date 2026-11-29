@@ -861,6 +861,8 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
 clang++ -std=c++20 -O2 -Wall -no-pie tests/test_platforms.cpp -o "$out/test_platforms"
 "$out/test_platforms"
 clang++ -std=c++20 -O2 -Wall -no-pie tests/test_steamgriddb.cpp -o "$out/test_steamgriddb"
+clang++ -std=c++20 -O2 -Wall -no-pie tests/test_game_versions.cpp -o "$out/test_game_versions"
+"$out/test_game_versions"
 "$out/test_steamgriddb"
 clang++ -std=c++20 -O2 -Wall -no-pie tests/test_xbox_disc.cpp -o "$out/test_xbox_disc"
 "$out/test_xbox_disc"

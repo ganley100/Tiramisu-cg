@@ -1,6 +1,7 @@
 // tiramisu/src/host/cover_art.cpp
 // Automatic local + Steam CDN game cover art loader (premultiplied BGRA for D2D).
 #include "cover_art.h"
+#include "game_versions.h"
 #include "host_log.h"
 #include "platforms.h"
 #include "settings.h"
@@ -476,12 +477,13 @@ void cover_worker_loop() {
     auto sgdb_game = [&]() -> uint32_t {
       if (!sgdb_looked && resolved_id == 0) {
         sgdb_looked = true;
-        sgdb_id = sgdb_find_game(job.game_name, job.platform, sgdb_key);
+        sgdb_id = sgdb_find_game(parse_game_version(job.game_name).base, job.platform, sgdb_key);
       }
       return sgdb_id;
     };
     if (resolved_id == 0 && on_steam) {
-      std::string term = clean_search_name(job.game_name);
+      // a tagged version ("... (Legacy)") uses the game's own art
+      std::string term = clean_search_name(parse_game_version(job.game_name).base);
       std::string escaped;
       try {
         escaped = u16to8(std::wstring(
@@ -508,7 +510,7 @@ void cover_worker_loop() {
                 cand = u16to8(
                     std::wstring(it0.GetNamedString(L"name").c_str()));
               }
-              if (!cover_name_matches(job.game_name, cand)) continue;
+              if (!cover_name_matches(parse_game_version(job.game_name).base, cand)) continue;
               if (it0.HasKey(L"id")) {
                 resolved_id = (uint32_t)it0.GetNamedNumber(L"id");
               }

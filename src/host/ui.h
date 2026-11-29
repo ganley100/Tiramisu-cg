@@ -21,6 +21,7 @@ struct ui_game {
   std::wstring source_badge; // e.g. L"USB E: · NTFS" or L"Internal SSD"
   std::string platform = "pc";  // platforms.h id: "pc", "ps3", ...
   std::wstring core_name;       // emulator core for non-PC platforms ("RPCS3")
+  std::wstring version_tag;     // "Legacy", "GFWL", "Beta"... ("" = current)
 };
 
 struct ui_usb_item {

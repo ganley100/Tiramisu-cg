@@ -4712,7 +4712,8 @@ struct tiramisu_host
                          infer_engine_label(ge), ge.name,
                          ge.is_external, ge.win32_readable, u82ws(ge.source_label),
                          ge.platform,
-                         u82ws(longan::emulator_core_for(ge.platform).core_name)});
+                         u82ws(longan::emulator_core_for(ge.platform).core_name),
+                         u82ws(ge.version_tag)});
         }
         longan::ui_set_games(uig, g_selected);
         std::vector<std::wstring> lines;

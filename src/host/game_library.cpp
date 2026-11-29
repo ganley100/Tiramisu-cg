@@ -2,6 +2,7 @@
 // Game shelf scanning, executable scoring, static PE/ISO compatibility
 // analysis, engine label inference, and shelf ordering.
 #include "game_library.h"
+#include "game_versions.h"
 
 #include "cover_art.h"
 #include "host_log.h"
@@ -729,10 +730,16 @@ void sort_games_shelf(std::vector<game_entry>& games) {
     if (low.rfind("stage-", 0) == 0 || low.rfind("stage_", 0) == 0) return 4;
     return 3;
   };
+  // Versions of one game (current, Legacy, GFWL, Beta...) stay separate
+  // games but sit side by side, current release first.
+  for (auto& ge : games) ge.version_tag = parse_game_version(ge.name).tag;
   std::sort(games.begin(), games.end(),
             [&](const game_entry& a, const game_entry& b) {
               const int ra = rank(a), rb = rank(b);
               if (ra != rb) return ra < rb;
+              const std::string ka = game_version_sort_key(a.name);
+              const std::string kb = game_version_sort_key(b.name);
+              if (ka != kb) return ka < kb;
               return lower_ascii(a.name) < lower_ascii(b.name);
             });
 }

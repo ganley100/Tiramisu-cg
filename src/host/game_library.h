@@ -34,6 +34,9 @@ struct game_entry {
   // runs on an emulator core. title_id is the platform's own id (PS3: BLUS…).
   std::string platform = "pc";
   std::string title_id;
+  // Version tag read from the folder name (game_versions.h): "Legacy", "GFWL",
+  // "Alpha 0.3"... Every version is its own game; "" = the current release.
+  std::string version_tag;
 };
 
 struct exe_cand {

@@ -1177,6 +1177,14 @@ void draw_game_row(const home_layout& H, const std::vector<int>& view, bool libr
       };
       if (g_games[i].platform != kPlatformPC) badge(platform_label(g_games[i].platform));
       if (g_games[i].is_external) badge(L"USB");
+      if (!g_games[i].version_tag.empty()) {
+        // version tag top-left, sized to its text ("Legacy", "GFWL", "Beta")
+        const float vw = sx(18.0f) + sx(11.0f) * (float)std::min<size_t>(g_games[i].version_tag.size(), 18);
+        fill_rrect(tx + sx(8.0f), ty + sy(8.0f), vw, sy(24.0f), sy(12.0f), g_br_glass2);
+        text_out_line(g_f_btn, tx + sx(8.0f), ty + sy(8.0f), vw, sy(24.0f),
+                      g_games[i].version_tag.c_str(), g_br_accent, DWRITE_TEXT_ALIGNMENT_CENTER,
+                      DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+      }
       if (is_sel) {
         ID2D1SolidColorBrush* glow = nullptr;
         g_ctx->CreateSolidColorBrush(D2D1::ColorF(0.90f, 0.87f, 0.86f, 0.30f), &glow);

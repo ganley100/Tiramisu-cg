@@ -2,6 +2,7 @@
 // NTFS / exFAT / FAT32 USB & external drive auto-detection, WinRT broker
 // fallback, Xbox FolderPicker integration, and background copy/extract installer.
 #include "usb_storage.h"
+#include "game_versions.h"
 #include "usb_volume_filter.h"
 #include "disc_media.h"
 
@@ -1170,6 +1171,23 @@ bool start_install_by_id(const std::string& item_id, const std::string& custom_n
   }
   std::string target = custom_name.empty() ? found.name : custom_name;
   if (!webxfer_sanitize_game_name(target, &target)) target = found.name;
+  // Another version of this game may already be installed under that name
+  // (the current Steam release vs a legacy/GFWL/beta copy): install beside
+  // it as "Name (2)", never into or over it.
+  {
+    std::string ext;
+    if (found.kind == "iso") {
+      const size_t dot = found.path.rfind('.');
+      ext = dot == std::string::npos ? ".iso" : lower_ascii(found.path.substr(dot));
+    }
+    const std::string wanted = target;
+    target = unique_install_name(wanted, [&](const std::string& n) {
+      return GetFileAttributesW(host_u82ws(g_games_dir + "\\" + n + ext).c_str()) !=
+             INVALID_FILE_ATTRIBUTES;
+    });
+    if (target != wanted)
+      log_line(("usb: " + wanted + " is already installed - this copy installs as " + target).c_str());
+  }
 
   winrt::Windows::Storage::StorageFolder bfolder{nullptr};
   winrt::Windows::Storage::StorageFile bfile{nullptr};

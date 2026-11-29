@@ -19,6 +19,7 @@
 //   POST /api/config/<name>                     -> Save exe / appid / args / input preset
 //   DELETE /api/game/<name> | POST /api/delete/<name> -> Delete game directory
 #include "webxfer.h"
+#include "game_versions.h"
 #include "webxfer_resumable.h"
 #include "crash_report.h"
 #include "web_controls_page.h"
@@ -983,6 +984,12 @@ void download_game_url(std::string url, std::string name, std::string extension,
     g_url_phase = phase;
   };
   const bool zip = extension == ".zip";
+  // Another version of the game may already be installed under this name:
+  // the new one becomes "Name (2)" beside it, never a replacement.
+  name = longan::unique_install_name(name, [&](const std::string& n) {
+    return GetFileAttributesA((games + "\\" + n + (zip ? "" : extension)).c_str()) !=
+           INVALID_FILE_ATTRIBUTES;
+  });
   const std::string destination = games + "\\" + name + (zip ? "" : extension);
   try {
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
@@ -3832,11 +3839,11 @@ bool webxfer_import_portal_zip(const std::string& local_state,
   const std::string sep(1, XFER_SEP);
   const std::string games = local_state + sep + "games";
   const std::string drop = local_state + sep + kPortalGamesFolder;
+  // A second version of a game (legacy, GFWL, beta) installs beside the first.
+  game = longan::unique_install_name(game, [&](const std::string& n) {
+    return dir_exists(games + sep + n) || dir_exists(drop + sep + n);
+  });
   const std::string dest = games + sep + game;
-  if (dir_exists(dest) || dir_exists(drop + sep + game)) {
-    *note = "A game with that name already exists";
-    return false;
-  }
 
   // Keep the game's name at the end of the staging path for ZIP unwrapping.
   const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
