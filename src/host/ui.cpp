@@ -1270,15 +1270,7 @@ void draw_steam_grid(const std::vector<int>& view) {
                       steam_brush(kSteamText), DWRITE_TEXT_ALIGNMENT_CENTER,
                       DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
       }
-      // version tag (Beta / Legacy / GFWL) top-left, platform / USB bottom-right
-      if (!g_games[i].version_tag.empty()) {
-        const float vw = std::min(w - sx(12.0f),
-            sx(14.0f) + sx(9.0f) * (float)std::min<size_t>(g_games[i].version_tag.size(), 18));
-        fill_rrect(x + sx(6.0f), y + sy(6.0f), vw, sy(20.0f), sy(2.0f), steam_brush(kSteamTop));
-        text_out_line(g_f_btn, x + sx(6.0f), y + sy(6.0f), vw, sy(20.0f),
-                      g_games[i].version_tag.c_str(), steam_brush(kSteamBlue),
-                      DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-      }
+      // platform / USB tags bottom-right (version tags are not drawn on tiles)
       float bx = x + w - sx(50.0f);
       auto badge = [&](const wchar_t* txt) {
         fill_rrect(bx, y + h - sy(26.0f), sx(44.0f), sy(20.0f), sy(2.0f), steam_brush(kSteamTop));
@@ -1365,15 +1357,6 @@ void draw_game_row(const home_layout& H, const std::vector<int>& view, bool libr
       };
       if (g_games[i].platform != kPlatformPC) badge(platform_label(g_games[i].platform));
       if (g_games[i].is_external) badge(L"USB");
-      if (!g_games[i].version_tag.empty()) {
-        // version tag top-left, sized to its text ("Legacy", "GFWL", "Beta")
-        const float vw = std::min(ts - sx(16.0f),
-            sx(18.0f) + sx(11.0f) * (float)std::min<size_t>(g_games[i].version_tag.size(), 18));
-        fill_rrect(tx + sx(8.0f), ty + sy(8.0f), vw, sy(24.0f), sy(12.0f), g_br_glass2);
-        text_out_line(g_f_btn, tx + sx(8.0f), ty + sy(8.0f), vw, sy(24.0f),
-                      g_games[i].version_tag.c_str(), g_br_accent, DWRITE_TEXT_ALIGNMENT_CENTER,
-                      DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-      }
       if (is_sel) {
         ID2D1SolidColorBrush* glow = nullptr;
         g_ctx->CreateSolidColorBrush(D2D1::ColorF(0.90f, 0.87f, 0.86f, 0.30f), &glow);
