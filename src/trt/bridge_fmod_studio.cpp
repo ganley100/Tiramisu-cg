@@ -13,9 +13,12 @@
 //     chunks, name table; Vorbis samples are u16-length-prefixed raw
 //     packets that must be re-muxed into Ogg (setup packet looked up by
 //     the VORBISDATA CRC32) before stb_vorbis can decode them.
-//   - Vorbis setup packets: vendored from TriMO-FSB5 0.1.1
-//     (Apache 2.0, see fsb_vorbis_setups.h); only the two CRCs Celeste's
-//     banks use (0xA4F666FC, 0xC55EFA16).
+//   - Vorbis setup packets: NOT shipped. The app is GPL-2.0 (it contains
+//     RPCS3), and the packets available (TriMO-FSB5, Apache-2.0) are not
+//     GPL-2.0-compatible. They are read at runtime from
+//     <setup dir>/vorbis_setup_<CRC32 hex>.bin (trt_fmod_set_vorbis_setup_dir;
+//     the host uses LocalState\fmod). Celeste's banks use 0xA4F666FC and
+//     0xC55EFA16. Without them FSB5 Vorbis samples stay silent.
 //
 // Verified ground truth (prototype, 2026-11-20): worldmap event ->
 // env_amb_worldmap, 48 kHz stereo, 1,617,920 samples, decoded EXACTLY
@@ -54,7 +57,6 @@
 #include "audio_codecs.h"
 #include "bridge_audio.h"
 #include "bridge_fmod.h"
-#include "fsb_vorbis_setups.h"
 #include "thunk.h"
 #include "trt.h"
 
@@ -68,6 +70,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -344,15 +347,34 @@ const u8 k_vorbis_comment_header[] = {0x03, 'v', 'o', 'r', 'b', 'i', 's',
                                       0x00, 0x00, 0x00, 0x00,  // 0 comments
                                       0x01};                   // framing bit
 
+// Vorbis setup packets come from files the user provides (see the header
+// comment): loaded once per CRC and kept for the session.
+std::mutex g_vorbis_setup_mu;
+std::string g_vorbis_setup_dir;
+std::map<u32, std::vector<u8>> g_vorbis_setups;
+
 const u8* find_vorbis_setup(u32 crc, size_t* len_out) {
-  for (size_t i = 0; i < sizeof(kFsbVorbisSetups) / sizeof(kFsbVorbisSetups[0]);
-       ++i) {
-    if (kFsbVorbisSetups[i].crc == crc) {
-      *len_out = kFsbVorbisSetups[i].len;
-      return kFsbVorbisSetups[i].data;
+  std::lock_guard<std::mutex> lk(g_vorbis_setup_mu);
+  auto it = g_vorbis_setups.find(crc);
+  if (it == g_vorbis_setups.end()) {
+    std::vector<u8> bytes;
+    if (!g_vorbis_setup_dir.empty()) {
+      char name[64];
+      snprintf(name, sizeof(name), "vorbis_setup_%08X.bin", (unsigned)crc);
+      const std::string path = g_vorbis_setup_dir + "/" + name;
+      if (FILE* f = fopen(path.c_str(), "rb")) {
+        u8 buf[4096];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0 && bytes.size() < (1u << 20))
+          bytes.insert(bytes.end(), buf, buf + n);
+        fclose(f);
+      }
     }
+    it = g_vorbis_setups.emplace(crc, std::move(bytes)).first;
   }
-  return nullptr;
+  if (it->second.empty()) return nullptr;
+  *len_out = it->second.size();
+  return it->second.data();
 }
 
 // ---- FSB5 sample table (index only; sample data stays on disk) ----
@@ -482,6 +504,16 @@ bool fsb_parse(FILE* f, u64 fsb_off, u64 file_bytes, fsb_bank* out) {
 }
 
 }  // namespace
+
+// Where vorbis_setup_<CRC>.bin files are read from (the host passes
+// LocalState\fmod). TIRAMISU_VORBIS_SETUP_DIR overrides it for the offline
+// gate, which decodes real Celeste banks when they are present.
+extern "C" void trt_fmod_set_vorbis_setup_dir(const char* dir) {
+  std::lock_guard<std::mutex> lk(g_vorbis_setup_mu);
+  const char* env = getenv("TIRAMISU_VORBIS_SETUP_DIR");
+  g_vorbis_setup_dir = (env && *env) ? env : (dir ? dir : "");
+  g_vorbis_setups.clear();
+}
 
 // ---- FSB5 envelope checks ----
 extern "C" {

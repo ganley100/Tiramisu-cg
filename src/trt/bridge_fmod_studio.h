@@ -363,6 +363,9 @@ int trt_fsb5_sample_sane(u32 frames, u32 channels, const char** why);
 // per-game `tiramisu.profile.ini`) so a title can be dogfooded on the console
 // without a rebuild. Off = named-silent audio; on = the hardened path.
 void trt_fsb5_set_console_decode(int on);
+// Folder holding vorbis_setup_<CRC32 hex>.bin (FSB5 Vorbis setup packets,
+// supplied by the user; not shipped). TIRAMISU_VORBIS_SETUP_DIR overrides it.
+void trt_fmod_set_vorbis_setup_dir(const char* dir);
 
 #ifdef __cplusplus
 }

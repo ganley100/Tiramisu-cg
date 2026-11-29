@@ -16,7 +16,7 @@ Wine's job, targeting UWP instead of POSIX.
 ![Suites](https://img.shields.io/badge/offline%20suites-78-blue)
 ![Coverage](https://img.shields.io/badge/corpus%20imports-100%25%20real-brightgreen)
 ![Platform](https://img.shields.io/badge/platform-Xbox%20One%20%7C%20One%20S%20%7C%20One%20X%20%7C%20Series%20X%7CS-107C10?logo=xbox&logoColor=white)
-![License](https://img.shields.io/badge/license-MIT-green)
+![License](https://img.shields.io/badge/license-GPL--2.0-blue)
 ![DRM](https://img.shields.io/badge/DRM%20bypass-none%2C%20ever-red)
 
 [Install](#-quick-start-xbox-dev-mode) · [What Works](#-before-you-download-what-works-today) · [Console proof](#console-proof) · [What boots](#-what-boots-today) · [Build](#-build-from-source-linux) · [Issues](https://github.com/xanstomper/Tiramisu/issues/new/choose)
@@ -843,7 +843,7 @@ failure is a red gate, never a skipped test.
 - Games you **own**; DRM-free builds or your own Steam account auth.
 - **No DRM bypass, ever.** No Xbox security bypass. No game files or
   credentials in the repo.
-- MIT for our code; vendored third-party keeps its licenses
+- GPL-2.0 for the app as a whole (it includes RPCS3); the original MIT notice is kept in `LICENSE-MIT.txt`; vendored third-party keeps its licenses — see `THIRD-PARTY.md`
   (see `THIRD-PARTY.md` and vendored dirs).
 
 ## 💬 Community & Reporting Issues

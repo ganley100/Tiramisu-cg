@@ -1448,6 +1448,7 @@ static void apply_bridge_launch_settings() {
   // Before this call existed the gate documented "the host calls this with the
   // fsb_decode setting" and nothing ever did.
   trt_fsb5_set_console_decode(longan::trt_settings_fsb_decode() ? 1 : 0);
+  trt_fmod_set_vorbis_setup_dir((g_local_state + "\\fmod").c_str());
 
   const int configured_mb = longan::trt_settings_memory_budget_mb();
   if (configured_mb > 0) {
