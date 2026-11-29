@@ -1642,6 +1642,7 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
 
   trt_gpu_reset_render_stats();
   trt_sync_reset_launch_stats();
+  trt_sync_forget_named_objects();
   longan::swapchain_reset_guest_draw_probe();
   trt_images_reset();
   trt_backend be{&uwp_alloc,     &uwp_protect,        &uwp_release,

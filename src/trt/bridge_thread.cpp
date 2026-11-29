@@ -3164,6 +3164,17 @@ static std::atomic<u32> g_launch_wait_completed{0}, g_launch_wait_timed_out{0};
 static std::atomic<u32> g_launch_wait_failed{0}, g_launch_event_signaled{0};
 static std::atomic<u32> g_launch_event_failed{0};
 
+// A new game launch must not see the previous game's named kernel objects:
+// a single-instance mutex left by the last run (Unity's
+// "<exe>-SingleInstanceMutex-") made every second launch of the same game
+// quit with "Another instance is already running". The objects stay alive
+// for any handle still open; only their names are forgotten.
+void trt_sync_forget_named_objects(void) {
+  std::lock_guard<std::mutex> lk(g_obj_mu);
+  for (auto& o : g_objects) o.name.clear();
+  g_named_objects.clear();
+}
+
 void trt_sync_reset_launch_stats(void) {
   g_launch_wait_completed.store(0, std::memory_order_relaxed);
   g_launch_wait_timed_out.store(0, std::memory_order_relaxed);
