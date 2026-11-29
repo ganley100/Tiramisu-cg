@@ -718,6 +718,38 @@ void cycle_selected_input(int idx) {
   longan::ui_toast(u82ws(ge.name + " input -> " + ge.input_mode), 2.5f);
 }
 
+// "We found your game": games that appear on a USB drive or a readable disc
+// while Tiramisu runs (not the ones already there at boot) raise a prompt:
+// A play from the drive, X copy to the games folder, B not now.
+std::string g_found_game_key;  // dir or image of the prompted game
+std::string ext_game_key(const game_entry& g) { return g.image.empty() ? g.dir : g.image; }
+
+void check_new_external_games() {
+  static bool first = true;
+  static std::set<std::string> seen;
+  std::set<std::string> now;
+  for (const auto& g : g_games)
+    if (g.is_external) now.insert(ext_game_key(g));
+  if (first) {
+    first = false;
+    seen = now;
+    return;
+  }
+  for (const auto& g : g_games) {
+    if (!g.is_external || seen.count(ext_game_key(g))) continue;
+    if (g_guest_running.load() || longan::ui_found_game_active()) break;
+    g_found_game_key = ext_game_key(g);
+    const std::wstring plat = longan::infer_engine_label(g);
+    longan::ui_show_found_game(g.name, u82ws(g.name),
+                               u82ws(g.source_label.empty() ? "USB drive" : g.source_label),
+                               plat);
+    longan::ui_sfx_confirm();
+    longan::log_line(("found: " + g.name + " on " + g.source_label + " -> prompt").c_str());
+    break;
+  }
+  seen = now;
+}
+
 void rescan_games() {
   g_network_games_dir = longan::settings_get().network_games_root;
   std::vector<std::pair<std::string, std::string>> prev_choice =
@@ -803,6 +835,7 @@ void rescan_games() {
   if (g_selected >= (int)g_games.size()) g_selected = 0;
   g_last_rescan_ms = (ULONGLONG)GetTickCount64();
   refresh_storage_stats();
+  check_new_external_games();
 }
 
 // Full rescan of the games root only (no D:-Y: drive sweep): the
@@ -3769,6 +3802,41 @@ struct tiramisu_host
             longan::boot_anim_skip();
             a_btn = b_btn = true;  // latch so skip press never launches a game
           }
+        } else if (!g_guest_running.load() && longan::ui_found_game_active()) {
+          // "We found your game" prompt owns the pad until answered.
+          const auto it = std::find_if(g_games.begin(), g_games.end(), [&](const game_entry& g) {
+            return ext_game_key(g) == g_found_game_key;
+          });
+          if (it == g_games.end()) {
+            longan::ui_hide_found_game();  // drive pulled while asking
+          } else if (want_go && !a_btn) {
+            a_btn = true;
+            longan::ui_hide_found_game();
+            longan::ui_sfx_confirm();
+            g_selected = (int)(it - g_games.begin());
+            g_pending_launch = {it->name, it->dir, {}};
+          } else if (want_x && !x_btn) {
+            x_btn = true;
+            longan::ui_hide_found_game();
+            longan::ui_sfx_confirm();
+            if (!it->usb_id.empty()) {
+              longan::usb_storage::start_install_by_id(it->usb_id, it->name);
+              longan::ui_toast(u82ws("Copying " + it->name + " to your Xbox…"), 3.0f);
+            } else {
+              // folder-root games are copied from the USB / Drives list
+              on_screen_enter(longan::UI_LIBRARY);
+              longan::ui_library_set_filter(1);
+              longan::usb_storage::poll(true);
+              longan::ui_toast(L"Pick it in USB / Drives and press A to copy", 3.5f);
+            }
+          } else if (want_back && !b_btn) {
+            b_btn = true;
+            longan::ui_hide_found_game();
+            longan::ui_sfx_back();
+          }
+          if (!want_go) a_btn = false;
+          if (!want_x) x_btn = false;
+          if (!want_back) b_btn = false;
         } else if (!g_guest_running.load() && g_screen == longan::UI_SHELF) {
           // Home screen: Left/Right (or Up/Down) moves across Continue Playing cards,
           // A launches (or opens Tools if empty), X cycles exe, Y jumps to Tools/Transfer.

@@ -2373,6 +2373,67 @@ void draw_sysinfo_overlay() {
            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 }
 
+// "We found your game" prompt (a game appeared on a USB drive or disc).
+struct found_prompt {
+  bool active = false;
+  std::string cover_key;
+  std::wstring name, source, platform;
+  float t = 0.0f;  // reveal clock
+} g_found;
+
+void draw_found_prompt(float dt) {
+  if (!g_found.active) return;
+  g_found.t = std::min(1.0f, g_found.t + dt / 0.25f);
+  const float a = ease_out_quart(g_found.t);
+  ID2D1SolidColorBrush* dim = nullptr;
+  g_ctx->CreateSolidColorBrush(D2D1::ColorF(0.02f, 0.02f, 0.03f, 0.72f * a), &dim);
+  if (dim) {
+    g_ctx->FillRectangle(D2D1::RectF(0, 0, g_w, g_h), dim);
+    dim->Release();
+  }
+  const float pw = sx(760.0f), ph = sy(330.0f);
+  const float px = (g_w - pw) * 0.5f, py = (g_h - ph) * 0.5f + sy(20.0f) * (1.0f - a);
+  draw_glass_card(px, py, pw, ph, 28.0f, true);
+  const float cw = sy(270.0f) / 1.5f, ch = sy(270.0f);
+  const float cx = px + sx(30.0f), cy = py + (ph - ch) * 0.5f;
+  if (ID2D1Bitmap* cover = get_cover_bitmap(g_found.cover_key)) {
+    draw_clipped_cover(cover, cx, cy, cw, ch, sc(14.0f), 1.0f, false);
+  } else {
+    fill_rrect(cx, cy, cw, ch, sc(14.0f), g_br_glass2);
+  }
+  stroke_rrect(cx, cy, cw, ch, sc(14.0f), g_br_border_hi, sc(1.0f));
+  const float tx = cx + cw + sx(28.0f), tw = px + pw - tx - sx(28.0f);
+  text_out_line(g_f_small, tx, py + sy(34.0f), tw, sy(24.0f), L"WE FOUND A GAME",
+                g_br_accent, DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  text_out_line(g_f_h2, tx, py + sy(62.0f), tw, sy(40.0f), g_found.name.c_str(), g_br_white,
+                DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+  const std::wstring where = g_found.platform + L"  ·  on " + g_found.source;
+  text_out_line(g_f_body, tx, py + sy(104.0f), tw, sy(28.0f), where.c_str(), g_br_dim,
+                DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+  text_out(g_f_small, tx, py + sy(140.0f), tw, sy(48.0f),
+           L"Play it straight from the drive, or copy it to D:\\DevelopmentFiles so it stays "
+           L"on your Xbox.",
+           g_br_sub);
+  const float bh = sy(44.0f), by = py + ph - bh - sy(30.0f);
+  const float bw1 = sx(196.0f), bw2 = sx(196.0f), bw3 = sx(120.0f);
+  draw_champagne_pill(tx, by, bw1, bh);
+  draw_xbox_btn(tx + sx(24.0f), by + bh * 0.5f, sc(11.0f), L'A', g_br_xbox_a, true);
+  text_out_line(g_f_small, tx + sx(40.0f), by, bw1 - sx(48.0f), bh, L"Play from drive",
+                g_br_ink, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  const float x2 = tx + bw1 + sx(12.0f);
+  fill_rrect(x2, by, bw2, bh, bh * 0.5f, g_br_glass2);
+  stroke_rrect(x2, by, bw2, bh, bh * 0.5f, g_br_border_hi, sc(1.1f));
+  draw_xbox_btn(x2 + sx(24.0f), by + bh * 0.5f, sc(11.0f), L'X', g_br_xbox_x, false);
+  text_out_line(g_f_small, x2 + sx(40.0f), by, bw2 - sx(48.0f), bh, L"Copy to Xbox",
+                g_br_white, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  const float x3 = x2 + bw2 + sx(12.0f);
+  fill_rrect(x3, by, bw3, bh, bh * 0.5f, g_br_pill_bg);
+  draw_xbox_btn(x3 + sx(22.0f), by + bh * 0.5f, sc(11.0f), L'B', g_br_xbox_b, false);
+  text_out_line(g_f_small, x3 + sx(36.0f), by, bw3 - sx(40.0f), bh, L"Not now", g_br_sub,
+                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+}
+
 void draw_toast_overlay() {
   if (g_toast_ttl <= 0.0f || g_toast_msg.empty()) return;
   const float alpha = std::clamp(g_toast_ttl / 0.45f, 0.0f, 1.0f);
@@ -2561,6 +2622,17 @@ void ui_set_usb_state(const std::vector<std::wstring>& volume_summaries,
 }
 
 int ui_library_filter() { return g_lib_filter; }
+void ui_show_found_game(const std::string& cover_key, const std::wstring& name,
+                        const std::wstring& source, const std::wstring& platform) {
+  g_found.active = true;
+  g_found.cover_key = cover_key;
+  g_found.name = name;
+  g_found.source = source;
+  g_found.platform = platform;
+  g_found.t = 0.0f;
+}
+bool ui_found_game_active() { return g_found.active; }
+void ui_hide_found_game() { g_found.active = false; }
 int ui_library_columns() { return std::max(1, g_lib_cols); }
 void ui_library_set_filter(int filter) {
   g_lib_filter = std::clamp(filter, 0, 1);
@@ -3154,6 +3226,7 @@ void ui_render() {
             if (longan::trt_settings_show_fps()) draw_fps_overlay();
           }
         }
+        draw_found_prompt(dt);
         draw_toast_overlay();
       }
       if (!boot_active) draw_vector_cursor();

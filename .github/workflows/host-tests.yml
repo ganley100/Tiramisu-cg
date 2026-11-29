@@ -30,6 +30,8 @@ jobs:
           out/test_steamgriddb
           clang++ -std=c++20 -O2 -Wall -no-pie tests/test_xbox_disc.cpp -o out/test_xbox_disc
           out/test_xbox_disc
+          clang++ -std=c++20 -O2 -Wall -no-pie tests/test_disc_media.cpp -o out/test_disc_media
+          out/test_disc_media
 
       - name: Host settings
         run: |

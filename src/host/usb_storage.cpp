@@ -3,6 +3,7 @@
 // fallback, Xbox FolderPicker integration, and background copy/extract installer.
 #include "usb_storage.h"
 #include "usb_volume_filter.h"
+#include "disc_media.h"
 
 #include "game_library.h"
 #include "host_log.h"
@@ -375,6 +376,70 @@ void run_external_storage_scan_worker() {
     if (mask != 0 && !(mask & (1u << (letter - 'A')))) continue;
     const wchar_t wroot[4] = {(wchar_t)letter, L':', L'\\', 0};
     const UINT dtype = GetDriveTypeW(wroot);
+    if (dtype == DRIVE_CDROM) {
+      const std::string droot = std::string(1, letter) + ":\\";
+      // Disc drive check: log what an app can see in the console's drive
+      // (once per change), and offer a readable game disc like a USB drive.
+      static std::map<char, std::string> s_disc_diag;
+      std::string diag;
+      wchar_t dlabel[128] = {}, dfs[32] = {};
+      const bool has_media =
+          GetVolumeInformationW(wroot, dlabel, 128, nullptr, nullptr, nullptr, dfs, 32) != 0;
+      const DWORD vol_err = has_media ? 0 : GetLastError();
+      const bool readable = has_media && win32_dir_readable_w(droot);
+      disc_kind kind = disc_kind::unknown;
+      if (readable) {
+        auto wpath = [&](const std::string& rel) { return host_u82ws(droot + rel); };
+        kind = classify_disc(
+            [&](const std::string& rel) {
+              return GetFileAttributesW(wpath(rel).c_str()) != INVALID_FILE_ATTRIBUTES;
+            },
+            [&](const std::string& rel) {
+              std::string t;
+              if (FILE* f = _wfopen(wpath(rel).c_str(), L"rb")) {
+                char buf[1024];
+                const size_t n = fread(buf, 1, sizeof(buf), f);
+                fclose(f);
+                t.assign(buf, n);
+              }
+              return t;
+            },
+            [&] {
+              WIN32_FIND_DATAW fd;
+              HANDLE h = FindFirstFileW(wpath("*.exe").c_str(), &fd);
+              if (h == INVALID_HANDLE_VALUE) return false;
+              FindClose(h);
+              return true;
+            });
+      }
+      // Raw sector access decides whether disc images could ever be made here.
+      const wchar_t dev[] = {L'\\', L'\\', L'.', L'\\', (wchar_t)letter, L':', 0};
+      HANDLE hdev = CreateFile2(dev, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                OPEN_EXISTING, nullptr);
+      const DWORD raw_err = (hdev == INVALID_HANDLE_VALUE) ? GetLastError() : 0;
+      if (hdev != INVALID_HANDLE_VALUE) CloseHandle(hdev);
+      char line[400];
+      snprintf(line, sizeof(line),
+               "disc: %c: drive seen; media=%s fs=%s label=%s readable=%d kind=%s raw=%s",
+               letter, has_media ? "yes" : ("no (err " + std::to_string(vol_err) + ")").c_str(),
+               has_media ? host_ws2u8(dfs).c_str() : "-", has_media ? host_ws2u8(dlabel).c_str() : "-",
+               readable ? 1 : 0, disc_kind_name(kind),
+               raw_err ? ("denied (err " + std::to_string(raw_err) + ")").c_str() : "open ok");
+      diag = line;
+      if (s_disc_diag[letter] != diag) {
+        s_disc_diag[letter] = diag;
+        longan::log_line(diag.c_str());
+      }
+      if (readable && disc_offered_as_volume(kind)) {
+        winrt::Windows::Storage::StorageFolder dfolder{nullptr};
+        try {
+          dfolder = winrt::Windows::Storage::StorageFolder::GetFolderFromPathAsync(wroot).get();
+        } catch (...) {}
+        upsert_candidate(std::string(1, letter) + ":", droot, dfolder, true, false,
+                         dfolder != nullptr);
+      }
+      continue;
+    }
     if (dtype != DRIVE_REMOVABLE && dtype != DRIVE_FIXED) continue;
     const std::string root = std::string(1, letter) + ":\\";
     const auto key = volume_key(root);

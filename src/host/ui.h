@@ -108,6 +108,12 @@ void ui_set_usb_state(const std::vector<std::wstring>& volume_summaries,
                       bool installing = false, float install_pct = 0.0f,
                       const std::wstring& install_label = {});
 int ui_library_filter();
+// "We found your game" prompt over every screen (A play / X copy / B dismiss
+// are handled by main.cpp while it is active).
+void ui_show_found_game(const std::string& cover_key, const std::wstring& name,
+                        const std::wstring& source, const std::wstring& platform);
+bool ui_found_game_active();
+void ui_hide_found_game();
 // Columns in the Library poster grid as last drawn (controller up/down step).
 int ui_library_columns();
 void ui_library_set_filter(int filter);
