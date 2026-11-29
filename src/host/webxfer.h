@@ -96,6 +96,12 @@ bool webxfer_poll_launch(std::string* out_name);
 // RELATIVE to the games root ("raccoin\RACCOIN.exe"). The shelf scan and
 // this must agree; the shelf can come up empty on the console while /games
 // works, so the launcher falls back to this.
+// Primary games root, LocalState\games when it differs (still scanned), and
+// the staging folder for partial uploads. Call before webxfer_start; empty
+// strings keep the LocalState defaults.
+void webxfer_set_games_storage(const std::string& games_dir,
+                               const std::string& legacy_games_dir,
+                               const std::string& staging_dir);
 void webxfer_set_package_games_dir(const std::string& path);
 void webxfer_set_network_games_dir(const std::string& path);
 bool webxfer_find_game(const char* name, char* out_exe, size_t cap,

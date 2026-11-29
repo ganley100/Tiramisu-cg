@@ -844,6 +844,12 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   -o "$out/test_settings"
 "$out/test_settings"
 
+# --- 34a. Games storage: D:\DevelopmentFiles default, LocalState fallback ---
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_games_storage.cpp src/host/settings.cpp \
+  -o "$out/test_games_storage"
+"$out/test_games_storage"
+
 # --- 34b. Settings linkage: the bridges' weak extern "C" hooks must resolve
 #          to settings.cpp and forward the stored values (they used to stay
 #          null because the getters were namespace-scoped) ---

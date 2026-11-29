@@ -82,6 +82,7 @@ namespace {
 
 std::string g_local_state;
 std::string g_games_dir;
+std::string g_staging_dir;
 std::string g_package_dir;
 
 std::vector<webxfer_storage_volume> g_external_volumes;
@@ -845,7 +846,9 @@ void usb_install_worker(webxfer_usb_item item, std::string target_name,
                         winrt::Windows::Storage::StorageFile bfile) {
   try { winrt::init_apartment(winrt::apartment_type::multi_threaded); } catch (...) {}
   const std::string dst_base = g_games_dir + "\\" + target_name;
-  const std::string stage = g_local_state + "\\incoming\\usb-" + std::to_string(GetTickCount64());
+  const std::string stage = (g_staging_dir.empty() ? g_local_state + "\\incoming"
+                                                   : g_staging_dir) +
+                            "\\usb-" + std::to_string(GetTickCount64());
   CreateDirectoryW(host_u82ws(stage).c_str(), nullptr);
   std::string err;
   uint64_t done = 0;
@@ -945,9 +948,10 @@ void usb_install_worker(webxfer_usb_item item, std::string target_name,
 }  // namespace
 
 void init(const std::string& local_state, const std::string& games_dir,
-          const std::string& package_dir) {
+          const std::string& package_dir, const std::string& staging_dir) {
   g_local_state = local_state;
   g_games_dir = games_dir;
+  g_staging_dir = staging_dir;
   g_package_dir = package_dir;
 }
 

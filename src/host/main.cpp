@@ -20,6 +20,7 @@
 #include "webxfer.h"
 #include "host_autopilot.h"
 #include "settings.h"
+#include "games_storage.h"
 #include "crash_report.h"
 #include "../trt/trt.h"
 #include "../trt/x86_cpu.h"
@@ -123,6 +124,10 @@ namespace {
 
 std::string g_local_state;
 std::string g_games_dir;
+// LocalState\games when g_games_dir lives elsewhere (games_storage_root);
+// still scanned so games installed before the move keep showing up.
+std::string g_legacy_games_dir;
+std::string g_staging_dir;
 std::string g_portal_games_dir;
 std::string g_package_games_dir;
 std::string g_network_games_dir;
@@ -626,10 +631,36 @@ using longan::infer_engine_label;
 std::vector<game_entry> g_games;
 int g_selected = 0;
 
+// Create `dir` (and parents) and prove a file can be written there. Used to
+// decide whether games_storage_root (default D:\DevelopmentFiles\...) is
+// reachable from this app; if not, games stay in LocalState.
+bool storage_dir_usable(const std::string& dir) {
+  if (dir.size() < 3) return false;
+  const std::wstring w = u82ws(dir);
+  for (size_t i = 3; i <= w.size(); ++i) {
+    if (i == w.size() || w[i] == L'\\' || w[i] == L'/')
+      CreateDirectoryW(w.substr(0, i).c_str(), nullptr);
+  }
+  const DWORD attrs = GetFileAttributesW(w.c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY))
+    return false;
+  const std::wstring probe = w + L"\\.tiramisu-write-test";
+  HANDLE h = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
+                         nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  DWORD wrote = 0;
+  const BOOL ok = WriteFile(h, "ok", 2, &wrote, nullptr);
+  CloseHandle(h);
+  return ok && wrote == 2;
+}
+
 void refresh_storage_stats() {
   if (g_local_state.empty()) return;
+  // Report the drive new games are installed on (D:\DevelopmentFiles by default).
+  const std::string& probe = g_games_dir.empty() ? g_local_state : g_games_dir;
   ULARGE_INTEGER avail{}, total{}, free_b{};
-  if (GetDiskFreeSpaceExA(g_local_state.c_str(), &avail, &total, &free_b) &&
+  if (GetDiskFreeSpaceExA(probe.c_str(), &avail, &total, &free_b) &&
       total.QuadPart > 0) {
     const double total_gb = static_cast<double>(total.QuadPart) / 1e9;
     const double used_gb =
@@ -687,6 +718,8 @@ void rescan_games() {
       longan::snapshot_prev_choice(g_games);
   g_games.clear();
   longan::scan_games_root(g_games, g_games_dir, 0, prev_choice);
+  if (!g_legacy_games_dir.empty())
+    longan::scan_games_root(g_games, g_legacy_games_dir, 0, prev_choice);
   longan::scan_games_root(g_games, g_portal_games_dir, 0, prev_choice);
   if (!g_package_games_dir.empty() && g_package_games_dir != g_games_dir)
     longan::scan_games_root(g_games, g_package_games_dir, 0, prev_choice);
@@ -784,6 +817,7 @@ void rescan_games_root_only() {
   std::vector<game_entry> external_games;
   for (auto& ge : g_games) {
     if (!under_root(ge.dir, g_games_dir) &&
+        !under_root(ge.dir, g_legacy_games_dir) &&
         !under_root(ge.dir, g_portal_games_dir) &&
         !under_root(ge.dir, g_package_games_dir) &&
         !under_root(ge.dir, g_network_games_dir)) {
@@ -792,6 +826,8 @@ void rescan_games_root_only() {
   }
   g_games.clear();
   longan::scan_games_root(g_games, g_games_dir, 0, prev_choice);
+  if (!g_legacy_games_dir.empty())
+    longan::scan_games_root(g_games, g_legacy_games_dir, 0, prev_choice);
   longan::scan_games_root(g_games, g_portal_games_dir, 0, prev_choice);
   if (!g_package_games_dir.empty() && g_package_games_dir != g_games_dir)
     longan::scan_games_root(g_games, g_package_games_dir, 0, prev_choice);
@@ -812,7 +848,12 @@ void rescan_games_root_only() {
 // missing dir (deleted game) means the removal stands — the entries
 // were already dropped and nothing is re-added.
 void rescan_one_game(const std::string& name) {
-  const std::string gdir = g_games_dir + "\\" + name;
+  std::string groot = g_games_dir;
+  if (!g_legacy_games_dir.empty() &&
+      GetFileAttributesA((g_games_dir + "\\" + name).c_str()) == INVALID_FILE_ATTRIBUTES &&
+      GetFileAttributesA((g_legacy_games_dir + "\\" + name).c_str()) != INVALID_FILE_ATTRIBUTES)
+    groot = g_legacy_games_dir;
+  const std::string gdir = groot + "\\" + name;
   std::vector<std::pair<std::string, std::string>> prev_choice =
       longan::snapshot_prev_choice(g_games);
   g_games.erase(std::remove_if(g_games.begin(), g_games.end(),
@@ -833,14 +874,14 @@ void rescan_one_game(const std::string& name) {
                 g_games.end());
   DWORD attrs = GetFileAttributesA(gdir.c_str());
   if (attrs != INVALID_FILE_ATTRIBUTES)
-    longan::scan_game_entry(g_games, g_games_dir, name,
+    longan::scan_game_entry(g_games, groot, name,
                             (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0, 0, prev_choice);
   for (const char* ext : {".iso", ".bin", ".img", ".cue"}) {
     const std::string img = gdir + ext;
     DWORD ia = GetFileAttributesA(img.c_str());
     if (ia != INVALID_FILE_ATTRIBUTES &&
         !(ia & FILE_ATTRIBUTE_DIRECTORY))
-      longan::scan_game_entry(g_games, g_games_dir, name + ext, false, 0, prev_choice);
+      longan::scan_game_entry(g_games, groot, name + ext, false, 0, prev_choice);
   }
   longan::sort_games_shelf(g_games);
   if (g_selected >= (int)g_games.size()) g_selected = 0;
@@ -2702,7 +2743,8 @@ struct tiramisu_host
       longan::ui_set_delete_confirm(-1);
       bool ok = false;
       const auto can_delete = [&](const std::string& path) {
-        for (const auto* root : {&g_games_dir, &g_portal_games_dir}) {
+        for (const auto* root : {&g_games_dir, &g_legacy_games_dir,
+                                 &g_portal_games_dir}) {
           if (root->empty()) continue;
           const std::string prefix = *root + "\\";
           if (path.size() > prefix.size() &&
@@ -2911,19 +2953,31 @@ struct tiramisu_host
                   .Path());
     // Managed (FNA) games save under LocalState.
     trt_fna_set_storage_root(g_local_state.c_str());
-    g_games_dir = g_local_state + "\\games";
+    // Settings first: games_storage_root decides where games live.
+    const int applied = longan::settings_load(g_local_state);
+    const auto storage = longan::choose_games_storage(
+        g_local_state, longan::settings_get().games_storage_root,
+        storage_dir_usable);
+    g_games_dir = storage.games_dir;
+    g_legacy_games_dir = storage.legacy_dir;
+    g_staging_dir = storage.staging_dir;
+    CreateDirectoryA((g_local_state + "\\games").c_str(), nullptr);
     CreateDirectoryA(g_games_dir.c_str(), nullptr);
+    CreateDirectoryA(g_staging_dir.c_str(), nullptr);
+    longan::webxfer_set_games_storage(g_games_dir, g_legacy_games_dir,
+                                      g_staging_dir);
     g_portal_games_dir = g_local_state + "\\" + longan::kPortalGamesFolder;
     CreateDirectoryW(u82ws(g_portal_games_dir).c_str(), nullptr);
     CreateDirectoryA((g_local_state + "\\incoming").c_str(), nullptr);
     longan::cover_art_init(g_local_state);
-    longan::usb_storage::init(g_local_state, g_games_dir, install);
+    longan::usb_storage::init(g_local_state, g_games_dir, install, g_staging_dir);
     refresh_storage_stats();
     longan::log_open(install);
     char line[256];
     snprintf(line, sizeof(line), "tiramisu boot: pkg=%s state=%s",
              install.c_str(), g_local_state.c_str());
     longan::log_line(line);
+    longan::log_line(storage.note.c_str());
 
     // 1ms host timer resolution for the session: guest Sleep(1) and frame
     // pacing need it (the Windows default is ~15.6ms).
@@ -2931,9 +2985,9 @@ struct tiramisu_host
     longan::log_line("tiramisu boot: host timer resolution 1ms (timeBeginPeriod)");
 
     // ---- persisted settings (dashboard-editable; consumed by bridges) ----
-    // Load first: apply_console_hardware_profile starts from the stored
-    // settings and must not overwrite them with defaults on every boot.
-    const int applied = longan::settings_load(g_local_state);
+    // Loaded above (before the games folder was chosen):
+    // apply_console_hardware_profile starts from the stored settings and must
+    // not overwrite them with defaults on every boot.
     g_network_games_dir = longan::settings_get().network_games_root;
     longan::webxfer_set_network_games_dir(g_network_games_dir);
     if (!g_network_games_dir.empty()) {

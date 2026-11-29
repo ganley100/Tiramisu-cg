@@ -76,6 +76,7 @@ constexpr dashboard_setting<int> dashboard_numbers[] = {
 constexpr dashboard_setting<std::string> dashboard_text[] = {
     {"default_input", &host_settings::default_input},
     {"network_games_root", &host_settings::network_games_root},
+    {"games_storage_root", &host_settings::games_storage_root},
 };
 
 void skip_json_space(std::string_view& input) {
@@ -336,6 +337,9 @@ std::string host_settings::to_ini() const {
   s += "network_games_root=";
   s += network_games_root;
   s += "\n";
+  s += "games_storage_root=";
+  s += games_storage_root;
+  s += "\n";
   snprintf(buf, sizeof(buf), "log_lines=%d\n", log_lines);
   s += buf;
   snprintf(buf, sizeof(buf),
@@ -382,6 +386,8 @@ int host_settings::apply_ini(const std::string& text) {
           val.size() > 256 ? val.substr(0, 256) : val;
     } else if (key == "network_games_root") {
       network_games_root = val.size() > 1024 ? val.substr(0, 1024) : val;
+    } else if (key == "games_storage_root") {
+      games_storage_root = val.size() > 1024 ? val.substr(0, 1024) : val;
     } else if (key == "mouse_speed") {
       mouse_speed = clampi(atoi(val.c_str()), 1, 100);
     } else if (key == "wheel_speed") {
@@ -678,7 +684,7 @@ bool settings_store(const host_settings& s, const std::string& local_state) {
   std::lock_guard<std::mutex> lock(g_mu);
   // Persist the same bounded values a reload would produce. One validation
   // path covers settings entered in the TV UI, web UI, and INI file.
-  for (const auto* text : {&s.default_input, &s.launch_args, &s.required_services, &s.network_games_root})
+  for (const auto* text : {&s.default_input, &s.launch_args, &s.required_services, &s.network_games_root, &s.games_storage_root})
     if (!valid_ini_text(*text)) return false;
   host_settings c;
   c.apply_ini(s.to_ini());

@@ -27,6 +27,12 @@ struct host_settings {
   // Optional UNC or mounted-directory root for game folders streamed from a
   // PC share; scanned alongside LocalState and packaged network-games.
   std::string network_games_root;
+  // Where new games are installed (LAN upload, USB copy, Steam download).
+  // Defaults to the Xbox Dev Mode D:\DevelopmentFiles partition so games do
+  // not compete with the app's LocalState quota. Empty = LocalState\games.
+  // If the folder cannot be created/written at boot, LocalState\games is used.
+  // LocalState\games is always still scanned, so existing installs keep working.
+  std::string games_storage_root = "D:\\DevelopmentFiles\\TiramisuGames";
   int mouse_speed = 50;                // gamepad-as-mouse speed, 1..100
   int wheel_speed = 50;                // pad dpad wheel speed, 1..100
   bool pad_vibration = true;           // let guests rumble the pad

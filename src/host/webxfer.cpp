@@ -212,12 +212,31 @@ void reset_web_controls() {
 
 std::string g_local_state_dir;
 std::string g_games_dir;
+// Optional primary games root / staging chosen by main.cpp (games_storage.h).
+// Empty = LocalState\games and LocalState\incoming.
+std::string g_games_dir_override;
+std::string g_staging_dir_override;
+// LocalState\games when the primary root lives elsewhere: still listed,
+// launchable, configurable and deletable so older installs keep working.
+std::string g_legacy_games_dir;
 std::string g_package_games_dir;
 std::string g_network_games_dir;
 std::mutex g_network_root_mu;
 std::string g_incoming;
 
 void mkdirs(const std::string& p);  // defined just below (used by autopilot)
+bool dir_exists(const std::string& p);
+
+// Folder of an installed game: the primary root wins, then LocalState\games.
+static std::string internal_game_dir(const std::string& game) {
+  const std::string sep(1, XFER_SEP);
+  const std::string primary = g_games_dir + sep + game;
+  if (!g_legacy_games_dir.empty() && !dir_exists(primary)) {
+    const std::string legacy = g_legacy_games_dir + sep + game;
+    if (dir_exists(legacy)) return legacy;
+  }
+  return primary;
+}
 
 // ---- in-console autopilot --------------------------------------------------
 // Armed by a transfer, driven by main.cpp's EXISTING launch handoff: the host
@@ -260,7 +279,7 @@ static bool ap_has(const std::string& text, const char* needle) {
 }
 
 static void ap_history(const char* outcome) {
-  const std::string dir = g_games_dir + std::string(1, XFER_SEP) + g_ap.game +
+  const std::string dir = internal_game_dir(g_ap.game) +
                           std::string(1, XFER_SEP) + ".tiramisu";
   mkdirs(dir);
   char buf[512];
@@ -274,7 +293,7 @@ static void ap_history(const char* outcome) {
 static bool ap_evaluate_locked() {
   if (g_ap.game.empty()) return false;
   const std::string sep(1, XFER_SEP);
-  const std::string gdir = g_games_dir + sep + g_ap.game;
+  const std::string gdir = internal_game_dir(g_ap.game);
   const std::string log = ap_read_small(
       g_local_state_dir + sep + "tiramisu.log");
 
@@ -488,6 +507,7 @@ std::vector<tagged_game_root> all_game_roots_tagged() {
     roots.push_back({p, loc, drv, fs});
   };
   add_unique(g_games_dir, "internal", "Local", "");
+  add_unique(g_legacy_games_dir, "internal", "Local", "");
   if (!g_local_state_dir.empty())
     add_unique(g_local_state_dir + XFER_SEP + kPortalGamesFolder, "internal", "Local", "");
   add_unique(g_package_games_dir, "package", "App", "");
@@ -3006,7 +3026,7 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
       respond(s, "400 Bad Request", "text/plain", "invalid game name");
       return false;
     }
-    const std::string gdir = g_games_dir + std::string(1, XFER_SEP) + name;
+    const std::string gdir = internal_game_dir(name);
     if (!dir_exists(gdir)) {
       respond(s, "404 Not Found", "text/plain", "not found");
       return false;
@@ -3058,7 +3078,7 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
       respond(s, "400 Bad Request", "text/plain", "invalid game name");
       return false;
     }
-    const std::string gdir = g_games_dir + std::string(1, XFER_SEP) + name;
+    const std::string gdir = internal_game_dir(name);
     if (!dir_exists(gdir)) {
       respond(s, "404 Not Found", "text/plain", "game not found");
       return false;
@@ -3869,6 +3889,17 @@ void webxfer_set_external_storage(const std::vector<webxfer_storage_volume>& vol
   g_storage_broker_status = broker_status;
 }
 
+void webxfer_set_games_storage(const std::string& games_dir,
+                               const std::string& legacy_games_dir,
+                               const std::string& staging_dir) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  g_games_dir_override = games_dir;
+  g_staging_dir_override = staging_dir;
+  g_legacy_games_dir = legacy_games_dir;
+  if (!games_dir.empty()) g_games_dir = games_dir;
+  if (!staging_dir.empty()) g_incoming = staging_dir;
+}
+
 void webxfer_set_package_games_dir(const std::string& path) {
   std::lock_guard<std::mutex> lk(g_mu);
   g_package_games_dir = path;
@@ -3926,8 +3957,10 @@ std::string webxfer_start_port(const std::string& local_state, unsigned short po
     reset_web_controls();
     g_local_state_dir = local_state;
     const std::string sep(1, XFER_SEP);
-    g_games_dir = local_state + sep + "games";
-    g_incoming = local_state + sep + "incoming";
+    g_games_dir = g_games_dir_override.empty() ? local_state + sep + "games"
+                                               : g_games_dir_override;
+    g_incoming = g_staging_dir_override.empty() ? local_state + sep + "incoming"
+                                                : g_staging_dir_override;
     mkdirs(g_games_dir);
     mkdirs(local_state + sep + kPortalGamesFolder);
     mkdirs(g_incoming);

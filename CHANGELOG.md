@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased] — Games install to D:\DevelopmentFiles by default
+
+- New games (LAN upload, USB copy, Steam download) now install to
+  `D:\DevelopmentFiles\TiramisuGames` instead of the app's LocalState, with
+  partial uploads staged in `D:\DevelopmentFiles\TiramisuGames-incoming`.
+- New `games_storage_root` setting (dashboard: "Install games to"); blank means
+  LocalState. Takes effect after a restart.
+- If the folder can't be created or written at boot, Tiramisu falls back to
+  `LocalState\games` and logs why. Games already in `LocalState\games` are still
+  listed, launchable and deletable.
+- The storage meter now reports the drive games are installed on.
+
 ## [0.2.5.12] — Cuphead rendering and input
 
 - Fix D3D11 presentation state isolation, DXBC signature blobs, and the Win32 window sizing sequence used by normal Play.

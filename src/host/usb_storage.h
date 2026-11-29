@@ -20,8 +20,10 @@ bool host_delete_dir_recursive(const std::string& path);
 namespace usb_storage {
 
 // Configure LocalState / Games / Package paths before polling.
+// staging_dir: temp area on the same volume as games_dir (empty =
+// LocalState\incoming) so the final move is a rename, not a second copy.
 void init(const std::string& local_state, const std::string& games_dir,
-          const std::string& package_dir);
+          const std::string& package_dir, const std::string& staging_dir = {});
 
 // Non-blocking external storage discovery poll (background worker thread).
 // Returns true whenever the discovered volume/item list changed.

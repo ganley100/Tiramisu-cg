@@ -381,6 +381,7 @@ static const char* k_upload_page =
   "['shader_cache','Shader compile cache','bool',null],"
   "['texture_quality','Texture quality (0=Low, 3=Ultra)','int',null],"
   "['network_games_root','Network games folder','text',null],"
+  "['games_storage_root','Install games to (blank = LocalState, restart to apply)','text',null],"
   "['log_lines','Dashboard log tail lines (4-40)','int',null]];"
   "async function loadSettings(){"
   "let s;try{s=await(await fetch('/api/settings')).json();}catch{E('setwrap').innerHTML='<span style=\"color:#a66\">settings unavailable</span>';return;}"
