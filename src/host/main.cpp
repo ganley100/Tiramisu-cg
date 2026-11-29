@@ -50,6 +50,7 @@
 #include "../trt/bridge_steam.h"
 #include "steam_client.h"
 #include "gog_client.h"
+extern "C" int TRT_STDCALL trt_SetEnvironmentVariableW(const u16* name, const u16* value);
 #include "steam_install.h"
 #include "../trt/spirv_hlsl.h"
 #include "console_detect.h"
@@ -1778,6 +1779,38 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
         (rel_sl == std::string::npos) ? guest_cwd_root
                                       : (guest_cwd_root + exe.substr(0, rel_sl));
     trt_bridge_set_cwd(guest_cwd.c_str());
+  }
+  // Per-game environment (tiramisu_env.txt: NAME=VALUE lines, # comments),
+  // set in the guest's environment store before it starts. DOSBox (SDL2):
+  // SDL's WASAPI start-up hangs on this host, so SDL uses its silent audio
+  // driver unless the game's env file chooses another.
+  {
+    auto set_env = [](const std::string& name, const std::string& value) {
+      const std::wstring wn = u82ws(name), wv = u82ws(value);
+      trt_SetEnvironmentVariableW(reinterpret_cast<const u16*>(wn.c_str()),
+                                  reinterpret_cast<const u16*>(wv.c_str()));
+      longan::log_line(("host: env " + name + "=" + value).c_str());
+    };
+    // the store outlives a launch: a previous game's choice must not stick
+    trt_SetEnvironmentVariableW(reinterpret_cast<const u16*>(L"SDL_AUDIODRIVER"), nullptr);
+    bool sdl_audio_set = false;
+    std::ifstream ef(game_dir + "\\tiramisu_env.txt");
+    std::string ln;
+    while (ef && std::getline(ef, ln)) {
+      if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+      if (ln.empty() || ln[0] == '#') continue;
+      const size_t eq = ln.find('=');
+      if (eq == std::string::npos || eq == 0) continue;
+      const std::string name = ln.substr(0, eq);
+      if (name == "SDL_AUDIODRIVER") sdl_audio_set = true;
+      set_env(name, ln.substr(eq + 1));
+    }
+    std::string exe_low = exe;
+    for (char& c : exe_low) c = (char)tolower((unsigned char)c);
+    const size_t sl = exe_low.find_last_of("\\/");
+    if (!sdl_audio_set &&
+        exe_low.substr(sl == std::string::npos ? 0 : sl + 1) == "dosbox.exe")
+      set_env("SDL_AUDIODRIVER", "dummy");
   }
   // A game-shipped tiramisu_args.txt, or launch_args from the per-title
   // profile, both win over the synthesized arguments.
