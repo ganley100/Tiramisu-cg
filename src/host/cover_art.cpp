@@ -767,6 +767,24 @@ void cover_worker_loop() {
           hb.clear();
         }
       }
+      // a GOG game: SteamGridDB by its GOG product id (goggame-<id>.info)
+      if (hb.empty() && !sgdb_key.empty() && !job.game_dir.empty()) {
+        uint64_t gog_id = 0;
+        WIN32_FIND_DATAA fd;
+        HANDLE fh = FindFirstFileA((job.game_dir + "\\goggame-*.info").c_str(), &fd);
+        if (fh != INVALID_HANDLE_VALUE) {
+          do {
+            gog_id = gog_id_from_info_name(fd.cFileName);
+          } while (!gog_id && FindNextFileA(fh, &fd));
+          FindClose(fh);
+        }
+        if (gog_id) {
+          const std::string u = sgdb_first_url(sgdb_header_url_gog(gog_id), sgdb_key);
+          if (u.empty() || !http_get_bytes(u, &hb)) hb.clear();
+          else log_line(("cover_art: SteamGridDB header by GOG id " + std::to_string(gog_id) +
+                         " for " + job.game_name).c_str());
+        }
+      }
       if (hb.empty() && !sgdb_key.empty()) {
         const uint32_t gid = resolved_id ? 0 : sgdb_game();
         if (resolved_id || gid) {

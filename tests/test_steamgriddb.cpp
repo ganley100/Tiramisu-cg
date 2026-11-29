@@ -49,6 +49,13 @@ int main() {
   CHECK(sgdb_square_url(0, 270880) ==
             "https://www.steamgriddb.com/api/v2/grids/steam/270880?dimensions=1024x1024,512x512",
         "square tile URL by Steam app id");
+  CHECK(longan::sgdb_header_url_gog(1435827232) ==
+            "https://www.steamgriddb.com/api/v2/grids/gog/1435827232?dimensions=920x430,460x215",
+        "GOG header grid URL by GOG product id");
+  CHECK(longan::gog_id_from_info_name("goggame-1435827232.info") == 1435827232ull &&
+            longan::gog_id_from_info_name("goggame-1435827232.hashdb") == 0 &&
+            longan::gog_id_from_info_name("goggame-abc.info") == 0,
+        "GOG product id from goggame-<id>.info");
   printf("steamgriddb: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

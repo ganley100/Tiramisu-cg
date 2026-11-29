@@ -122,6 +122,27 @@ inline std::string sgdb_header_url(uint32_t sgdb_id, uint32_t steam_appid) {
          "?dimensions=920x430,460x215";
 }
 
+// The same wide headers by GOG product id (SteamGridDB maps platform ids:
+// /grids/gog/<id>), for GOG games that are not on Steam.
+inline std::string sgdb_header_url_gog(uint64_t gog_product_id) {
+  return std::string(kSgdbApi) + "grids/gog/" + std::to_string(gog_product_id) +
+         "?dimensions=920x430,460x215";
+}
+
+// A GOG install's product id from its goggame-<id>.info file name ("" -> 0).
+inline uint64_t gog_id_from_info_name(const std::string& file_name) {
+  const std::string pre = "goggame-";
+  if (file_name.size() <= pre.size() + 5 || file_name.compare(0, pre.size(), pre) != 0) return 0;
+  const size_t dot = file_name.find('.', pre.size());
+  if (dot == std::string::npos || file_name.compare(dot, std::string::npos, ".info") != 0) return 0;
+  uint64_t id = 0;
+  for (size_t i = pre.size(); i < dot; ++i) {
+    if (file_name[i] < '0' || file_name[i] > '9') return 0;
+    id = id * 10 + (uint64_t)(file_name[i] - '0');
+  }
+  return id;
+}
+
 // Square grids (Library tiles): 1024x1024 preferred, 512x512 accepted.
 inline std::string sgdb_square_url(uint32_t sgdb_id, uint32_t steam_appid) {
   return std::string(kSgdbApi) + "grids" +
