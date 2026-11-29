@@ -22,6 +22,13 @@ jobs:
             -o out/test_games_storage
           out/test_games_storage
 
+      - name: Platforms and SteamGridDB matching
+        run: |
+          clang++ -std=c++20 -O2 -Wall -no-pie tests/test_platforms.cpp -o out/test_platforms
+          out/test_platforms
+          clang++ -std=c++20 -O2 -Wall -no-pie tests/test_steamgriddb.cpp -o out/test_steamgriddb
+          out/test_steamgriddb
+
       - name: Host settings
         run: |
           mkdir -p /tmp/opencode

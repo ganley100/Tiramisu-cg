@@ -30,6 +30,10 @@ struct game_entry {
   bool win32_readable = true;
   std::string usb_id;
   std::string source_label;  // e.g. "USB E: · NTFS"
+  // Platform id (platforms.h): "pc" runs on the trt loader; anything else
+  // runs on an emulator core. title_id is the platform's own id (PS3: BLUS…).
+  std::string platform = "pc";
+  std::string title_id;
 };
 
 struct exe_cand {

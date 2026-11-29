@@ -19,6 +19,8 @@ struct ui_game {
   bool is_external = false;
   bool win32_readable = true;
   std::wstring source_badge; // e.g. L"USB E: · NTFS" or L"Internal SSD"
+  std::string platform = "pc";  // platforms.h id: "pc", "ps3", ...
+  std::wstring core_name;       // emulator core for non-PC platforms ("RPCS3")
 };
 
 struct ui_usb_item {
@@ -109,6 +111,12 @@ int ui_library_filter();
 // Columns in the Library poster grid as last drawn (controller up/down step).
 int ui_library_columns();
 void ui_library_set_filter(int filter);
+// LT / RT: previous / next collection (ALL GAMES, per-platform, USB / DRIVES).
+void ui_library_cycle(int dir);
+// Move the Library selection by `delta` within the active collection
+// (0 = snap a selection that is outside it to the collection's first game).
+// Takes and returns indices into the full game list.
+int ui_library_move(int cur, int delta);
 int ui_usb_selected();
 void ui_usb_nav_up();
 void ui_usb_nav_down();

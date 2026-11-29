@@ -21,6 +21,8 @@
 #include "host_autopilot.h"
 #include "settings.h"
 #include "games_storage.h"
+#include "emulator_cores.h"
+#include "platforms.h"
 #include "crash_report.h"
 #include "../trt/trt.h"
 #include "../trt/x86_cpu.h"
@@ -3818,14 +3820,14 @@ struct tiramisu_host
             const bool lib_rt = (pad_ok && !g_mouse_mode &&
                                  xs.Gamepad.bRightTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD) ||
                                 (!km_lock && launcher_key(0x22 /*VK_NEXT*/));
-            if (lib_lt && !lib_lt_was && longan::ui_library_filter() != 0) {
-              longan::ui_sfx_back();
-              longan::ui_library_set_filter(0);
+            if (lib_lt && !lib_lt_was) {
+              longan::ui_sfx_move();
+              longan::ui_library_cycle(-1);
             }
-            if (lib_rt && !lib_rt_was && longan::ui_library_filter() != 1) {
-              longan::ui_sfx_confirm();
-              longan::ui_library_set_filter(1);
-              longan::usb_storage::poll(true);
+            if (lib_rt && !lib_rt_was) {
+              longan::ui_sfx_move();
+              longan::ui_library_cycle(+1);
+              if (longan::ui_library_filter() == 1) longan::usb_storage::poll(true);
             }
             lib_lt_was = lib_lt;
             lib_rt_was = lib_rt;
@@ -3862,11 +3864,14 @@ struct tiramisu_host
           } else {
             // Library screen: poster grid nav (L/R ±1, U/D ± one row), A Play, X Exe, Y Rescan, Del Uninstall, B Home
             const int lib_cols = longan::ui_library_columns();
-            if (step_lt && !g_games.empty() && g_selected > 0) --g_selected;
-            if (step_rt && !g_games.empty() && g_selected + 1 < (int)g_games.size()) ++g_selected;
-            if (step_up && !g_games.empty()) g_selected = std::max(0, g_selected - lib_cols);
-            if (step_dn && !g_games.empty())
-              g_selected = std::min((int)g_games.size() - 1, g_selected + lib_cols);
+            // moves stay inside the active collection (ALL / PC / PS3 ...)
+            if (!g_games.empty()) {
+              g_selected = longan::ui_library_move(g_selected, 0);
+              if (step_lt) g_selected = longan::ui_library_move(g_selected, -1);
+              if (step_rt) g_selected = longan::ui_library_move(g_selected, +1);
+              if (step_up) g_selected = longan::ui_library_move(g_selected, -lib_cols);
+              if (step_dn) g_selected = longan::ui_library_move(g_selected, +lib_cols);
+            }
             static bool del_k_was = false;
             const bool want_del = !km_lock && launcher_key(0x2E /*VK_DELETE*/);
             if (want_del && !del_k_was) {
@@ -4162,6 +4167,27 @@ struct tiramisu_host
             if (_stricmp(ge.name.c_str(), webname.c_str()) == 0) { found = true; break; }
           if (!found) rescan_games();
         }
+        // Emulated platforms (PS3, ...) launch through their emulator core,
+        // never through the PE loader.
+        if (!g_pending_launch.name.empty()) {
+          const auto& req = g_pending_launch;
+          const auto emu = std::find_if(g_games.begin(), g_games.end(), [&](const game_entry& g) {
+            if (!req.directory.empty())
+              return !g.dir.empty() && _stricmp(g.dir.c_str(), req.directory.c_str()) == 0;
+            return _stricmp(g.name.c_str(), req.name.c_str()) == 0;
+          });
+          if (emu != g_games.end() && emu->platform != longan::kPlatformPC) {
+            const auto core = longan::emulator_core_for(emu->platform);
+            longan::log_line(("launch: " + emu->name + " [" + emu->platform + " " +
+                              emu->title_id + "] -> " + core.status).c_str());
+            if (!core.built_in) {
+              longan::ui_sfx_back();
+              longan::ui_toast(u82ws(core.status), 4.0f);
+              longan::webxfer_set_launch_result(emu->name, "core-missing: " + core.status);
+            }
+            g_pending_launch = {};
+          }
+        }
         if (!g_pending_launch.name.empty()) {
           const auto request = std::move(g_pending_launch);
           g_pending_launch = {};
@@ -4445,9 +4471,14 @@ struct tiramisu_host
             disp = L"[" + std::to_wstring(ge.exe_idx + 1) + L"/" +
                    std::to_wstring(ge.exes.size()) + L"] " + disp;
           }
+          if (ge.platform != longan::kPlatformPC) {
+            disp = u82ws(ge.title_id.empty() ? ge.exe : ge.title_id + "  ·  " + ge.exe);
+          }
           uig.push_back({u82ws(ge.name), disp, u82ws(ge.input_mode),
                          infer_engine_label(ge), ge.name,
-                         ge.is_external, ge.win32_readable, u82ws(ge.source_label)});
+                         ge.is_external, ge.win32_readable, u82ws(ge.source_label),
+                         ge.platform,
+                         u82ws(longan::emulator_core_for(ge.platform).core_name)});
         }
         longan::ui_set_games(uig, g_selected);
         std::vector<std::wstring> lines;

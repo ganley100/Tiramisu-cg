@@ -2,6 +2,9 @@
 // Automatic local + Steam CDN game cover art loader (premultiplied BGRA for D2D).
 #include "cover_art.h"
 #include "host_log.h"
+#include "platforms.h"
+#include "settings.h"
+#include "steamgriddb.h"
 #include "vendor/stb_image.h"
 
 #include <windows.h>
@@ -11,6 +14,7 @@
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.Web.Http.h>
+#include <winrt/Windows.Web.Http.Headers.h>
 
 #include <algorithm>
 #include <atomic>
@@ -41,6 +45,7 @@ struct fetch_job {
   std::string game_name;
   std::string game_dir;
   uint32_t appid = 0;
+  std::string platform = "pc";
 };
 
 std::mutex g_mu;
@@ -235,6 +240,69 @@ void store_decoded_hero(const std::string& game_name, const uint8_t* raw,
   if (!disk_path.empty()) e.disk_path = disk_path;
 }
 
+// ---- SteamGridDB (steamgriddb.h) ----
+// GET with the user's API key; text body on HTTP 200.
+bool sgdb_get_text(const std::string& url, const std::string& key, std::string* out) {
+  if (key.empty()) return false;
+  try {
+    using namespace winrt::Windows::Web::Http;
+    HttpClient http;
+    HttpRequestMessage req(HttpMethod::Get(), winrt::Windows::Foundation::Uri(u8to16(url)));
+    req.Headers().Authorization(
+        Headers::HttpCredentialsHeaderValue(L"Bearer", winrt::hstring(u8to16(key))));
+    auto resp = http.SendRequestAsync(req).get();
+    if (!resp.IsSuccessStatusCode()) return false;
+    *out = u16to8(std::wstring(resp.Content().ReadAsStringAsync().get().c_str()));
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+// SteamGridDB game id for a title (0 = no confident match).
+uint32_t sgdb_find_game(const std::string& title, const std::string& platform,
+                        const std::string& key) {
+  std::string resp;
+  if (!sgdb_get_text(sgdb_search_url(title), key, &resp)) return 0;
+  std::vector<sgdb_result> results;
+  try {
+    auto j = winrt::Windows::Data::Json::JsonObject::Parse(winrt::hstring(u8to16(resp)));
+    if (!j.HasKey(L"data")) return 0;
+    auto arr = j.GetNamedArray(L"data");
+    for (uint32_t i = 0; i < arr.Size() && i < 20; ++i) {
+      auto o = arr.GetObjectAt(i);
+      sgdb_result r;
+      if (o.HasKey(L"id")) r.id = (uint32_t)o.GetNamedNumber(L"id");
+      if (o.HasKey(L"name")) r.name = u16to8(std::wstring(o.GetNamedString(L"name").c_str()));
+      if (o.HasKey(L"release_date") &&
+          o.GetNamedValue(L"release_date").ValueType() ==
+              winrt::Windows::Data::Json::JsonValueType::Number)
+        r.release_date = (int64_t)o.GetNamedNumber(L"release_date");
+      results.push_back(std::move(r));
+    }
+  } catch (...) {
+    return 0;
+  }
+  return sgdb_pick_game(title, platform, results);
+}
+
+// First image URL of a grids/heroes answer ("" when none).
+std::string sgdb_first_url(const std::string& api_url, const std::string& key) {
+  std::string resp;
+  if (!sgdb_get_text(api_url, key, &resp)) return {};
+  try {
+    auto j = winrt::Windows::Data::Json::JsonObject::Parse(winrt::hstring(u8to16(resp)));
+    if (!j.HasKey(L"data")) return {};
+    auto arr = j.GetNamedArray(L"data");
+    if (arr.Size() == 0) return {};
+    auto o = arr.GetObjectAt(0);
+    if (!o.HasKey(L"url")) return {};
+    return u16to8(std::wstring(o.GetNamedString(L"url").c_str()));
+  } catch (...) {
+    return {};
+  }
+}
+
 bool try_load_local_cover(const std::string& game_name,
                           const std::string& game_dir) {
   std::string covers_dir;
@@ -351,7 +419,20 @@ void cover_worker_loop() {
     // Resolve Steam AppID (ignore 0 and Spacewar 480 placeholder)
     uint32_t resolved_id = (job.appid > 0 && job.appid != 480) ? job.appid : 0;
     std::string fallback_img_url;
-    if (resolved_id == 0) {
+    // Emulated titles are not on Steam: a store search by name would find
+    // some PC game, so they go straight to SteamGridDB.
+    const bool on_steam = job.platform == kPlatformPC;
+    const std::string sgdb_key = settings_get().steamgriddb_api_key;
+    uint32_t sgdb_id = 0;
+    bool sgdb_looked = false;
+    auto sgdb_game = [&]() -> uint32_t {
+      if (!sgdb_looked && resolved_id == 0) {
+        sgdb_looked = true;
+        sgdb_id = sgdb_find_game(job.game_name, job.platform, sgdb_key);
+      }
+      return sgdb_id;
+    };
+    if (resolved_id == 0 && on_steam) {
       std::string term = clean_search_name(job.game_name);
       std::string escaped;
       try {
@@ -490,12 +571,30 @@ void cover_worker_loop() {
 
       std::vector<uint8_t> img_bytes;
       bool got_poster = false;
-      for (size_t i = 0; i < urls.size(); ++i) {
+      // a) Steam's own 600x900 poster
+      for (size_t i = 0; i < poster_urls; ++i) {
         if (http_get_bytes(urls[i], &img_bytes)) {
-          got_poster = i < poster_urls;
+          got_poster = true;
           break;
         }
         img_bytes.clear();
+      }
+      // b) SteamGridDB 600x900 grid (by Steam app id, or by title)
+      if (img_bytes.empty() && !sgdb_key.empty()) {
+        const uint32_t gid = resolved_id ? 0 : sgdb_game();
+        if (resolved_id || gid) {
+          const std::string u = sgdb_first_url(sgdb_art_url("grids", gid, resolved_id), sgdb_key);
+          if (!u.empty() && http_get_bytes(u, &img_bytes)) {
+            got_poster = true;
+            log_line(("cover_art: SteamGridDB poster for " + job.game_name).c_str());
+          } else {
+            img_bytes.clear();
+          }
+        }
+      }
+      // c) wide capsule / header
+      for (size_t i = poster_urls; img_bytes.empty() && i < urls.size(); ++i) {
+        if (!http_get_bytes(urls[i], &img_bytes)) img_bytes.clear();
       }
       if (img_bytes.empty() && resolved_id > 0) {
         query_appdetails();
@@ -532,20 +631,32 @@ void cover_worker_loop() {
       }
     }
 
-    // 2) Ultra-HD Hero Banner art (1920x620 library_hero.jpg -> 1920x1080 screenshot -> page_bg_raw)
-    if (!have_hero && resolved_id > 0) {
+    // 2) Ultra-HD Hero Banner art (1920x620 library_hero.jpg -> SteamGridDB
+    //    hero -> 1920x1080 screenshot -> page_bg_raw)
+    if (!have_hero && (resolved_id > 0 || !sgdb_key.empty())) {
       const std::string id_s = std::to_string(resolved_id);
-      std::vector<std::string> hurls = {
-          "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/" +
-              id_s + "/library_hero.jpg",
-          "https://cdn.akamai.steamstatic.com/steam/apps/" + id_s +
-              "/library_hero.jpg",
-      };
+      std::vector<std::string> hurls;
+      if (resolved_id > 0) {
+        hurls = {
+            "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/" +
+                id_s + "/library_hero.jpg",
+            "https://cdn.akamai.steamstatic.com/steam/apps/" + id_s +
+                "/library_hero.jpg",
+        };
+      }
       std::vector<uint8_t> hero_bytes;
       for (const auto& u : hurls) {
         if (http_get_bytes(u, &hero_bytes)) break;
+        hero_bytes.clear();
       }
-      if (hero_bytes.empty()) {
+      if (hero_bytes.empty() && !sgdb_key.empty()) {
+        const uint32_t gid = resolved_id ? 0 : sgdb_game();
+        if (resolved_id || gid) {
+          const std::string u = sgdb_first_url(sgdb_art_url("heroes", gid, resolved_id), sgdb_key);
+          if (u.empty() || !http_get_bytes(u, &hero_bytes)) hero_bytes.clear();
+        }
+      }
+      if (hero_bytes.empty() && resolved_id > 0) {
         query_appdetails();
         if (!ad_ss0.empty()) http_get_bytes(ad_ss0, &hero_bytes);
         if (hero_bytes.empty() && !ad_bg_raw.empty())
@@ -596,7 +707,8 @@ void cover_art_init(const std::string& state_dir) {
 }
 
 void cover_art_request(const std::string& game_name,
-                       const std::string& game_dir, uint32_t steam_appid) {
+                       const std::string& game_dir, uint32_t steam_appid,
+                       const std::string& platform) {
   if (game_name.empty()) return;
   const std::string key = lower_key(game_name);
   {
@@ -616,7 +728,7 @@ void cover_art_request(const std::string& game_name,
 
   {
     std::lock_guard<std::mutex> lk(g_mu);
-    g_jobs.push_back({game_name, game_dir, steam_appid});
+    g_jobs.push_back({game_name, game_dir, steam_appid, platform});
   }
   if (!g_worker_started.exchange(true)) {
     std::thread(cover_worker_loop).detach();

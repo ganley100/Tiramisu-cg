@@ -14,8 +14,11 @@ void cover_art_init(const std::string& state_dir);
 
 // Request cover art for a game (checks local disk first, otherwise fetches
 // Steam header art in background without blocking the UI).
+// platform: "pc" (Steam art, then SteamGridDB) or an emulated platform id
+// (platforms.h; SteamGridDB only, matched by title within that platform's era).
 void cover_art_request(const std::string& game_name,
-                       const std::string& game_dir, uint32_t steam_appid);
+                       const std::string& game_dir, uint32_t steam_appid,
+                       const std::string& platform = "pc");
 
 // Save custom uploaded cover bytes (JPEG/PNG) to disk and decode immediately.
 bool cover_art_save_bytes(const std::string& game_name, const uint8_t* data,

@@ -33,6 +33,10 @@ struct host_settings {
   // If the folder cannot be created/written at boot, LocalState\games is used.
   // LocalState\games is always still scanned, so existing installs keep working.
   std::string games_storage_root = "D:\\DevelopmentFiles\\TiramisuGames";
+  // SteamGridDB API key (steamgriddb.com -> Preferences -> API). Used for
+  // 600x900 posters and hero art when Steam has none, and for every
+  // emulated title. Empty = SteamGridDB lookups are skipped.
+  std::string steamgriddb_api_key;
   int mouse_speed = 50;                // gamepad-as-mouse speed, 1..100
   int wheel_speed = 50;                // pad dpad wheel speed, 1..100
   bool pad_vibration = true;           // let guests rumble the pad

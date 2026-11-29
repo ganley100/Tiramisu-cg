@@ -5,6 +5,7 @@
 
 #include "cover_art.h"
 #include "host_log.h"
+#include "platforms.h"
 #include "steam_install.h"
 #include "usb_storage.h"
 #include "../trt/engine_synthesizer.h"
@@ -20,6 +21,8 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <iterator>
+#include <map>
 #include <sstream>
 
 namespace longan {
@@ -360,6 +363,45 @@ void scan_game_entry(
     }
   }
   if (dup) return;
+  // Emulated platforms first: a PS3 dump has no .exe, so the PC scan below
+  // would skip it.
+  {
+    const ps3_layout ps3 = detect_ps3_layout([&](const std::string& rel) {
+      const DWORD at = GetFileAttributesA((gdir + "\\" + rel).c_str());
+      return at != INVALID_FILE_ATTRIBUTES && !(at & FILE_ATTRIBUTE_DIRECTORY);
+    });
+    if (ps3.found) {
+      game_entry ge;
+      ge.platform = kPlatformPS3;
+      ge.name = disp;
+      ge.dir = gdir;
+      ge.exe = ps3.eboot;
+      ge.exes.push_back(ps3.eboot);
+      ge.input_mode = "controller";
+      ge.engine_name = "PlayStation 3";
+      if (drive_tag) {
+        ge.is_external = true;
+        ge.source_label = std::string("USB ") + drive_tag + ":";
+      }
+      std::ifstream sf(gdir + "\\" + ps3.sfo, std::ios::binary);
+      std::vector<uint8_t> sfo((std::istreambuf_iterator<char>(sf)),
+                               std::istreambuf_iterator<char>());
+      std::map<std::string, std::string> kv;
+      if (parse_param_sfo(sfo.data(), sfo.size(), &kv)) {
+        const std::string title = ps3_display_title(kv);
+        if (!title.empty()) ge.name = title;
+        if (kv.count("TITLE_ID")) ge.title_id = kv["TITLE_ID"];
+      }
+      char line[700];
+      snprintf(line, sizeof(line), "shelf: %s is a PS3 %s dump (%s, %s)",
+               gdir.c_str(), ps3.disc ? "disc" : "HDD/PSN", ge.name.c_str(),
+               ge.title_id.empty() ? "no TITLE_ID" : ge.title_id.c_str());
+      log_line(line);
+      cover_art_request(ge.name, ge.dir, 0, ge.platform);
+      games.push_back(std::move(ge));
+      return;
+    }
+  }
   std::vector<exe_cand> cands;
   collect_exes_rec(gdir, "", n, 0, &cands);
   std::string image_path;
@@ -535,6 +577,7 @@ std::vector<std::pair<std::string, std::string>> snapshot_prev_choice(
 }
 
 std::wstring infer_engine_label(const game_entry& ge) {
+  if (ge.platform == kPlatformPS3) return L"PlayStation 3";
   const std::string c = lower_ascii(ge.compat);
   if (c.find("anti-cheat") != std::string::npos) return L"Anti-Cheat (Blocked)";
   if (ge.synthesized && !ge.engine_name.empty()) {

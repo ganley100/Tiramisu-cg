@@ -5,6 +5,7 @@
 #include "cursor_art.h"
 #include "boot_anim.h"
 #include "cover_art.h"
+#include "platforms.h"
 #include "settings.h"
 #include "tiramisu_mascot.h"
 #include "ui_sfx.h"
@@ -186,6 +187,7 @@ bool g_usb_installing = false;
 float g_usb_install_pct = 0.0f;
 std::wstring g_usb_install_label;
 int g_lib_filter = 0;  // 0 = All Games shelf, 1 = USB / Drives downloads
+std::string g_lib_platform;  // with filter 0: "" = every platform, else one id
 int g_usb_selected = 0;
 
 // Live upload progress
@@ -277,25 +279,83 @@ inline grid_layout library_grid_layout(float x0, float full_w, float grid_h) {
   return l;
 }
 
+// Library collections: ALL GAMES, one per platform when the shelf holds
+// more than one, then USB / DRIVES.
+struct lib_tab {
+  std::string platform;  // "" = all games, "usb" = USB / Drives
+  std::wstring label;
+};
+constexpr int kMaxLibTabs = 8;
+std::vector<lib_tab> lib_tabs() {
+  std::vector<lib_tab> tabs;
+  wchar_t buf[64];
+  swprintf(buf, 64, L"ALL GAMES  %zu", g_games.size());
+  tabs.push_back({"", buf});
+  std::vector<std::pair<std::string, int>> present;
+  for (const auto& id : platform_order()) {
+    int n = 0;
+    for (const auto& g : g_games) n += (g.platform == id);
+    if (n) present.push_back({id, n});
+  }
+  if (present.size() > 1) {
+    for (const auto& p : present) {
+      swprintf(buf, 64, L"%ls  %d", platform_label(p.first), p.second);
+      tabs.push_back({p.first, buf});
+    }
+  }
+  swprintf(buf, 64, L"USB / DRIVES  %zu", g_usb_items.size());
+  tabs.push_back({"usb", buf});
+  if ((int)tabs.size() > kMaxLibTabs) tabs.erase(tabs.begin() + kMaxLibTabs - 1, tabs.end() - 1);
+  return tabs;
+}
+int lib_active_tab(const std::vector<lib_tab>& tabs) {
+  for (int i = 0; i < (int)tabs.size(); ++i) {
+    if (g_lib_filter == 1 ? tabs[i].platform == "usb"
+                          : tabs[i].platform == g_lib_platform)
+      return i;
+  }
+  return 0;
+}
+void lib_select_tab(const lib_tab& t) {
+  if (t.platform == "usb") {
+    g_lib_filter = 1;
+  } else {
+    g_lib_filter = 0;
+    g_lib_platform = t.platform;
+  }
+}
+// Global game indices shown in the active games collection.
+std::vector<int> lib_view() {
+  std::vector<int> v;
+  for (int i = 0; i < (int)g_games.size(); ++i)
+    if (g_lib_platform.empty() || g_games[i].platform == g_lib_platform) v.push_back(i);
+  return v;
+}
+
 // Every rectangle on the Library screen, shared by drawing and hit-testing.
 struct library_layout {
   float pad_x, full_w;
-  float tab_y, tab_h, tab_x[2], tab_w[2];      // collection tabs
+  int tab_n;
+  float tab_y, tab_h, tab_x[kMaxLibTabs], tab_w[kMaxLibTabs];  // collection tabs
   float act_y, act_h, act_x[4], act_w[4];      // Rescan / Pick / LAN / Steam
   float grid_y, grid_h;                        // poster grid / USB list
   float bar_y, bar_h;                          // selected-game action bar
   float btn_y, btn_h, btn_x[4], btn_w[4];      // Play / Exe / Input / Uninstall
 };
-inline library_layout lib_layout() {
+inline library_layout lib_layout(const std::vector<lib_tab>& tabs) {
   library_layout l{};
   l.pad_x = sx(44.0f);
   l.full_w = g_w - 2.0f * l.pad_x;
   l.tab_y = sy(110.0f);
   l.tab_h = sy(40.0f);
-  l.tab_x[0] = l.pad_x + sx(4.0f);
-  l.tab_w[0] = sx(176.0f);
-  l.tab_x[1] = l.tab_x[0] + l.tab_w[0] + sx(26.0f);
-  l.tab_w[1] = sx(210.0f);
+  l.tab_n = std::min((int)tabs.size(), kMaxLibTabs);
+  float tx = l.pad_x + sx(4.0f);
+  for (int i = 0; i < l.tab_n; ++i) {
+    // ~11.5 design px per uppercase char at the 18pt nav font, plus padding
+    l.tab_x[i] = tx;
+    l.tab_w[i] = sx(11.5f) * (float)tabs[i].label.size() + sx(16.0f);
+    tx += l.tab_w[i] + sx(22.0f);
+  }
   l.act_y = sy(112.0f);
   l.act_h = sy(34.0f);
   const float aw[4] = {sx(150.0f), sx(124.0f), sx(134.0f), sx(88.0f)};
@@ -1319,18 +1379,16 @@ void draw_home_screen() {
 // SCREEN 2: LIBRARY (2-Pane Inspector + 4-Column Cover Art Grid)
 // ============================================================================
 void draw_library_screen() {
-  const library_layout L = lib_layout();
+  const std::vector<lib_tab> tabs = lib_tabs();
+  const library_layout L = lib_layout(tabs);
+  const int act_tab = lib_active_tab(tabs);
 
-  // ---- collection tabs: ALL GAMES n | USB / DRIVES n ----
-  wchar_t all_lbl[64], usb_lbl[64];
-  swprintf(all_lbl, 64, L"ALL GAMES  %zu", g_games.size());
-  swprintf(usb_lbl, 64, L"USB / DRIVES  %zu", g_usb_items.size());
-  const wchar_t* tab_lbl[2] = {all_lbl, usb_lbl};
-  for (int i = 0; i < 2; ++i) {
-    const bool act = (g_lib_filter == i);
+  // ---- collection tabs: ALL GAMES n | PC n | PS3 n | USB / DRIVES n ----
+  for (int i = 0; i < L.tab_n; ++i) {
+    const bool act = (i == act_tab);
     const bool hov = !act && ptr_in(L.tab_x[i], L.tab_y, L.tab_w[i], L.tab_h);
     text_out_line(g_f_nav, L.tab_x[i], L.tab_y, L.tab_w[i], L.tab_h - sy(6.0f),
-                  tab_lbl[i], act ? g_br_white : (hov ? g_br_sub : g_br_dim),
+                  tabs[i].label.c_str(), act ? g_br_white : (hov ? g_br_sub : g_br_dim),
                   DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     if (act) {
       fill_rrect(L.tab_x[i], L.tab_y + L.tab_h - sy(4.0f), L.tab_w[i] - sx(14.0f),
@@ -1459,19 +1517,24 @@ void draw_library_screen() {
   // ================= ALL GAMES: poster grid =================
   const grid_layout grid = library_grid_layout(L.pad_x, L.full_w, L.grid_h);
   g_lib_cols = grid.cols;
-  if (g_games.empty()) {
+  const std::vector<int> view = lib_view();
+  int sel_pos = 0;
+  for (int p = 0; p < (int)view.size(); ++p)
+    if (view[p] == g_selected) sel_pos = p;
+  if (view.empty()) {
     text_out_line(g_f_h2, L.pad_x, L.grid_y + L.grid_h * 0.36f, L.full_w, sy(36.0f),
                   L"No games installed yet", g_br_white, DWRITE_TEXT_ALIGNMENT_CENTER);
     text_out_line(g_f_body, L.pad_x, L.grid_y + L.grid_h * 0.36f + sy(44.0f), L.full_w,
                   sy(30.0f), L"Use LAN Transfer, a USB drive, or Steam to add one.",
                   g_br_dim, DWRITE_TEXT_ALIGNMENT_CENTER);
   }
-  const int sel_row = std::max(0, g_selected) / grid.cols;
+  const int sel_row = sel_pos / grid.cols;
   const int start_row = std::max(0, sel_row - grid.vis_rows + 1);
   int sel_vis = -1;
   for (int pass = 0; pass < 2; ++pass) {  // selected poster last, on top
-    for (int i = start_row * grid.cols; i < (int)g_games.size(); ++i) {
-      const int r = (i / grid.cols) - start_row, c = i % grid.cols;
+    for (int pos = start_row * grid.cols; pos < (int)view.size(); ++pos) {
+      const int i = view[pos];
+      const int r = (pos / grid.cols) - start_row, c = pos % grid.cols;
       if (r >= grid.vis_rows) break;
       const bool sel = (i == g_selected);
       if ((pass == 0) == sel) continue;
@@ -1508,14 +1571,17 @@ void draw_library_screen() {
                       grid.cw - sx(20.0f), sy(60.0f), g_games[i].name.c_str(), g_br_white,
                       DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
       }
-      if (g_games[i].is_external) {
-        // small drive badge on posters that live on a USB drive
-        fill_rrect(cx + sx(8.0f), cy + sy(8.0f), sx(46.0f), sy(22.0f), sy(11.0f),
-                   g_br_glass2);
-        text_out_line(g_f_btn, cx + sx(8.0f), cy + sy(8.0f), sx(46.0f), sy(22.0f), L"USB",
-                      g_br_accent, DWRITE_TEXT_ALIGNMENT_CENTER,
-                      DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-      }
+      // badges: platform (non-PC) top-left, USB drive top-right
+      auto badge = [&](float bx, const wchar_t* txt) {
+        fill_rrect(bx, cy + sy(8.0f), sx(46.0f), sy(22.0f), sy(11.0f), g_br_glass2);
+        stroke_rrect(bx, cy + sy(8.0f), sx(46.0f), sy(22.0f), sy(11.0f), g_br_border_hi,
+                     sc(0.8f));
+        text_out_line(g_f_btn, bx, cy + sy(8.0f), sx(46.0f), sy(22.0f), txt, g_br_accent,
+                      DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+      };
+      if (g_games[i].platform != kPlatformPC)
+        badge(cx + sx(8.0f), platform_label(g_games[i].platform));
+      if (g_games[i].is_external) badge(cx + grid.cw - sx(54.0f), L"USB");
       stroke_rrect(cx, cy, grid.cw, grid.ch, rad,
                    sel ? g_br_white : (hov ? g_br_border_hi : g_br_border),
                    sel ? sc(3.0f) : sc(1.0f));
@@ -1543,9 +1609,17 @@ void draw_library_screen() {
 
     draw_bar_btn(0, (!gm.win32_readable && gm.is_external) ? L"⬇  Install" : L"▶  Play",
                  g_br_ink, g_br_border_hi, true, L'A', g_br_xbox_a);
-    draw_bar_btn(1, L"Switch Exe", g_br_white, g_br_border_hi, false, L'X', g_br_xbox_x);
-    const std::wstring inp = L"Input: " + (gm.meta.empty() ? std::wstring(L"auto") : gm.meta);
-    draw_bar_btn(2, inp.c_str(), g_br_accent, g_br_border_hi, false, 0, nullptr);
+    if (gm.platform == kPlatformPC) {
+      draw_bar_btn(1, L"Switch Exe", g_br_white, g_br_border_hi, false, L'X', g_br_xbox_x);
+      const std::wstring inp =
+          L"Input: " + (gm.meta.empty() ? std::wstring(L"auto") : gm.meta);
+      draw_bar_btn(2, inp.c_str(), g_br_accent, g_br_border_hi, false, 0, nullptr);
+    } else {
+      // emulated: the core in place of Switch Exe / Input
+      const std::wstring core = L"Core: " + (gm.core_name.empty() ? std::wstring(L"none")
+                                                                  : gm.core_name);
+      draw_bar_btn(2, core.c_str(), g_br_accent, g_br_border_hi, false, 0, nullptr);
+    }
     if (gm.is_external) {
       draw_bar_btn(3, g_usb_installing ? L"Installing…" : L"⬇  Save to Xbox", g_br_accent,
                    g_br_accent, false, 0, nullptr);
@@ -2449,7 +2523,25 @@ void ui_set_usb_state(const std::vector<std::wstring>& volume_summaries,
 
 int ui_library_filter() { return g_lib_filter; }
 int ui_library_columns() { return std::max(1, g_lib_cols); }
-void ui_library_set_filter(int filter) { g_lib_filter = std::clamp(filter, 0, 1); }
+void ui_library_set_filter(int filter) {
+  g_lib_filter = std::clamp(filter, 0, 1);
+  if (g_lib_filter == 0) g_lib_platform.clear();
+}
+void ui_library_cycle(int dir) {
+  const std::vector<lib_tab> tabs = lib_tabs();
+  const int n = (int)tabs.size();
+  const int next = std::clamp(lib_active_tab(tabs) + (dir < 0 ? -1 : 1), 0, n - 1);
+  lib_select_tab(tabs[next]);
+}
+int ui_library_move(int cur, int delta) {
+  const std::vector<int> view = lib_view();
+  if (view.empty()) return cur;
+  int pos = -1;
+  for (int p = 0; p < (int)view.size(); ++p)
+    if (view[p] == cur) pos = p;
+  if (pos < 0) return view.front();  // selection outside this collection
+  return view[std::clamp(pos + delta, 0, (int)view.size() - 1)];
+}
 int ui_usb_selected() { return g_usb_selected; }
 void ui_usb_nav_up() {
   if (g_usb_selected > 0) {
@@ -2759,11 +2851,12 @@ ui_click ui_hit_test(int x, int y) {
     }
   } else if (g_screen == UI_LIBRARY) {
     // Same rectangles as draw_library_screen (lib_layout / library_grid_layout).
-    const library_layout L = lib_layout();
-    for (int i = 0; i < 2; ++i) {
+    const std::vector<lib_tab> tabs = lib_tabs();
+    const library_layout L = lib_layout(tabs);
+    for (int i = 0; i < L.tab_n; ++i) {
       if (hits(L.tab_x[i], L.tab_y, L.tab_w[i], L.tab_h)) {
-        g_lib_filter = i;
-        return {ui_click_type::library_filter, i};
+        lib_select_tab(tabs[i]);
+        return {ui_click_type::library_filter, g_lib_filter};
       }
     }
     if (hits(L.act_x[0], L.act_y, L.act_w[0], L.act_h)) return {ui_click_type::rescan_usb, 0};
@@ -2795,9 +2888,11 @@ ui_click ui_hit_test(int x, int y) {
       return {ui_click_type::none, 0};
     }
 
+    const bool sel_pc = g_selected < 0 || g_selected >= (int)g_games.size() ||
+                        g_games[g_selected].platform == kPlatformPC;
     if (bar_btn(0)) return {ui_click_type::play, g_selected};
-    if (bar_btn(1)) return {ui_click_type::cycle_exe, g_selected};
-    if (bar_btn(2)) return {ui_click_type::cycle_input, g_selected};
+    if (sel_pc && bar_btn(1)) return {ui_click_type::cycle_exe, g_selected};
+    if (sel_pc && bar_btn(2)) return {ui_click_type::cycle_input, g_selected};
     if (bar_btn(3)) {
       const bool ext = !g_games.empty() && g_selected >= 0 &&
                        g_selected < (int)g_games.size() &&
@@ -2805,9 +2900,14 @@ ui_click ui_hit_test(int x, int y) {
       return {ext ? ui_click_type::install_usb_game : ui_click_type::delete_game, g_selected};
     }
     const grid_layout grid = library_grid_layout(L.pad_x, L.full_w, L.grid_h);
-    const int start_row = std::max(0, (std::max(0, g_selected) / grid.cols) - grid.vis_rows + 1);
-    for (int i = start_row * grid.cols; i < (int)g_games.size(); ++i) {
-      const int r = (i / grid.cols) - start_row, c = i % grid.cols;
+    const std::vector<int> view = lib_view();
+    int sel_pos = 0;
+    for (int p = 0; p < (int)view.size(); ++p)
+      if (view[p] == g_selected) sel_pos = p;
+    const int start_row = std::max(0, (sel_pos / grid.cols) - grid.vis_rows + 1);
+    for (int pos = start_row * grid.cols; pos < (int)view.size(); ++pos) {
+      const int i = view[pos];
+      const int r = (pos / grid.cols) - start_row, c = pos % grid.cols;
       if (r >= grid.vis_rows) break;
       const float cx = grid.x0 + c * (grid.cw + grid.cgap);
       const float cy = L.grid_y + grid.gpad + r * (grid.ch + grid.rgap);
