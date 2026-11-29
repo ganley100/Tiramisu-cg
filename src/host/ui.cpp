@@ -264,19 +264,32 @@ struct grid_layout {
 };
 // Library grid (Big Picture style): two full-width rows of posters in the
 // content area, as many columns as fit, gaps spread edge to edge.
+constexpr int kLibCols = 7;  // posters per row, at every resolution
 inline grid_layout library_grid_layout(float x0, float full_w, float grid_h) {
   grid_layout l{};
   l.x0 = x0;
+  l.cols = kLibCols;
   l.gpad = sy(12.0f);  // room for the selected poster to grow
-  l.rgap = sy(22.0f);
+  l.rgap = sy(24.0f);
   const float avail_h = grid_h - 2.0f * l.gpad;
-  l.ch = std::max(1.0f, (avail_h - l.rgap) * 0.5f);
-  l.cw = l.ch / kPosterAspect;
-  const float min_gap = sx(20.0f);
-  l.cols = std::max(1, (int)((full_w + min_gap) / (l.cw + min_gap)));
-  l.cgap = l.cols > 1 ? (full_w - l.cols * l.cw) / (float)(l.cols - 1) : 0.0f;
+  // As wide as 7 across allows, but never so tall that two rows don't fit.
+  const float min_gap = sx(22.0f);
+  const float cw_by_width = (full_w - (l.cols - 1) * min_gap) / (float)l.cols;
+  const float cw_by_height = std::max(1.0f, (avail_h - l.rgap) * 0.5f) / kPosterAspect;
+  l.cw = std::min(cw_by_width, cw_by_height);
+  l.ch = l.cw * kPosterAspect;
+  l.cgap = (full_w - l.cols * l.cw) / (float)(l.cols - 1);
   l.vis_rows = std::max(1, (int)((avail_h + l.rgap) / (l.ch + l.rgap)));
   return l;
+}
+// Vertical scroll of the Library grid, in rows: the first fully visible row
+// follows the selection one row at a time; g_lib_scroll eases toward it.
+int g_lib_first_row = 0;
+float g_lib_scroll = 0.0f;
+inline void lib_follow_selection(int sel_row, int vis_rows, int total_rows) {
+  if (sel_row < g_lib_first_row) g_lib_first_row = sel_row;
+  if (sel_row > g_lib_first_row + vis_rows - 1) g_lib_first_row = sel_row - vis_rows + 1;
+  g_lib_first_row = std::clamp(g_lib_first_row, 0, std::max(0, total_rows - vis_rows));
 }
 
 // Library collections: ALL GAMES, one per platform when the shelf holds
@@ -1528,21 +1541,35 @@ void draw_library_screen() {
                   sy(30.0f), L"Use LAN Transfer, a USB drive, or Steam to add one.",
                   g_br_dim, DWRITE_TEXT_ALIGNMENT_CENTER);
   }
-  const int sel_row = sel_pos / grid.cols;
-  const int start_row = std::max(0, sel_row - grid.vis_rows + 1);
+  const int total_rows = ((int)view.size() + grid.cols - 1) / grid.cols;
+  lib_follow_selection(sel_pos / grid.cols, grid.vis_rows, total_rows);
+  {
+    // ease the scroll toward the target row (about 0.2 s)
+    const float target = (float)g_lib_first_row;
+    g_lib_scroll += (target - g_lib_scroll) * 0.22f;
+    if (std::fabs(target - g_lib_scroll) < 0.002f) g_lib_scroll = target;
+    g_lib_scroll = std::clamp(g_lib_scroll, 0.0f, (float)std::max(0, total_rows - 1));
+  }
+  const float row_pitch = grid.ch + grid.rgap;
+  const int row0 = (int)std::floor(g_lib_scroll);
+  // rows scroll inside the grid area (the selected poster may grow past it)
+  g_ctx->PushAxisAlignedClip(D2D1::RectF(0.0f, L.grid_y - sy(8.0f), g_w,
+                                         L.grid_y + L.grid_h + sy(8.0f)),
+                             D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
   int sel_vis = -1;
   for (int pass = 0; pass < 2; ++pass) {  // selected poster last, on top
-    for (int pos = start_row * grid.cols; pos < (int)view.size(); ++pos) {
+    for (int pos = row0 * grid.cols; pos < (int)view.size(); ++pos) {
       const int i = view[pos];
-      const int r = (pos / grid.cols) - start_row, c = pos % grid.cols;
-      if (r >= grid.vis_rows) break;
+      const int row = pos / grid.cols, c = pos % grid.cols;
+      if (row > row0 + grid.vis_rows) break;
+      const int r = row - g_lib_first_row;  // for the reveal stagger
       const bool sel = (i == g_selected);
       if ((pass == 0) == sel) continue;
       const float cx = grid.x0 + c * (grid.cw + grid.cgap);
-      const float cy = L.grid_y + grid.gpad + r * (grid.ch + grid.rgap);
+      const float cy = L.grid_y + grid.gpad + ((float)row - g_lib_scroll) * row_pitch;
       const bool hov = !sel && ptr_in(cx, cy, grid.cw, grid.ch);
       const float rad = sc(14.0f);
-      const int vis_idx = r * grid.cols + c;
+      const int vis_idx = std::max(0, r) * grid.cols + c;
       anim_scope lc_a(g_tab_t, 0.04f + vis_idx * 0.035f, 0.36f, 0.0f, sy(26.0f), 0.94f,
                       cx + grid.cw * 0.5f, cy + grid.ch * 0.5f);
       if (!lc_a.visible) continue;
@@ -1588,7 +1615,19 @@ void draw_library_screen() {
       if (sel) g_ctx->SetTransform(prev_xf);
     }
   }
+  g_ctx->PopAxisAlignedClip();
   (void)sel_vis;
+
+  // scroll bar when there are more rows than fit
+  if (total_rows > grid.vis_rows) {
+    const float bx = L.pad_x + L.full_w + sx(14.0f), bw = sx(4.0f);
+    const float by = L.grid_y + grid.gpad, bh = L.grid_h - 2.0f * grid.gpad;
+    fill_rrect(bx, by, bw, bh, bw * 0.5f, g_br_pill_bg);
+    const float th = std::max(sy(24.0f), bh * (float)grid.vis_rows / (float)total_rows);
+    const float span = (float)(total_rows - grid.vis_rows);
+    const float ty = by + (bh - th) * std::clamp(g_lib_scroll / span, 0.0f, 1.0f);
+    fill_rrect(bx, ty, bw, th, bw * 0.5f, g_br_accent);
+  }
 
   // bar: selected game + Play / Switch Exe / Input / Uninstall
   const bool has_game =
@@ -2904,13 +2943,15 @@ ui_click ui_hit_test(int x, int y) {
     int sel_pos = 0;
     for (int p = 0; p < (int)view.size(); ++p)
       if (view[p] == g_selected) sel_pos = p;
-    const int start_row = std::max(0, (sel_pos / grid.cols) - grid.vis_rows + 1);
-    for (int pos = start_row * grid.cols; pos < (int)view.size(); ++pos) {
+    (void)sel_pos;
+    const int row0 = (int)std::floor(g_lib_scroll);
+    for (int pos = row0 * grid.cols; pos < (int)view.size(); ++pos) {
       const int i = view[pos];
-      const int r = (pos / grid.cols) - start_row, c = pos % grid.cols;
-      if (r >= grid.vis_rows) break;
+      const int row = pos / grid.cols, c = pos % grid.cols;
+      if (row > row0 + grid.vis_rows) break;
       const float cx = grid.x0 + c * (grid.cw + grid.cgap);
-      const float cy = L.grid_y + grid.gpad + r * (grid.ch + grid.rgap);
+      const float cy = L.grid_y + grid.gpad + ((float)row - g_lib_scroll) * (grid.ch + grid.rgap);
+      if (cy + grid.ch <= L.grid_y || cy >= L.grid_y + L.grid_h) continue;  // scrolled out
       if (hits(cx, cy, grid.cw, grid.ch)) {
         return (i == g_selected) ? ui_click{ui_click_type::play, i}
                                  : ui_click{ui_click_type::select_game, i};
