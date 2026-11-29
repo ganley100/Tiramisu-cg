@@ -95,7 +95,8 @@ PY
 # ---- 4. modules -------------------------------------------------------------------
 INCLUDES=(-I "$SHIM" -I src -I . -I third_party -I third_party/fmt/include
           -I third_party/utfcpp/source -I third_party/xbyak
-          -I third_party/disruptorplus/include)
+          -I third_party/disruptorplus/include -I third_party/llvm/include
+          -I third_party/capstone/include)
 DEFINES=(_UNICODE UNICODE WIN32 _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE
          NDEBUG USE_CPP17 FMT_HEADER_ONLY)
 EXCLUDE='_test|_posix|_linux|_android|_mac|_gnulinux|console_app_main_|main_init_|_x11|_gtk'
@@ -108,9 +109,17 @@ build_module() {  # build_module <name> <source dir> ...
   local name="$1"; shift
   local srcs=()
   for d in "$@"; do mapfile -t -O "${#srcs[@]}" srcs < <(module_sources "$d"); done
+  # per-module swaps: drop upstream files, add Tiramisu's UWP replacements
+  local drop="${MODULE_DROP[$name]:-}"
+  if [[ -n "$drop" ]]; then
+    local kept=()
+    for f in "${srcs[@]}"; do [[ " $drop " == *" $f "* ]] || kept+=("$f"); done
+    srcs=("${kept[@]}")
+  fi
+  for f in ${MODULE_ADD[$name]:-}; do srcs+=("$here/third_party/xenia-uwp/src/$f"); done
   [[ ${#srcs[@]} -gt 0 ]] || { echo "ERROR: no sources for $name" >&2; return 1; }
   local defs=()
-  for d in "${DEFINES[@]}"; do defs+=(--project-define "$d"); done
+  for d in "${DEFINES[@]}" ${MODULE_DEFINES[$name]:-}; do defs+=(--project-define "$d"); done
   mkdir -p "$OUT"
   echo "xenia: building $name (${#srcs[@]} sources)"
   UWP_OBJ_DIR="$OUT/obj-$name" "$CB/scripts/build.sh" --uwp --static-lib \
@@ -126,6 +135,20 @@ build_module() {  # build_module <name> <source dir> ...
 # build cleanly for UWP; see docs/xbox-cores.md for the port status.
 declare -A MODULES=(
   [base]="base"
+  [cpu]="cpu cpu/backend cpu/compiler cpu/compiler/passes cpu/hir cpu/ppc"
+  [cpu-backend-x64]="cpu/backend/x64"
+)
+# Upstream sources replaced for UWP (dropped) and their replacements in
+# third_party/xenia-uwp/src (added).
+declare -A MODULE_DROP=(
+  [cpu]="src/xenia/cpu/stack_walker_win.cc"
+)
+declare -A MODULE_ADD=(
+  [cpu]="stack_walker_uwp.cc"
+)
+# Extra defines per module (Xenia's premake settings).
+declare -A MODULE_DEFINES=(
+  [cpu-backend-x64]="CAPSTONE_X86_ATT_DISABLE CAPSTONE_HAS_X86 CAPSTONE_USE_SYS_DYN_MEM XBYAK_NO_OP_NAMES XBYAK_ENABLE_OMITTED_OPERAND"
 )
 
 cd "$SRC"
