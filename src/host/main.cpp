@@ -3808,6 +3808,28 @@ struct tiramisu_host
             g_del_confirm_idx = -1;
             longan::ui_set_delete_confirm(-1);
           }
+          // Collections (ALL GAMES / USB / DRIVES): LT / RT, or Page Up / Down.
+          // Triggers are free in the launcher unless the pad is driving the mouse.
+          {
+            static bool lib_lt_was = false, lib_rt_was = false;
+            const bool lib_lt = (pad_ok && !g_mouse_mode &&
+                                 xs.Gamepad.bLeftTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD) ||
+                                (!km_lock && launcher_key(0x21 /*VK_PRIOR*/));
+            const bool lib_rt = (pad_ok && !g_mouse_mode &&
+                                 xs.Gamepad.bRightTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD) ||
+                                (!km_lock && launcher_key(0x22 /*VK_NEXT*/));
+            if (lib_lt && !lib_lt_was && longan::ui_library_filter() != 0) {
+              longan::ui_sfx_back();
+              longan::ui_library_set_filter(0);
+            }
+            if (lib_rt && !lib_rt_was && longan::ui_library_filter() != 1) {
+              longan::ui_sfx_confirm();
+              longan::ui_library_set_filter(1);
+              longan::usb_storage::poll(true);
+            }
+            lib_lt_was = lib_lt;
+            lib_rt_was = lib_rt;
+          }
           if (longan::ui_library_filter() == 1) {
             if (step_up) longan::ui_usb_nav_up();
             if (step_dn) longan::ui_usb_nav_down();
