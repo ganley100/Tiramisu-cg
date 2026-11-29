@@ -10,19 +10,20 @@
 //   IDirect3D9Ex          = 22 slots (base 17 + GetAdapterModeCountEx = 17,
 //                             EnumAdapterModesEx = 18, GetAdapterDisplayModeEx
 //                             = 19, CreateDeviceEx = 20, GetAdapterLUID = 21)
-//   IDirect3DDevice9Ex    = 133 slots (base 119 + SetConvolutionMonoKernel =
+//   IDirect3DDevice9Ex    = 134 slots (base 119 + SetConvolutionMonoKernel =
 //                             119, ComposeRects = 120, PresentEx = 121,
 //                             Get/SetGPUThreadPriority = 122/123, WaitForVBlank
 //                             = 124, CheckResourceResidency = 125,
-//                             SetMaximumFrameLatency = 126, CheckDeviceState =
-//                             127, CreateRenderTargetEx = 128,
-//                             CreateOffscreenPlainSurfaceEx = 129,
-//                             CreateDepthStencilSurfaceEx = 130, ResetEx = 131,
-//                             GetDisplayModeEx = 132)
+//                             Set/GetMaximumFrameLatency = 126/127,
+//                             CheckDeviceState = 128, CreateRenderTargetEx =
+//                             129, CreateOffscreenPlainSurfaceEx = 130,
+//                             CreateDepthStencilSurfaceEx = 131, ResetEx = 132,
+//                             GetDisplayModeEx = 133)
 // XNA 4.0 (Celeste) uses the Ex interfaces on Vista+ — without them it calls
 // CreateDeviceEx at slot 20 of a 17-slot vtable and reads past the end.
 //   IDirect3DTexture9     = 22 slots (LockRect = 19, UnlockRect = 20)
-//   IDirect3DVertexBuffer9 / IndexBuffer9 = 13 (Lock = 11, Unlock = 12)
+//   IDirect3DVertexBuffer9 / IndexBuffer9 = 14 (Lock = 11, Unlock = 12,
+//                             GetDesc = 13)
 //   IDirect3DSurface9 (Resource9) = 11
 //   Vertex/PixelShader9, VertexDeclaration9 = 5
 //
@@ -465,12 +466,12 @@ extern "C" {
 extern const void* g_d3d9_vtbl[17];
 extern const void* g_dev9_vtbl[119];
 extern const void* g_d3d9ex_vtbl[22];
-extern const void* g_dev9ex_vtbl[133];
+extern const void* g_dev9ex_vtbl[134];
 extern const void* g_tex9_vtbl[22];
 extern const void* g_voltex9_vtbl[22];
 extern const void* g_cube9_vtbl[22];
-extern const void* g_vb9_vtbl[13];
-extern const void* g_ib9_vtbl[13];
+extern const void* g_vb9_vtbl[14];
+extern const void* g_ib9_vtbl[14];
 extern const void* g_vs9_vtbl[5];
 extern const void* g_ps9_vtbl[5];
 extern const void* g_decl9_vtbl[5];
@@ -623,7 +624,7 @@ int TRT_GUEST_ABI trt_Direct3DCreate9Ex(u32 sdk_version, void** out) {
 
 // Shared device creation for CreateDevice / CreateDeviceEx. The two flavors
 // share all state, the backbuffer and the depth-stencil surface; they differ
-// only in the device object's vtable (119 vs 133 slots) and singleton.
+// only in the device object's vtable (119 vs 134 slots) and singleton.
 int d9_CreateDeviceImpl(u32 dev_type, u32 flags, void* pp, void** out_dev,
                         bool ex) {
   char line[192];
@@ -798,8 +799,9 @@ int TRT_GUEST_ABI dev_CreateVertexBuffer(void*, u32 bytes, u32 usage, u32 fvf,
   const u32 hnd = g_hooks.create_buf
                       ? g_hooks.create_buf(bytes, 0, g_hooks.user)
                       : gpu_alloc(2, 0, 0, 1, bytes, usage, fvf);
-  d9_obj* o = obj_alloc(g_vb9_vtbl, hnd, 2);
+  d9_obj* o = obj_alloc(g_vb9_vtbl, hnd, 2, bytes, usage, fvf);
   if (!o) return D3DERR_NOTIMPL_;
+  o->sub_face = pool;  // buffers: w = bytes, h = usage, fmt = FVF, sub_face = pool
   *out = o;
   return D3D_OK_;
 }
@@ -816,8 +818,9 @@ int TRT_GUEST_ABI dev_CreateIndexBuffer(void*, u32 bytes, u32 usage, u32 fmt,
   if (g_hooks.set_index_fmt && hnd) {
     g_hooks.set_index_fmt(hnd, fmt == 102u ? 1u : 0u, g_hooks.user);
   }
-  d9_obj* o = obj_alloc(g_ib9_vtbl, hnd, 3, 0, 0, fmt);
+  d9_obj* o = obj_alloc(g_ib9_vtbl, hnd, 3, bytes, usage, fmt);
   if (!o) return D3DERR_NOTIMPL_;
+  o->sub_face = pool;
   *out = o;
   return D3D_OK_;
 }
@@ -1330,6 +1333,11 @@ int TRT_GUEST_ABI devex_SetMaximumFrameLatency(void*, u32 max_latency) {
   g_frame_latency = max_latency;
   return D3D_OK_;
 }
+int TRT_GUEST_ABI devex_GetMaximumFrameLatency(void*, u32* max_latency) {
+  if (!max_latency) return D3DERR_INVALIDCALL_;
+  *max_latency = g_frame_latency;
+  return D3D_OK_;
+}
 int TRT_GUEST_ABI devex_CheckDeviceState(void*, void*) {
   return D3D_OK_;  // the device is never lost in this model (cf. slot 3)
 }
@@ -1567,6 +1575,22 @@ int TRT_GUEST_ABI buf_Lock(void* self, u32 offset, u32 bytes, void** data,
   if (bytes == 0 || offset + bytes > sizeof(g_scratch))
     bytes = (u32)sizeof(g_scratch) - offset;
   *data = g_scratch + offset;
+  return D3D_OK_;
+}
+// GetDesc (slot 13 of IDirect3DVertexBuffer9 / IndexBuffer9).
+// D3DVERTEXBUFFER_DESC { Format, Type, Usage, Pool, Size, FVF };
+// D3DINDEXBUFFER_DESC  { Format, Type, Usage, Pool, Size } - all 32-bit.
+int TRT_GUEST_ABI buf_GetDesc(void* self, void* desc) {
+  if (!self || !desc) return D3DERR_INVALIDCALL_;
+  const d9_obj* o = (const d9_obj*)self;
+  u32* d = (u32*)desc;
+  const bool vb = o->kind == 2;
+  d[0] = vb ? 100u /* D3DFMT_VERTEXDATA */ : o->fmt;
+  d[1] = vb ? 6u /* D3DRTYPE_VERTEXBUFFER */ : 7u /* D3DRTYPE_INDEXBUFFER */;
+  d[2] = o->h;
+  d[3] = o->sub_face;
+  d[4] = o->w;
+  if (vb) d[5] = o->fmt;
   return D3D_OK_;
 }
 int TRT_GUEST_ABI buf_Unlock(void* self) {
@@ -2009,7 +2033,7 @@ u32 TRT_GUEST_ABI dev_GetNumberOfSwapChains(void*) { return 1u; }
 
 // ---- Ex vtables (built once from the base vtables) ----
 // IDirect3D9Ex = IDirect3D9 (17 slots) + 5 Ex slots; IDirect3DDevice9Ex =
-// IDirect3DDevice9 (119 slots) + 14 Ex slots. Copying the base entries (not
+// IDirect3DDevice9 (119 slots) + 15 Ex slots. Copying the base entries (not
 // re-listing them) keeps the two vtables in lock-step by construction.
 bool g_ex_vtbls_ready = false;
 void ensure_ex_vtbls() {
@@ -2029,12 +2053,13 @@ void ensure_ex_vtbls() {
   g_dev9ex_vtbl[124] = (const void*)&devex_WaitForVBlank;
   g_dev9ex_vtbl[125] = (const void*)&devex_CheckResourceResidency;
   g_dev9ex_vtbl[126] = (const void*)&devex_SetMaximumFrameLatency;
-  g_dev9ex_vtbl[127] = (const void*)&devex_CheckDeviceState;
-  g_dev9ex_vtbl[128] = (const void*)&devex_CreateRenderTargetEx;
-  g_dev9ex_vtbl[129] = (const void*)&devex_CreateOffscreenPlainSurfaceEx;
-  g_dev9ex_vtbl[130] = (const void*)&devex_CreateDepthStencilSurfaceEx;
-  g_dev9ex_vtbl[131] = (const void*)&devex_ResetEx;
-  g_dev9ex_vtbl[132] = (const void*)&devex_GetDisplayModeEx;
+  g_dev9ex_vtbl[127] = (const void*)&devex_GetMaximumFrameLatency;
+  g_dev9ex_vtbl[128] = (const void*)&devex_CheckDeviceState;
+  g_dev9ex_vtbl[129] = (const void*)&devex_CreateRenderTargetEx;
+  g_dev9ex_vtbl[130] = (const void*)&devex_CreateOffscreenPlainSurfaceEx;
+  g_dev9ex_vtbl[131] = (const void*)&devex_CreateDepthStencilSurfaceEx;
+  g_dev9ex_vtbl[132] = (const void*)&devex_ResetEx;
+  g_dev9ex_vtbl[133] = (const void*)&devex_GetDisplayModeEx;
   g_ex_vtbls_ready = true;
 }
 
@@ -2185,7 +2210,7 @@ const void* g_dev9_vtbl[119] = {
     (const void*)&dev_stub_118,                    // 118
 };
 
-const void* g_dev9ex_vtbl[133];
+const void* g_dev9ex_vtbl[134];
 
 const void* g_tex9_vtbl[22] = {
     (const void*)&d9_QI, (const void*)&d9_AR, (const void*)&d9_Rel,
@@ -2210,7 +2235,7 @@ const void* g_tex9_vtbl[22] = {
     (const void*)&tex_AddDirtyRect,       // 21
 };
 
-const void* g_vb9_vtbl[13] = {
+const void* g_vb9_vtbl[14] = {
     (const void*)&d9_QI, (const void*)&d9_AR, (const void*)&d9_Rel,
     (const void*)&res_GetDevice, (const void*)&res_SetPrivateData,
     (const void*)&res_GetPrivateData, (const void*)&res_FreePrivateData,
@@ -2218,15 +2243,17 @@ const void* g_vb9_vtbl[13] = {
     (const void*)&res_PreLoad, (const void*)&res_GetType,
     (const void*)&buf_Lock,    // 11
     (const void*)&buf_Unlock,  // 12
+    (const void*)&buf_GetDesc, // 13
 };
 
-const void* g_ib9_vtbl[13] = {
+const void* g_ib9_vtbl[14] = {
     (const void*)&d9_QI, (const void*)&d9_AR, (const void*)&d9_Rel,
     (const void*)&res_GetDevice, (const void*)&res_SetPrivateData,
     (const void*)&res_GetPrivateData, (const void*)&res_FreePrivateData,
     (const void*)&res_SetPriority, (const void*)&res_GetPriority,
     (const void*)&res_PreLoad, (const void*)&res_GetType,
     (const void*)&buf_Lock, (const void*)&buf_Unlock,
+    (const void*)&buf_GetDesc,  // 13
 };
 
 const void* g_vs9_vtbl[5] = {

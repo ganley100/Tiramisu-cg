@@ -6,6 +6,7 @@
 // invokes the corresponding 64-bit Tiramisu bridge function, and
 // writes the 32-bit result back to EAX.
 #include "x86_cpu.h"
+#include "x86_com.h"
 #include "apiset.h"
 #include "trt.h"
 #include "images.h"
@@ -82,8 +83,12 @@ static uint32_t x86_call_fn(x86_context* ctx, void* fn, const char* module,
     for (int i = 0; i < 16; i++) {
         uint32_t v = (i < nargs) ? args[i] : 0;
         if (i < nargs && (mask & (1u << i)) && ctx->mem.base && v) {
-            // Guest VA -> host pointer into the contiguous 4GB reservation.
-            a[i] = (uint64_t)(uintptr_t)(ctx->mem.base + v);
+            // A COM proxy stands for a host object (D3DX9 helpers take the
+            // device); any other guest VA -> host pointer into the 4GB window.
+            if (void* host_obj = x86_com_unwrap(ctx, v))
+                a[i] = (uint64_t)(uintptr_t)host_obj;
+            else
+                a[i] = (uint64_t)(uintptr_t)(ctx->mem.base + v);
         } else {
             a[i] = (uint64_t)v;
         }
@@ -2201,6 +2206,12 @@ extern "C" int x86_arg_count(const char* module, const char* symbol) {
 extern "C" uint32_t x86_dispatch_import(x86_context* ctx, int trap_index,
                                         const char* module, const char* symbol,
                                         int* out_nargs, int* out_cdecl) {
+    // COM method traps (guest vtables of host objects) carry their own
+    // per-method argument recipes.
+    if (trap_index >= 0 && x86_com_is_trap(trap_index)) {
+        *out_cdecl = 0;
+        return x86_com_dispatch(ctx, trap_index, out_nargs);
+    }
     uint32_t args[16];
     uint32_t esp = ctx->regs.esp + 4; // skip return address
     for (int i = 0; i < 16; i++) args[i] = x86_mem_read32(ctx, esp + i * 4);
@@ -2217,6 +2228,14 @@ extern "C" uint32_t x86_dispatch_import(x86_context* ctx, int trap_index,
     }
 
     uint32_t result = 0;
+    {
+        int com_nargs = 0;
+        if (x86_com_special_import(ctx, module, symbol, args, &result, &com_nargs)) {
+            *out_nargs = com_nargs;
+            *out_cdecl = 0;
+            return result;
+        }
+    }
     if (special_import(ctx, module, symbol, args, &result)) {
         *out_nargs = nargs;
         *out_cdecl = cdecl_call;

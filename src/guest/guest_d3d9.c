@@ -202,8 +202,9 @@ u32 GSTD guest_d3d9_main(u64 a, u64 b, u64 c) {
 
   // ---- 10. D3D9Ex: the path XNA 4.0 takes on Vista+ (Direct3DCreate9Ex ->
   //         GetAdapterLUID root slot 21 -> CreateDeviceEx root slot 20 ->
-  //         CheckDeviceState dev slot 127 -> ResetEx dev slot 131 ->
-  //         PresentEx dev slot 121 -> GetDisplayModeEx dev slot 132) ----
+  //         GetMaximumFrameLatency dev slot 127 -> CheckDeviceState dev slot 128 ->
+  //         ResetEx dev slot 132 ->
+  //         PresentEx dev slot 121 -> GetDisplayModeEx dev slot 133) ----
   {
     void* d3dex = 0;
     void* devex = 0;
@@ -221,10 +222,15 @@ u32 GSTD guest_d3d9_main(u64 a, u64 b, u64 c) {
            vmethod(d3dex, 20))(d3dex, 0 /*adapter*/, 1 /*HAL*/, 0, 0, pp,
                                0 /*fullscreen mode*/, &devex);
       if (hr_luid == 0 && luid == 0 && hr_dev == 0 && devex) {
-        const u32 ok_state =
-            ((u32 GSTD (*)(void*, void*))vmethod(devex, 127))(devex, 0) == 0;
+        u32 lat = 99;
+        const u32 ok_lat =
+            ((u32 GSTD (*)(void*, u32))vmethod(devex, 126))(devex, 3) == 0 &&
+            ((u32 GSTD (*)(void*, u32*))vmethod(devex, 127))(devex, &lat) == 0 &&
+            lat == 3;
+        const u32 ok_state = ok_lat &&
+            ((u32 GSTD (*)(void*, void*))vmethod(devex, 128))(devex, 0) == 0;
         const u32 ok_reset =
-            ((u32 GSTD (*)(void*, void*, void*))vmethod(devex, 131))(devex, pp,
+            ((u32 GSTD (*)(void*, void*, void*))vmethod(devex, 132))(devex, pp,
                                                                     0) == 0;
         const u32 ok_present =
             ((u32 GSTD (*)(void*, const void*, const void*, const void*,
@@ -234,7 +240,7 @@ u32 GSTD guest_d3d9_main(u64 a, u64 b, u64 c) {
         for (u32 i = 0; i < 8; ++i) modeex[i] = 0;
         u32 rot = 99;
         const u32 ok_mode =
-            ((u32 GSTD (*)(void*, u32, void*, void*))vmethod(devex, 132))
+            ((u32 GSTD (*)(void*, u32, void*, void*))vmethod(devex, 133))
                     (devex, 0, modeex, &rot) == 0 &&
             modeex[0] == 1920u && modeex[1] == 1080u && rot == 0;
         if (ok_state && ok_reset && ok_present && ok_mode) bits |= 0x400u;

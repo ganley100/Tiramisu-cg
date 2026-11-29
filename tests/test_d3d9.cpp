@@ -290,7 +290,7 @@ int main(int argc, char** argv) {
   CHECK(ret & 0x100u, "index buffer + indexed draw OK");
   CHECK(ret & 0x200u, "GetDeviceCaps sane");
   CHECK(ret & 0x400u, "D3D9Ex: CreateDeviceEx + ResetEx + PresentEx + "
-                      "CheckDeviceState + GetDisplayModeEx OK");
+                      "Set/GetMaximumFrameLatency + CheckDeviceState + GetDisplayModeEx OK");
   CHECK(ret & 0x800u, "render target: create + set/get + backbuffer restore");
   CHECK(ret & 0x1000u, "shaders + vertex declaration (XNA SpriteBatch path)");
   CHECK(ret & 0x2000u, "sampler state + scissor rect round-trip");

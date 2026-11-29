@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Generate src/trt/x86_com_d3d9.inc from the Windows SDK's d3d9.h.
+
+32-bit guests call COM methods through vtables in guest memory. Each method
+needs a per-argument recipe that says how a 32-bit stack slot becomes a 64-bit
+host argument (see src/trt/x86_com.cpp). Hand-writing 400+ recipes invites the
+slot-order mistakes the 64-bit bridge already made once, so they come straight
+from the SDK header:
+
+    tools/gen-x86-com.py [path/to/d3d9.h] > src/trt/x86_com_d3d9.inc
+
+Argument codes (one per parameter after `this`):
+  i  32-bit value (UINT/DWORD/BOOL/INT/enum/D3DCOLOR/HWND/HDC)
+  p  pointer to data with the same layout on x86 and x64
+  c  COM interface pointer in (guest proxy -> host object)
+  o? COM interface pointer out; ? is the interface code below
+  q  void** out for a REFIID (QueryInterface, GetContainer)
+  n  HANDLE* pSharedHandle (no shared handles on console: passed as NULL)
+  P  D3DPRESENT_PARAMETERS* (HWND field differs: converted both ways)
+  K  D3DDEVICE_CREATION_PARAMETERS* out (HWND field differs)
+  L  D3DLOCKED_RECT* out (pBits shadowed into guest memory)
+  X  D3DLOCKED_BOX* out (pBits shadowed into guest memory)
+  B  void** lock data out (buffer Lock, shadowed into guest memory)
+  H  HDC* out (host handle narrowed)
+  R  IDirect3DResource9** array in (converted element by element)
+  f  float
+Return codes: h (HRESULT / 32-bit), f (float, x87 ST0), v (void).
+"""
+import re
+import sys
+
+IFACES = [
+    # (SDK name, code)
+    ("IDirect3D9", "9"),
+    ("IDirect3D9Ex", "E"),
+    ("IDirect3DDevice9", "D"),
+    ("IDirect3DDevice9Ex", "F"),
+    ("IDirect3DStateBlock9", "k"),
+    ("IDirect3DSwapChain9", "W"),
+    ("IDirect3DSwapChain9Ex", "w"),
+    ("IDirect3DVertexDeclaration9", "d"),
+    ("IDirect3DVertexShader9", "v"),
+    ("IDirect3DPixelShader9", "x"),
+    ("IDirect3DBaseTexture9", "A"),
+    ("IDirect3DTexture9", "T"),
+    ("IDirect3DVolumeTexture9", "V"),
+    ("IDirect3DCubeTexture9", "C"),
+    ("IDirect3DVertexBuffer9", "B"),
+    ("IDirect3DIndexBuffer9", "I"),
+    ("IDirect3DSurface9", "S"),
+    ("IDirect3DVolume9", "U"),
+    ("IDirect3DQuery9", "Q"),
+]
+CODE = dict(IFACES)
+CODE["IDirect3DResource9"] = "A"  # dynamic: resolved from GetType()
+
+
+def arg_code(decl: str) -> str:
+    d = " ".join(decl.replace("CONST ", "").replace("const ", "").split())
+    if d in ("THIS", "", "void"):
+        return ""
+    t = d.replace(" *", "*").replace("* ", "*")
+    stars = t.count("*")
+    base = re.sub(r"\*.*$", "", t).strip().split(" ")[0] if stars else t.split(" ")[0]
+    if base in ("REFIID", "REFGUID", "REFCLSID"):
+        return "p"
+    if stars == 0:
+        if base in ("float", "FLOAT"):
+            return "f"
+        return "i"
+    if base == "D3DPRESENT_PARAMETERS":
+        return "P"
+    if base == "D3DDEVICE_CREATION_PARAMETERS":
+        return "K"
+    if base == "D3DLOCKED_RECT":
+        return "L"
+    if base == "D3DLOCKED_BOX":
+        return "X"
+    if base == "HANDLE":
+        return "n"
+    if base == "HDC":
+        return "H"
+    if base == "IDirect3DResource9" and stars == 2:
+        return "R"
+    if base in CODE:
+        return ("o" + CODE[base]) if stars == 2 else "c"
+    if base == "void" and stars == 2:
+        return "?"  # decided per method below: q (REFIID) or B (Lock)
+    return "p"
+
+
+def ret_code(r: str) -> str:
+    r = r.strip()
+    if r in ("float", "FLOAT"):
+        return "f"
+    if r == "void":
+        return "v"
+    return "h"
+
+
+def parse(text: str):
+    out = {}
+    for m in re.finditer(r"DECLARE_INTERFACE_\((\w+),\s*\w+\)\s*\{(.*?)\n\};", text, re.S):
+        name, body = m.group(1), m.group(2)
+        if name not in CODE or name == "IDirect3DResource9":
+            continue
+        body = body.split("#ifdef D3D_DEBUG_INFO")[0]
+        methods = []
+        for mm in re.finditer(r"STDMETHOD(?:_\(([^,]+),\s*(\w+)\)|\((\w+)\))\s*\(([^)]*)\)\s*PURE;", body):
+            ret = mm.group(1) or "HRESULT"
+            mname = mm.group(2) or mm.group(3)
+            params = [p.strip() for p in mm.group(4).replace("THIS_", "").split(",")]
+            codes = [arg_code(p) for p in params]
+            codes = [c for c in codes if c != ""]
+            has_iid = any("REFIID" in p for p in params)
+            codes = [("q" if has_iid else "B") if c == "?" else c for c in codes]
+            methods.append((mname, ret_code(ret), "".join(codes)))
+        out[name] = methods
+    return out
+
+
+def guids(text: str):
+    g = {}
+    for m in re.finditer(r"DEFINE_GUID\(IID_(\w+),\s*([^)]*)\);", text):
+        vals = [int(v.strip().rstrip("L").rstrip("l"), 16) for v in m.group(2).split(",")]
+        g[m.group(1)] = vals
+    return g
+
+
+def main():
+    path = sys.argv[1] if len(sys.argv) > 1 else \
+        "/root/.cache/uwp-crossbuild/xwin/sdk/include/shared/d3d9.h"
+    text = open(path, encoding="latin-1").read()
+    ifs = parse(text)
+    ids = guids(text)
+    w = sys.stdout.write
+    w("// GENERATED by tools/gen-x86-com.py from the Windows SDK d3d9.h - do not edit.\n")
+    w("// Per-method argument recipes for the 32-bit COM bridge (x86_com.cpp).\n")
+    for name, code in IFACES:
+        ms = ifs.get(name)
+        if not ms:
+            sys.exit(f"gen-x86-com: {name} not found in {path}")
+        w(f"\n// {name}: {len(ms)} slots\n")
+        w(f"static const x86_com_method k_{name}[] = {{\n")
+        for i, (mn, rc, ac) in enumerate(ms):
+            w(f'    {{"{mn}", \'{rc}\', "{ac}"}},  // {i}\n')
+        w("};\n")
+    w("\nstatic const x86_com_iface k_x86_com_ifaces[] = {\n")
+    for name, code in IFACES:
+        g = ids.get(name)
+        gs = "{0x%08X, 0x%04X, 0x%04X, {%s}}" % (g[0], g[1], g[2], ", ".join("0x%02X" % b for b in g[3:])) \
+            if g else "{0, 0, 0, {0}}"
+        w(f'    {{"{name}", \'{code}\', k_{name}, (int)(sizeof(k_{name}) / sizeof(k_{name}[0])), {gs}}},\n')
+    w("};\n")
+
+
+if __name__ == "__main__":
+    main()

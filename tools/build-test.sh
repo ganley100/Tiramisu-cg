@@ -130,6 +130,13 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
 clang++ -std=c++20 -O2 -Wall -no-pie \
   tests/test_x86_exec.cpp "$out/libtrt.a" -lpthread \
   -o "$out/test_x86_exec"
+
+# --- 3d. 32-bit COM bridge: a 32-bit guest drives D3D9 through guest vtables
+#         (proxies, x86 struct layouts, lock shadows written back on unlock) ---
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_x86_com.cpp "$out/libtrt.a" -lpthread \
+  -o "$out/test_x86_com"
+"$out/test_x86_com"
 "$out/test_x86_exec"
 
 # --- 4. input bridge test (user32 surface the guests consume) ---
