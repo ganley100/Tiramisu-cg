@@ -36,6 +36,12 @@ bool cover_art_get_hero_bgra(const std::string& game_name,
                              std::vector<uint8_t>* out_bgra, unsigned* out_w,
                              unsigned* out_h, uint64_t* out_version);
 
+// 460x215 Steam header (Library grid, 2016 Steam style): Steam's header.jpg,
+// a SteamGridDB 460x215 / 920x430 grid, or header.jpg/.png in the game folder.
+bool cover_art_get_header_bgra(const std::string& game_name,
+                               std::vector<uint8_t>* out_bgra, unsigned* out_w,
+                               unsigned* out_h, uint64_t* out_version);
+
 // Square Library tile (SteamGridDB 1024x1024 / 512x512, or a square.jpg/.png
 // in the game folder). No fallback here: the UI crops the poster when absent.
 bool cover_art_get_square_bgra(const std::string& game_name,

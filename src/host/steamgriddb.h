@@ -114,6 +114,14 @@ inline std::string sgdb_art_url(const char* kind, uint32_t sgdb_id, uint32_t ste
   return u;
 }
 
+// Wide header grids (2016 Steam library): 920x430 preferred, 460x215 accepted.
+inline std::string sgdb_header_url(uint32_t sgdb_id, uint32_t steam_appid) {
+  return std::string(kSgdbApi) + "grids" +
+         (steam_appid ? "/steam/" + std::to_string(steam_appid)
+                      : "/game/" + std::to_string(sgdb_id)) +
+         "?dimensions=920x430,460x215";
+}
+
 // Square grids (Library tiles): 1024x1024 preferred, 512x512 accepted.
 inline std::string sgdb_square_url(uint32_t sgdb_id, uint32_t steam_appid) {
   return std::string(kSgdbApi) + "grids" +

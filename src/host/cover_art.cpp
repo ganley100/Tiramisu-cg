@@ -55,6 +55,8 @@ std::unordered_map<std::string, cover_entry> g_cache;
 std::unordered_map<std::string, cover_entry> g_hero_cache;
 // Square tiles for the Library grid (SteamGridDB 1024x1024 / 512x512).
 std::unordered_map<std::string, cover_entry> g_square_cache;
+// 460x215 Steam header (the 2016 Steam library grid art)
+std::unordered_map<std::string, cover_entry> g_header_cache;
 std::set<std::string> g_queued;
 std::deque<fetch_job> g_jobs;
 std::atomic<bool> g_worker_started{false};
@@ -257,6 +259,20 @@ void store_decoded_square(const std::string& game_name, const uint8_t* raw,
   if (!disk_path.empty()) e.disk_path = disk_path;
 }
 
+void store_decoded_header(const std::string& game_name, const uint8_t* raw,
+                          size_t raw_len, const std::string& disk_path) {
+  std::vector<uint8_t> bgra;
+  unsigned w = 0, h = 0;
+  if (!decode_to_bgra(raw, raw_len, &bgra, &w, &h)) return;
+  std::lock_guard<std::mutex> lk(g_mu);
+  auto& e = g_header_cache[lower_key(game_name)];
+  e.bgra = std::move(bgra);
+  e.w = w;
+  e.h = h;
+  e.version++;
+  if (!disk_path.empty()) e.disk_path = disk_path;
+}
+
 // ---- SteamGridDB (steamgriddb.h) ----
 // GET with the user's API key; text body on HTTP 200.
 bool sgdb_get_text(const std::string& url, const std::string& key, std::string* out) {
@@ -386,6 +402,34 @@ bool try_load_legacy_cover(const std::string& game_name,
   return false;
 }
 
+// A game-shipped header.jpg/.png, then the cached Steam / SteamGridDB header
+// (<key>_header.jpg/.png).
+bool try_load_local_header(const std::string& game_name, const std::string& game_dir) {
+  std::string covers_dir;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    covers_dir = g_covers_dir;
+  }
+  const std::string sk = sanitize_key(game_name);
+  std::vector<std::string> candidates;
+  if (!game_dir.empty()) {
+    candidates.push_back(game_dir + "\\header.jpg");
+    candidates.push_back(game_dir + "\\header.png");
+  }
+  if (!covers_dir.empty()) {
+    candidates.push_back(covers_dir + "\\" + sk + "_header.jpg");
+    candidates.push_back(covers_dir + "\\" + sk + "_header.png");
+  }
+  for (const auto& p : candidates) {
+    std::vector<uint8_t> bytes;
+    if (read_file_bytes(p, &bytes)) {
+      store_decoded_header(game_name, bytes.data(), bytes.size(), p);
+      return true;
+    }
+  }
+  return false;
+}
+
 // A user's square.jpg/.png in the game folder, then the cached SteamGridDB
 // square (<key>_square.png/.jpg).
 bool try_load_local_square(const std::string& game_name, const std::string& game_dir) {
@@ -463,7 +507,8 @@ void cover_worker_loop() {
     // Square tiles only come from SteamGridDB, so without a key they are
     // not worth a network round.
     const bool want_square = !have_square && !settings_get().steamgriddb_api_key.empty();
-    if (have_cover && have_hero && !want_square) continue;
+    const bool want_header = !try_load_local_header(job.game_name, job.game_dir);
+    if (have_cover && have_hero && !want_square && !want_header) continue;
 
     // Resolve Steam AppID (ignore 0 and Spacewar 480 placeholder)
     uint32_t resolved_id = (job.appid > 0 && job.appid != 480) ? job.appid : 0;
@@ -708,6 +753,47 @@ void cover_worker_loop() {
       }
     }
 
+    // 1c) 460x215 Steam header (Library grid): Steam's header.jpg, then a
+    //     SteamGridDB 460x215 / 920x430 grid.
+    if (want_header) {
+      std::vector<uint8_t> hb;
+      if (resolved_id > 0) {
+        const std::string id_s = std::to_string(resolved_id);
+        for (const std::string& u :
+             {"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/" + id_s +
+                  "/header.jpg",
+              "https://cdn.akamai.steamstatic.com/steam/apps/" + id_s + "/header.jpg"}) {
+          if (http_get_bytes(u, &hb)) break;
+          hb.clear();
+        }
+      }
+      if (hb.empty() && !sgdb_key.empty()) {
+        const uint32_t gid = resolved_id ? 0 : sgdb_game();
+        if (resolved_id || gid) {
+          const std::string u = sgdb_first_url(sgdb_header_url(gid, resolved_id), sgdb_key);
+          if (u.empty() || !http_get_bytes(u, &hb)) hb.clear();
+        }
+      }
+      if (!hb.empty()) {
+        const bool png = hb.size() > 4 && hb[0] == 0x89 && hb[1] == 'P';
+        std::string save_path;
+        {
+          std::lock_guard<std::mutex> lk(g_mu);
+          if (!g_covers_dir.empty())
+            save_path = g_covers_dir + "\\" + sanitize_key(job.game_name) +
+                        (png ? "_header.png" : "_header.jpg");
+        }
+        if (!save_path.empty()) {
+          if (FILE* f = fopen(save_path.c_str(), "wb")) {
+            fwrite(hb.data(), 1, hb.size(), f);
+            fclose(f);
+          }
+        }
+        store_decoded_header(job.game_name, hb.data(), hb.size(), save_path);
+        log_line(("cover_art: 460x215 header for " + job.game_name).c_str());
+      }
+    }
+
     // 2) Ultra-HD Hero Banner art (1920x620 library_hero.jpg -> SteamGridDB
     //    hero -> 1920x1080 screenshot -> page_bg_raw)
     if (!have_hero && (resolved_id > 0 || !sgdb_key.empty())) {
@@ -776,6 +862,7 @@ void cover_art_reset_queue() {
   g_cache.clear();
   g_hero_cache.clear();
   g_square_cache.clear();
+  g_header_cache.clear();
 }
 
 void cover_art_init(const std::string& state_dir) {
@@ -796,8 +883,10 @@ void cover_art_request(const std::string& game_name,
     auto sit = g_square_cache.find(key);
     const bool square_done = (sit != g_square_cache.end() && !sit->second.bgra.empty()) ||
                              settings_get().steamgriddb_api_key.empty();
+    auto hdr = g_header_cache.find(key);
+    const bool header_done = hdr != g_header_cache.end() && !hdr->second.bgra.empty();
     if (it != g_cache.end() && !it->second.bgra.empty() &&
-        hit != g_hero_cache.end() && !hit->second.bgra.empty() && square_done)
+        hit != g_hero_cache.end() && !hit->second.bgra.empty() && square_done && header_done)
       return;
     if (g_queued.count(key)) return;
     g_queued.insert(key);
@@ -807,7 +896,8 @@ void cover_art_request(const std::string& game_name,
   const bool local_hero = try_load_local_hero(game_name, game_dir);
   const bool local_square = try_load_local_square(game_name, game_dir) ||
                             settings_get().steamgriddb_api_key.empty();
-  if (local_cov && local_hero && local_square) return;
+  const bool local_header = try_load_local_header(game_name, game_dir);
+  if (local_cov && local_hero && local_square && local_header) return;
 
   {
     std::lock_guard<std::mutex> lk(g_mu);
@@ -881,6 +971,19 @@ bool cover_art_get_hero_bgra(const std::string& game_name,
   }
   auto it = g_cache.find(key);
   if (it == g_cache.end() || it->second.bgra.empty()) return false;
+  if (out_version) *out_version = it->second.version;
+  if (out_w) *out_w = it->second.w;
+  if (out_h) *out_h = it->second.h;
+  if (out_bgra) *out_bgra = it->second.bgra;
+  return true;
+}
+
+bool cover_art_get_header_bgra(const std::string& game_name,
+                               std::vector<uint8_t>* out_bgra, unsigned* out_w,
+                               unsigned* out_h, uint64_t* out_version) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  auto it = g_header_cache.find(lower_key(game_name));
+  if (it == g_header_cache.end() || it->second.bgra.empty()) return false;
   if (out_version) *out_version = it->second.version;
   if (out_w) *out_w = it->second.w;
   if (out_h) *out_h = it->second.h;

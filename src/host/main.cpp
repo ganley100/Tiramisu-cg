@@ -4105,15 +4105,16 @@ struct tiramisu_host
             } else if (!want_back) b_btn = false;
             x_btn = want_x;
           } else {
-            // Library screen: PS4-style row (L/R ±1 within the collection), A Play, X Exe, Y Rescan, Del Uninstall, B Home
+            // Library screen: 2016 Steam grid (L/R ±1, U/D ±1 row), A Play, X Exe, Y Rescan, Del Uninstall, B Home
             const int lib_cols = longan::ui_library_columns();
             // moves stay inside the active collection (ALL / PC / PS3 ...)
             if (!g_games.empty()) {
               g_selected = longan::ui_library_move(g_selected, 0);
               if (step_lt) g_selected = longan::ui_library_move(g_selected, -1);
               if (step_rt) g_selected = longan::ui_library_move(g_selected, +1);
-              // PS4-style row: only Left / Right move (Up / Down have no rows)
-              (void)lib_cols;
+              // 2016 Steam grid: Up / Down move a whole row
+              if (step_up) g_selected = longan::ui_library_move(g_selected, -lib_cols);
+              if (step_dn) g_selected = longan::ui_library_move(g_selected, +lib_cols);
             }
             static bool del_k_was = false;
             const bool want_del = !km_lock && launcher_key(0x2E /*VK_DELETE*/);

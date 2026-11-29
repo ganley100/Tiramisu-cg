@@ -82,6 +82,7 @@ struct gpu_cover {
 std::unordered_map<std::string, gpu_cover> g_cover_bmps;
 std::unordered_map<std::string, gpu_cover> g_hero_bmps;
 std::unordered_map<std::string, gpu_cover> g_square_bmps;  // Library square tiles
+std::unordered_map<std::string, gpu_cover> g_header_bmps;  // 460x215 Steam headers
 ID2D1Bitmap* g_boot_bmp = nullptr;
 uint64_t g_boot_frame_ver = 0;
 
@@ -692,6 +693,35 @@ ID2D1Bitmap* get_square_bitmap(const std::string& key_utf8) {
   return nullptr;
 }
 
+// 460x215 Steam header art (nullptr when the game has none yet).
+ID2D1Bitmap* get_header_bitmap(const std::string& key_utf8) {
+  if (key_utf8.empty() || !g_ctx) return nullptr;
+  std::vector<uint8_t> bgra;
+  unsigned w = 0, h = 0;
+  uint64_t ver = 0;
+  auto it = g_header_bmps.find(key_utf8);
+  if (!cover_art_get_header_bgra(key_utf8, nullptr, &w, &h, &ver))
+    return (it != g_header_bmps.end()) ? it->second.bmp : nullptr;
+  if (it != g_header_bmps.end() && it->second.bmp && it->second.version == ver &&
+      it->second.w == w && it->second.h == h)
+    return it->second.bmp;
+  if (!cover_art_get_header_bgra(key_utf8, &bgra, &w, &h, &ver) || w == 0 || h == 0)
+    return nullptr;
+  D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+      D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+  ID2D1Bitmap* bmp = nullptr;
+  if (SUCCEEDED(g_ctx->CreateBitmap(D2D1::SizeU(w, h), bgra.data(), w * 4, props, &bmp))) {
+    auto& entry = g_header_bmps[key_utf8];
+    if (entry.bmp) entry.bmp->Release();
+    entry.bmp = bmp;
+    entry.version = ver;
+    entry.w = w;
+    entry.h = h;
+    return bmp;
+  }
+  return nullptr;
+}
+
 ID2D1Bitmap* get_hero_bitmap(const std::string& key_utf8) {
   if (key_utf8.empty() || !g_ctx) return nullptr;
   std::vector<uint8_t> bgra;
@@ -1043,6 +1073,7 @@ void draw_controller_footer(const std::vector<std::pair<wchar_t, const wchar_t*>
 struct home_layout {
   float x0, row_y, big, tile_sm, gap;  // big / tile_sm: tile WIDTHS
   float aspect = 1.0f;                 // tile height / width: 1 square, 1.5 poster
+  bool steam = false;                  // 2016 Steam look: green PLAY, square buttons
   float title_y, meta_y;
   float btn_y, btn_h;
   float info_y;
@@ -1152,7 +1183,138 @@ void draw_home_backdrop() {
 // The PS4-style row (tiles, title, details, buttons) for the games in
 // `view` (indices into g_games). Home passes every game; the Library passes
 // the active collection.
+// ---- 2016 Steam library (Library tab): 6-column grid of 460x215 headers ----
+struct steam_grid {
+  float x0, y0, tile_w, tile_h, gap;
+  int cols, rows_vis, top_row;
+};
+int g_lib_grid_top = 0;  // first visible grid row (kept across frames)
+inline steam_grid steam_grid_get(int sel_pos) {
+  steam_grid g{};
+  g.cols = 6;
+  g.gap = sx(10.0f);
+  g.x0 = sx(44.0f);
+  g.y0 = sy(162.0f);
+  g.tile_w = (g_w - 2.0f * g.x0 - (float)(g.cols - 1) * g.gap) / (float)g.cols;
+  g.tile_h = g.tile_w * 215.0f / 460.0f;
+  const float bottom = sy(560.0f);  // the game strip starts here
+  g.rows_vis = std::max(1, (int)((bottom - g.y0 + g.gap) / (g.tile_h + g.gap)));
+  const int sel_row = sel_pos / g.cols;
+  int top = g_lib_grid_top;
+  if (sel_row < top) top = sel_row;
+  if (sel_row >= top + g.rows_vis) top = sel_row - g.rows_vis + 1;
+  g.top_row = std::max(0, top);
+  return g;
+}
+// The game strip under the grid (title, PLAY + actions, details).
+inline home_layout steam_strip_layout() {
+  home_layout l{};
+  l.x0 = sx(44.0f);
+  l.title_y = sy(572.0f);
+  l.meta_y = sy(618.0f);
+  l.btn_y = sy(656.0f);
+  l.btn_h = sy(46.0f);
+  l.info_y = sy(708.0f);
+  l.steam = true;
+  return l;
+}
+// Steam 2016 palette
+ID2D1SolidColorBrush* steam_brush(int which) {
+  static ID2D1SolidColorBrush* b[8] = {};
+  static const uint32_t rgb[8] = {0x1b2838, 0x2a475e, 0x66c0f4, 0xc7d5e0,
+                                  0x5c7e10, 0xa4d007, 0x171a21, 0x8f98a0};
+  if (which < 0 || which > 7 || !g_ctx) return g_br_white;
+  if (!b[which]) {
+    const uint32_t c = rgb[which];
+    g_ctx->CreateSolidColorBrush(D2D1::ColorF(((c >> 16) & 255) / 255.0f,
+                                              ((c >> 8) & 255) / 255.0f, (c & 255) / 255.0f, 1.0f),
+                                 &b[which]);
+  }
+  return b[which] ? b[which] : g_br_white;
+}
+enum { kSteamBg = 0, kSteamPanel, kSteamBlue, kSteamText, kSteamGreenDark, kSteamGreen,
+       kSteamTop, kSteamGrey };
+
+void draw_steam_grid(const std::vector<int>& view) {
+  int sel_pos = 0;
+  for (int p = 0; p < (int)view.size(); ++p)
+    if (view[p] == g_selected) sel_pos = p;
+  const steam_grid G = steam_grid_get(sel_pos);
+  g_lib_grid_top = G.top_row;
+  g_lib_cols = G.cols;
+  const int first = G.top_row * G.cols;
+  const int last = std::min((int)view.size(), first + G.rows_vis * G.cols);
+  for (int pass = 0; pass < 2; ++pass) {  // selected tile last, on top
+    for (int pos = first; pos < last; ++pos) {
+      const bool is_sel = pos == sel_pos;
+      if ((pass == 1) != is_sel) continue;
+      const int i = view[pos];
+      const int r = pos / G.cols - G.top_row, c = pos % G.cols;
+      float x = G.x0 + (float)c * (G.tile_w + G.gap);
+      float y = G.y0 + (float)r * (G.tile_h + G.gap);
+      float w = G.tile_w, h = G.tile_h;
+      if (is_sel) {  // Steam's hover lift
+        x -= sx(4.0f); y -= sy(4.0f); w += sx(8.0f); h += sy(8.0f);
+      }
+      const std::string& key = g_games[i].key_utf8;
+      ID2D1Bitmap* hdr = get_header_bitmap(key);
+      ID2D1Bitmap* hero = hdr ? nullptr : get_hero_bitmap(key);
+      ID2D1Bitmap* cov = (hdr || hero) ? nullptr : get_cover_bitmap(key);
+      const float rad = sc(2.0f);
+      if (hdr) draw_clipped_cover(hdr, x, y, w, h, rad, 1.0f, false);
+      else if (hero) draw_clipped_cover(hero, x, y, w, h, rad, 1.0f, false);
+      else if (cov) draw_clipped_cover(cov, x, y, w, h, rad, 1.0f, false, true);
+      else {
+        fill_rrect(x, y, w, h, rad, steam_brush(kSteamPanel));
+        text_out_line(g_f_body, x + sx(8.0f), y, w - sx(16.0f), h, g_games[i].name.c_str(),
+                      steam_brush(kSteamText), DWRITE_TEXT_ALIGNMENT_CENTER,
+                      DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+      }
+      // version tag (Beta / Legacy / GFWL) top-left, platform / USB bottom-right
+      if (!g_games[i].version_tag.empty()) {
+        const float vw = std::min(w - sx(12.0f),
+            sx(14.0f) + sx(9.0f) * (float)std::min<size_t>(g_games[i].version_tag.size(), 18));
+        fill_rrect(x + sx(6.0f), y + sy(6.0f), vw, sy(20.0f), sy(2.0f), steam_brush(kSteamTop));
+        text_out_line(g_f_btn, x + sx(6.0f), y + sy(6.0f), vw, sy(20.0f),
+                      g_games[i].version_tag.c_str(), steam_brush(kSteamBlue),
+                      DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+      }
+      float bx = x + w - sx(50.0f);
+      auto badge = [&](const wchar_t* txt) {
+        fill_rrect(bx, y + h - sy(26.0f), sx(44.0f), sy(20.0f), sy(2.0f), steam_brush(kSteamTop));
+        text_out_line(g_f_btn, bx, y + h - sy(26.0f), sx(44.0f), sy(20.0f), txt,
+                      steam_brush(kSteamBlue), DWRITE_TEXT_ALIGNMENT_CENTER,
+                      DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        bx -= sx(50.0f);
+      };
+      if (g_games[i].platform != kPlatformPC) badge(platform_label(g_games[i].platform));
+      if (g_games[i].is_external) badge(L"USB");
+      if (is_sel) {
+        stroke_rrect(x - sc(2.0f), y - sc(2.0f), w + sc(4.0f), h + sc(4.0f), rad + sc(2.0f),
+                     steam_brush(kSteamBlue), sc(3.0f));
+      } else if (ptr_in(x, y, w, h)) {
+        stroke_rrect(x, y, w, h, rad, steam_brush(kSteamText), sc(1.2f));
+      }
+    }
+  }
+  // scroll hint: rows above / below
+  const int rows_total = ((int)view.size() + G.cols - 1) / G.cols;
+  if (rows_total > G.rows_vis) {
+    wchar_t sb[48];
+    swprintf(sb, 48, L"%d / %d", sel_pos / G.cols + 1, rows_total);
+    text_out_line(g_f_small, g_w - sx(144.0f), G.y0 - sy(28.0f), sx(100.0f), sy(22.0f), sb,
+                  steam_brush(kSteamGrey), DWRITE_TEXT_ALIGNMENT_TRAILING,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  }
+}
+
+void draw_game_row(const home_layout& H, const std::vector<int>& view, bool library_tab,
+                   bool draw_tiles);
 void draw_game_row(const home_layout& H, const std::vector<int>& view, bool library_tab) {
+  draw_game_row(H, view, library_tab, true);
+}
+void draw_game_row(const home_layout& H, const std::vector<int>& view, bool library_tab,
+                   bool draw_tiles) {
   int sel_pos = 0;
   for (int p = 0; p < (int)view.size(); ++p)
     if (view[p] == g_selected) sel_pos = p;
@@ -1160,7 +1322,7 @@ void draw_game_row(const home_layout& H, const std::vector<int>& view, bool libr
 
   // ---- tile row ----
   const float anim_clk = std::min(g_intro_t, g_tab_t);
-  for (int pass = 0; pass < 2; ++pass) {  // selected tile last, on top
+  for (int pass = 0; pass < (draw_tiles ? 2 : 0); ++pass) {  // selected tile last, on top
     for (int pos = sel_pos; pos < (int)view.size(); ++pos) {
       const int i = view[pos];
       const bool is_sel = (pos == sel_pos);
@@ -1294,7 +1456,18 @@ void draw_game_row(const home_layout& H, const std::vector<int>& view, bool libr
         }
         break;
     }
-    if (primary) {
+    if (H.steam) {
+      // 2016 Steam: green PLAY, flat blue-grey buttons, small radius
+      if (primary) {
+        fill_rrect(x, y, w, h, sc(2.0f), steam_brush(ptr_in(x, y, w, h) ? kSteamGreen : kSteamGreenDark));
+        text_br = g_br_white;
+        if (label == L"▶  Play") label = L"▶  PLAY";
+      } else {
+        fill_rrect(x, y, w, h, sc(2.0f), steam_brush(kSteamPanel));
+        if (ptr_in(x, y, w, h)) stroke_rrect(x, y, w, h, sc(2.0f), steam_brush(kSteamBlue), sc(1.1f));
+        if (text_br == g_br_white || text_br == g_br_accent) text_br = steam_brush(kSteamBlue);
+      }
+    } else if (primary) {
       draw_champagne_pill(x, y, w, h);
     } else {
       fill_rrect(x, y, w, h, h * 0.5f, g_br_glass2);
@@ -1524,7 +1697,10 @@ void draw_library_screen() {
                   L"Use LAN Transfer, a USB drive, or Steam to add one.", g_br_dim,
                   DWRITE_TEXT_ALIGNMENT_CENTER);
   } else {
-    draw_game_row(library_layout_get(), view, true);
+    draw_steam_grid(view);
+    // separator + game strip (2016 Steam game page bar)
+    fill_rrect(sx(44.0f), sy(556.0f), g_w - sx(88.0f), sy(1.5f), 0.0f, steam_brush(kSteamPanel));
+    draw_game_row(steam_strip_layout(), view, true, false);
   }
   draw_controller_footer({{L'A', L"Play"},
                           {L'X', L"Switch Exe"},
@@ -1538,7 +1714,27 @@ void draw_library_screen() {
 void draw_library_backdrop() {
   // Same full-screen art as Home (PS4 style); not behind the USB list.
   if (g_lib_filter != 0) return;
-  draw_home_backdrop();
+  // 2016 Steam: dark blue body with a lighter band behind the top
+  static ID2D1LinearGradientBrush* grad = nullptr;
+  if (!grad && g_ctx) {
+    D2D1_GRADIENT_STOP stops[3] = {
+        {0.0f, D2D1::ColorF(0x2a / 255.0f, 0x47 / 255.0f, 0x5e / 255.0f, 1.0f)},
+        {0.35f, D2D1::ColorF(0x1b / 255.0f, 0x28 / 255.0f, 0x38 / 255.0f, 1.0f)},
+        {1.0f, D2D1::ColorF(0x17 / 255.0f, 0x1a / 255.0f, 0x21 / 255.0f, 1.0f)}};
+    ID2D1GradientStopCollection* coll = nullptr;
+    if (SUCCEEDED(g_ctx->CreateGradientStopCollection(stops, 3, &coll))) {
+      g_ctx->CreateLinearGradientBrush(
+          D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, 1080)),
+          coll, &grad);
+      coll->Release();
+    }
+  }
+  if (grad) {
+    grad->SetEndPoint(D2D1::Point2F(0, g_h));
+    g_ctx->FillRectangle(D2D1::RectF(0, 0, g_w, g_h), grad);
+  } else {
+    g_ctx->FillRectangle(D2D1::RectF(0, 0, g_w, g_h), steam_brush(kSteamBg));
+  }
 }
 
 // ============================================================================
@@ -2859,10 +3055,25 @@ ui_click ui_hit_test(int x, int y) {
       return {ui_click_type::none, 0};
     }
 
-    // games collection: the PS4-style row (draw_library_screen)
+    // games collection: the 2016 Steam grid + game strip (draw_library_screen)
     const std::vector<int> view = lib_view();
     if (!view.empty()) {
-      const ui_click c = row_hit(library_layout_get(), view, true);
+      int sel_pos = 0;
+      for (int p = 0; p < (int)view.size(); ++p)
+        if (view[p] == g_selected) sel_pos = p;
+      const steam_grid G = steam_grid_get(sel_pos);
+      const int first = G.top_row * G.cols;
+      const int last = std::min((int)view.size(), first + G.rows_vis * G.cols);
+      for (int pos = first; pos < last; ++pos) {
+        const int r = pos / G.cols - G.top_row, c = pos % G.cols;
+        const float x = G.x0 + (float)c * (G.tile_w + G.gap);
+        const float y = G.y0 + (float)r * (G.tile_h + G.gap);
+        if (hits(x, y, G.tile_w, G.tile_h))
+          return pos == sel_pos ? ui_click{ui_click_type::play, view[pos]}
+                                : ui_click{ui_click_type::select_game, view[pos]};
+      }
+      // strip buttons: same rectangles as draw_game_row's buttons
+      const ui_click c = row_hit(steam_strip_layout(), view, true);
       if (c.type != ui_click_type::none) return c;
     }
   } else if (g_screen == UI_STEAM) {
