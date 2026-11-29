@@ -79,7 +79,7 @@ UWP_OBJ_DIR="$out/obj" "$CB/scripts/build.sh" --uwp \
   -I third_party/mono/usr/include/mono-2.0 \
   -I third_party/faudio-src/include \
   -I third_party/faudio-src/src \
-  src/host/main.cpp src/host/game_library.cpp src/host/usb_storage.cpp src/host/portal_drop.cpp \
+  src/host/main.cpp src/host/game_library.cpp src/host/usb_storage.cpp src/host/ps3_core.cpp src/host/portal_drop.cpp \
   src/host/host_log.cpp src/host/swapchain.cpp \
   src/host/ui.cpp src/host/webxfer.cpp src/host/audio.cpp src/host/settings.cpp \
   src/host/crash_report.cpp src/host/steam_client.cpp src/host/steam_install.cpp src/host/cover_art.cpp \
@@ -229,6 +229,19 @@ rm -rf "$out/layout/fna"
 mkdir -p "$out/layout/fna"
 cp "$FNA_OUT"/Microsoft.Xna.Framework*.dll "$FNA_OUT/Microsoft.Xna.Framework.dll.config" "$out/layout/fna/"
 echo "FNA XNA assemblies packaged in $out/layout/fna"
+
+# PS3 core (tools/build-rpcs3.sh): RPCS3 as librpcs3core.dll, Mesa Dozen,
+# Microsoft's DXIL DLLs, overlay icons and fonts. Packaged when built; without
+# it PS3 games stay on the shelf and say the core is missing.
+RPCS3_OUT="${RPCS3_OUT:-$HOME/.cache/tiramisu/rpcs3/out}"
+if [[ -f "$RPCS3_OUT/librpcs3core.dll" && -f "$RPCS3_OUT/vulkan_dzn.dll" && -f "$RPCS3_OUT/dxil.dll" ]]; then
+  cp "$RPCS3_OUT"/{librpcs3core.dll,vulkan_dzn.dll,dxil.dll,dxcompiler.dll,DXIL-LICENSE.txt} "$out/layout/"
+  rm -rf "$out/layout/Icons" "$out/layout/fonts"
+  cp -r "$RPCS3_OUT/Icons" "$RPCS3_OUT/fonts" "$out/layout/"
+  echo "PS3 core packaged (RPCS3 via rpcs3-xbox)"
+else
+  echo "PS3 core: not built (tools/build-rpcs3.sh) - PS3 games will say the core is missing"
+fi
 # Tiramisu UWP: map every managed P/Invoke library to the host exe's
 # exports. Programmatic dllmaps (assembly_load_hook) do not apply to all
 # resolution paths on this Mono build; the config file is read at init.

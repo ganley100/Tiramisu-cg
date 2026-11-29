@@ -13,7 +13,7 @@
 #   src/uwp_update_off.cpp             no update check
 # See docs/rpcs3-port.md.
 #
-#   tools/build-rpcs3.sh [step ...]   steps: source llvm ffmpeg core dozen
+#   tools/build-rpcs3.sh [step ...]   steps: source llvm ffmpeg core dozen dxc
 #                                     (default: all, skipping finished ones)
 #
 # Needs: pip install ziglang ninja meson; nasm; llvm-dlltool / llvm-windres /
@@ -32,7 +32,7 @@ OUT="$W/out"
 mkdir -p "$W" "$OUT"
 
 steps=("$@")
-[[ ${#steps[@]} -gt 0 ]] || steps=(source llvm ffmpeg core dozen)
+[[ ${#steps[@]} -gt 0 ]] || steps=(source llvm ffmpeg core dozen dxc)
 
 step_source() {
   if [[ ! -d "$SRC/.git" ]]; then
@@ -82,6 +82,10 @@ step_core() {
     -DUSE_DISCORD_RPC=OFF -DUSE_GAMEMODE=OFF -DUSE_LIBEVDEV=OFF
   ninja -C "$W/build-uwp" rpcs3core
   cp "$W/build-uwp/uwp/librpcs3core.dll" "$OUT/"
+  # runtime files the core reads from the package: overlay icons and fonts
+  rm -rf "$OUT/Icons" "$OUT/fonts"
+  cp -r "$SRC/bin/Icons" "$OUT/Icons"
+  mkdir -p "$OUT/fonts" && cp "$SRC"/uwp/package/fonts/* "$OUT/fonts/"
   echo "rpcs3: built $OUT/librpcs3core.dll"
 }
 
@@ -90,7 +94,21 @@ step_dozen() {
     git clone -q --depth 1 --branch "$MESA_TAG" https://gitlab.freedesktop.org/mesa/mesa.git "$W/mesa-src"
   sh "$SRC/uwp/toolchain/build-mesa-dzn.sh" "$W/mesa-src" "$W/build-dzn"
   cp "$W/build-dzn/src/microsoft/vulkan/vulkan_dzn.dll" "$OUT/"
-  echo "rpcs3: built $OUT/vulkan_dzn.dll (dxil.dll comes from Microsoft's DirectX Shader Compiler release)"
+  echo "rpcs3: built $OUT/vulkan_dzn.dll"
+}
+
+# Microsoft's DXIL signer/compiler that Dozen loads (redistributable; licence
+# shipped as DXIL-LICENSE.txt), from the Microsoft.Direct3D.DXC NuGet package.
+step_dxc() {
+  local ver="${DXC_VERSION:-1.9.2609.5}" d="$W/dxc"
+  mkdir -p "$d"
+  [[ -f "$d/dxc.nupkg" ]] ||
+    curl -sSfL -o "$d/dxc.nupkg" \
+      "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.dxc/$ver/microsoft.direct3d.dxc.$ver.nupkg"
+  rm -rf "$d/x" && 7z x -y -o"$d/x" "$d/dxc.nupkg" > /dev/null
+  cp "$d/x/build/native/bin/x64/dxil.dll" "$d/x/build/native/bin/x64/dxcompiler.dll" "$OUT/"
+  cp "$d/x/LICENSE-MS.txt" "$OUT/DXIL-LICENSE.txt"
+  echo "rpcs3: dxil.dll + dxcompiler.dll $ver"
 }
 
 for s in "${steps[@]}"; do

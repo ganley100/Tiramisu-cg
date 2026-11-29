@@ -22,6 +22,7 @@
 #include "settings.h"
 #include "games_storage.h"
 #include "emulator_cores.h"
+#include "ps3_core.h"
 #include "platforms.h"
 #include "crash_report.h"
 #include "../trt/trt.h"
@@ -716,6 +717,153 @@ void cycle_selected_input(int idx) {
     if (inf) inf << ge.input_mode << "\n";
   }
   longan::ui_toast(u82ws(ge.name + " input -> " + ge.input_mode), 2.5f);
+}
+
+// ---- PS3 session (RPCS3 core, librpcs3core.dll) ----
+// While a PS3 game runs, the core draws nothing itself: each loop pass takes its
+// newest frame and draws it full screen; the core reads the controller directly.
+// View + Menu held ends the game. The user's PS3UPDAT.PUP is installed first.
+struct ps3_session {
+  bool active = false;
+  bool booted = false;          // the core reported booting/running
+  bool firmware_pending = false;
+  bool stop_sent = false;
+  std::wstring title, status, boot_path;
+  std::vector<uint8_t> px;
+  uint32_t w = 0, h = 0;
+  uint64_t serial = 0;
+  bool have_frame = false;
+} g_ps3;
+
+std::string ps3_firmware_marker() { return g_local_state + "\\ps3\\firmware_installed"; }
+
+// The user's PS3UPDAT.PUP: LocalState\ps3, the games folder, or one folder down
+// (where a LAN Transfer upload lands).
+std::string find_ps3_pup() {
+  std::vector<std::string> cands = {g_local_state + "\\ps3\\PS3UPDAT.PUP",
+                                    g_games_dir + "\\PS3UPDAT.PUP"};
+  WIN32_FIND_DATAA fd;
+  HANDLE h = FindFirstFileA((g_games_dir + "\\*").c_str(), &fd);
+  if (h != INVALID_HANDLE_VALUE) {
+    do {
+      if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && fd.cFileName[0] != '.')
+        cands.push_back(g_games_dir + "\\" + fd.cFileName + "\\PS3UPDAT.PUP");
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+  }
+  for (const auto& c : cands)
+    if (GetFileAttributesA(c.c_str()) != INVALID_FILE_ATTRIBUTES) return c;
+  return {};
+}
+
+void ps3_end_session(const std::wstring& toast) {
+  g_ps3 = ps3_session{};
+  longan::ui_release_core_frame();
+  if (!toast.empty()) longan::ui_toast(toast, 4.0f);
+  longan::log_line("ps3: session ended");
+}
+
+// Starts a PS3 game (installs the firmware first when needed). False = not started.
+bool ps3_start_session(const game_entry& g) {
+  if (!longan::ps3_core::available()) return false;
+  g_ps3 = ps3_session{};
+  g_ps3.active = true;
+  g_ps3.title = u82ws(g.name);
+  g_ps3.boot_path = u82ws(g.image.empty() ? g.dir : g.image);
+  CreateDirectoryA((g_local_state + "\\ps3").c_str(), nullptr);
+  if (GetFileAttributesA(ps3_firmware_marker().c_str()) == INVALID_FILE_ATTRIBUTES) {
+    const std::string pup = find_ps3_pup();
+    if (pup.empty()) {
+      ps3_end_session(L"PS3 firmware needed: upload your PS3UPDAT.PUP with LAN Transfer, then press Play again");
+      return true;  // handled: the message says what to do
+    }
+    longan::log_line(("ps3: installing firmware from " + pup).c_str());
+    if (!longan::ps3_core::install_firmware(u82ws(pup))) {
+      ps3_end_session(L"PS3 firmware could not be installed (see RPCS3.log)");
+      return true;
+    }
+    g_ps3.firmware_pending = true;
+    g_ps3.status = L"Installing PS3 firmware…";
+    return true;
+  }
+  g_ps3.status = L"Starting…";
+  if (!longan::ps3_core::boot(g_ps3.boot_path)) {
+    ps3_end_session(L"RPCS3 did not accept this game");
+    return true;
+  }
+  longan::log_line(("ps3: booting " + g.name).c_str());
+  return true;
+}
+
+// One loop pass while a PS3 session is active: firmware progress, core state,
+// the newest frame on screen, and View + Menu to quit.
+void ps3_session_tick() {
+  if (g_ps3.firmware_pending) {
+    uint32_t done = 0, total = 0;
+    const int fs = longan::ps3_core::firmware_status(&done, &total);
+    if (fs == 0) {
+      if (FILE* f = fopen(ps3_firmware_marker().c_str(), "wb")) fclose(f);
+      g_ps3.firmware_pending = false;
+      g_ps3.status = L"Starting…";
+      longan::log_line("ps3: firmware installed");
+      if (!longan::ps3_core::boot(g_ps3.boot_path)) {
+        ps3_end_session(L"RPCS3 did not accept this game");
+        return;
+      }
+    } else if (fs == 1) {
+      ps3_end_session(L"PS3 firmware install failed - is it a real PS3UPDAT.PUP? (see RPCS3.log)");
+      return;
+    } else if (total) {
+      wchar_t b[96];
+      swprintf(b, 96, L"Installing PS3 firmware…  %u%%", (unsigned)(done * 100ull / total));
+      g_ps3.status = b;
+    }
+  } else {
+    switch (longan::ps3_core::current_state()) {
+      case longan::ps3_core::state::booting:
+        g_ps3.booted = true;
+        break;
+      case longan::ps3_core::state::running:
+        g_ps3.booted = true;
+        g_ps3.status = L"";
+        break;
+      case longan::ps3_core::state::failed:
+        ps3_end_session(L"The PS3 game stopped with an error (see RPCS3.log)");
+        return;
+      case longan::ps3_core::state::idle:
+        if (g_ps3.booted || g_ps3.stop_sent) {
+          ps3_end_session(L"");
+          return;
+        }
+        break;
+    }
+  }
+  // View + Menu held: quit the game (RPCS3 reads the rest of the pad itself)
+  XINPUT_STATE xs{};
+  if (XInputGetState(0, &xs) == ERROR_SUCCESS) {
+    const u16 b = xs.Gamepad.wButtons;
+    if ((b & XINPUT_GAMEPAD_BACK) && (b & XINPUT_GAMEPAD_START) && !g_ps3.stop_sent) {
+      g_ps3.stop_sent = true;
+      g_ps3.status = L"Stopping…";
+      longan::ps3_core::stop();
+      longan::log_line("ps3: stop requested (View + Menu)");
+    }
+  }
+  bool fresh = false;
+  if (!g_ps3.firmware_pending) {
+    uint32_t w = 0, h = 0;
+    if (longan::ps3_core::frame(&g_ps3.px, &w, &h, &g_ps3.serial)) {
+      g_ps3.w = w;
+      g_ps3.h = h;
+      g_ps3.have_frame = true;
+      fresh = true;
+    }
+  }
+  longan::swapchain_restore_d3d11();
+  longan::swapchain_restore_launcher_format();
+  longan::ui_render_core_frame(g_ps3.have_frame ? g_ps3.px.data() : nullptr, g_ps3.w, g_ps3.h,
+                               fresh, g_ps3.title, g_ps3.status);
+  longan::swapchain_present();
 }
 
 // "We found your game": games that appear on a USB drive or a readable disc
@@ -2834,6 +2982,7 @@ struct tiramisu_host
   }
 
   void launcher_click() {
+    if (g_ps3.active) return;  // a PS3 game is on screen: no launcher clicks
     if (longan::boot_anim_is_active()) {
       longan::boot_anim_skip();
       return;
@@ -3584,7 +3733,7 @@ struct tiramisu_host
         const bool want_lb = (b & XINPUT_GAMEPAD_LEFT_SHOULDER) ||
                              (trt_key_down(0x10 /*VK_SHIFT*/) &&
                               launcher_key(0x09 /*VK_TAB*/));
-        if (!g_guest_running.load() && g_setup_active == false) {
+        if (!g_guest_running.load() && !g_ps3.active && g_setup_active == false) {
           if (want_rb && !rb_btn) {
             rb_btn = true;
             on_screen_enter((longan::ui_screen)(((int)g_screen + 1) % longan::UI_TAB_COUNT));
@@ -3658,7 +3807,7 @@ struct tiramisu_host
           const bool mmb = km_key_held(0x65 /*VK_NUMPAD5*/);
           if (lmb != km_was_lmb) {
             trt_input_mouse_button(0, lmb);
-            if (!lmb && !g_guest_running.load()) launcher_click();
+            if (!lmb && !g_guest_running.load() && !g_ps3.active) launcher_click();
             km_was_lmb = lmb;
           }
           if (rmb != km_was_rmb) {
@@ -3803,6 +3952,8 @@ struct tiramisu_host
             longan::boot_anim_skip();
             a_btn = b_btn = true;  // latch so skip press never launches a game
           }
+        } else if (g_ps3.active) {
+          // A PS3 game owns the controller (RPCS3 reads it); View + Menu quits.
         } else if (!g_guest_running.load() && longan::ui_found_game_active()) {
           // "We found your game" prompt owns the pad until answered.
           const auto it = std::find_if(g_games.begin(), g_games.end(), [&](const game_entry& g) {
@@ -4252,7 +4403,10 @@ struct tiramisu_host
               return !g.dir.empty() && _stricmp(g.dir.c_str(), req.directory.c_str()) == 0;
             return _stricmp(g.name.c_str(), req.name.c_str()) == 0;
           });
-          if (emu != g_games.end() && emu->platform != longan::kPlatformPC) {
+          if (emu != g_games.end() && emu->platform == longan::kPlatformPS3 &&
+              ps3_start_session(*emu)) {
+            g_pending_launch = {};  // RPCS3 core built in: the session takes over
+          } else if (emu != g_games.end() && emu->platform != longan::kPlatformPC) {
             const auto core = longan::emulator_core_for(emu->platform);
             longan::log_line(("launch: " + emu->name + " [" + emu->platform + " " +
                               emu->title_id + "] -> " + core.status).c_str());
@@ -4403,6 +4557,10 @@ struct tiramisu_host
       // EXCEPTION: if the quick menu is open, render it on top of the game.
       if (g_guest_running.load() && !g_quick_menu_open) {
         Sleep(4);
+        continue;
+      }
+      if (g_ps3.active) {
+        ps3_session_tick();
         continue;
       }
       if (g_guest_running.load() && g_quick_menu_open) {

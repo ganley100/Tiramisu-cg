@@ -2583,6 +2583,7 @@ void ui_shutdown() {
     if (kv.second.bmp) kv.second.bmp->Release();
   }
   g_square_bmps.clear();
+  ui_release_core_frame();
   auto rel = [](auto*& p) {
     if (p) { p->Release(); p = nullptr; }
   };
@@ -3026,6 +3027,88 @@ void ui_render() {
     g_ctx->SetTarget(old_target);
     if (old_target) old_target->Release();
   }
+}
+
+// ---- emulator core frames (PS3 via librpcs3core.dll) ----
+namespace {
+ID2D1Bitmap* g_core_bmp = nullptr;
+unsigned g_core_w = 0, g_core_h = 0;
+}  // namespace
+
+void ui_release_core_frame() {
+  if (g_core_bmp) g_core_bmp->Release();
+  g_core_bmp = nullptr;
+  g_core_w = g_core_h = 0;
+}
+
+void ui_render_core_frame(const uint8_t* bgra, unsigned w, unsigned h, bool new_frame,
+                          const std::wstring& title, const std::wstring& status) {
+  if (!g_ctx || !g_swap) return;
+  const ULONGLONG now_ms = GetTickCount64();
+  const float dt = (g_last_frame_ms != 0 && now_ms > g_last_frame_ms)
+                       ? std::clamp((float)(now_ms - g_last_frame_ms) * 0.001f, 0.001f, 0.05f)
+                       : 0.016f;
+  g_last_frame_ms = now_ms;
+  g_anim_time += dt;
+  if (g_toast_ttl > 0.0f) g_toast_ttl = std::max(0.0f, g_toast_ttl - dt);
+
+  ID2D1Image* old_target = nullptr;
+  g_ctx->GetTarget(&old_target);
+  IDXGISurface* surf = nullptr;
+  if (FAILED(g_swap->GetBuffer(0, __uuidof(IDXGISurface), (void**)&surf))) {
+    if (old_target) old_target->Release();
+    return;
+  }
+  D2D1_BITMAP_PROPERTIES1 bp{};
+  bp.pixelFormat = {DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE};
+  bp.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
+  bp.dpiX = bp.dpiY = 96.0f;
+  ID2D1Bitmap1* target = nullptr;
+  if (FAILED(g_ctx->CreateBitmapFromDxgiSurface(surf, &bp, &target)) || !target) {
+    surf->Release();
+    if (old_target) old_target->Release();
+    return;
+  }
+  g_ctx->SetTarget(target);
+  g_ctx->BeginDraw();
+  g_ctx->Clear(D2D1::ColorF(0, 0, 0, 1));
+
+  if (bgra && w && h) {
+    if (!g_core_bmp || g_core_w != w || g_core_h != h) {
+      ui_release_core_frame();
+      D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+          D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
+      if (SUCCEEDED(g_ctx->CreateBitmap(D2D1::SizeU(w, h), bgra, w * 4, props, &g_core_bmp))) {
+        g_core_w = w;
+        g_core_h = h;
+      }
+    } else if (new_frame) {
+      g_core_bmp->CopyFromMemory(nullptr, bgra, w * 4);
+    }
+  }
+  if (g_core_bmp) {
+    // fit the emulated display into the TV, black bars where the aspect differs
+    const float s = std::min(g_w / (float)g_core_w, g_h / (float)g_core_h);
+    const float dw = g_core_w * s, dh = g_core_h * s;
+    const D2D1_RECT_F dst{(g_w - dw) * 0.5f, (g_h - dh) * 0.5f, (g_w + dw) * 0.5f,
+                          (g_h + dh) * 0.5f};
+    g_ctx->DrawBitmap(g_core_bmp, &dst, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR, nullptr);
+  } else {
+    // booting: the game's name and what the core is doing
+    text_out_line(g_f_hero_md, sx(64.0f), g_h * 0.42f, g_w - sx(128.0f), sy(56.0f),
+                  title.c_str(), g_br_white, DWRITE_TEXT_ALIGNMENT_CENTER,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+    text_out_line(g_f_body, sx(64.0f), g_h * 0.42f + sy(64.0f), g_w - sx(128.0f), sy(30.0f),
+                  status.c_str(), g_br_dim, DWRITE_TEXT_ALIGNMENT_CENTER,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  }
+  draw_toast_overlay();
+
+  g_ctx->EndDraw();
+  target->Release();
+  surf->Release();
+  g_ctx->SetTarget(old_target);
+  if (old_target) old_target->Release();
 }
 
 } // namespace longan

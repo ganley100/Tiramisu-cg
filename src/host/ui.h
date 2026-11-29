@@ -114,6 +114,12 @@ void ui_show_found_game(const std::string& cover_key, const std::wstring& name,
                         const std::wstring& source, const std::wstring& platform);
 bool ui_found_game_active();
 void ui_hide_found_game();
+// Emulator core frames (PS3): draws the newest frame full screen (letterboxed)
+// instead of the library, or the game's title and `status` until the first
+// frame arrives. new_frame = the pixels changed since the last call.
+void ui_render_core_frame(const uint8_t* bgra, unsigned w, unsigned h, bool new_frame,
+                          const std::wstring& title, const std::wstring& status);
+void ui_release_core_frame();
 // Columns in the Library poster grid as last drawn (controller up/down step).
 int ui_library_columns();
 void ui_library_set_filter(int filter);
