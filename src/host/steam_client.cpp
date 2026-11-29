@@ -54,6 +54,7 @@ struct steam_download_job {
   uint32_t app_id;
   std::function<void()> complete;
   std::string branch;  // Steam beta; "" = the current (public) release
+  bool list_betas = false;  // only read the beta list, download nothing
 };
 std::deque<steam_download_job> g_download_queue;
 uint32_t g_active_download = 0;  // guarded by g_mu
@@ -1905,7 +1906,7 @@ void steam_client_begin_qr(std::function<void()> on_library_updated) {
 }
 
 static void start_steam_download(uint32_t app_id, std::function<void()> on_complete,
-                                 std::string branch);
+                                 std::string branch, bool list_betas = false);
 
 static void start_next_steam_download() {
   steam_download_job job{};
@@ -1918,7 +1919,8 @@ static void start_next_steam_download() {
     g_cancel_download = false;
     g_install_committed = false;
   }
-  start_steam_download(job.app_id, std::move(job.complete), std::move(job.branch));
+  start_steam_download(job.app_id, std::move(job.complete), std::move(job.branch),
+                       job.list_betas);
 }
 
 static bool steam_download_cancelled() {
@@ -1962,6 +1964,24 @@ bool steam_client_download_app(uint32_t app_id, std::function<void()> on_complet
   return true;
 }
 
+bool steam_client_fetch_betas(uint32_t app_id) {
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (!app_id || !g_acct.signed_in || g_refresh_token.empty()) return false;
+    if (app_id == g_active_download || std::any_of(g_download_queue.begin(),
+        g_download_queue.end(), [app_id](const auto& job) { return job.app_id == app_id; }))
+      return true;
+    const auto item = std::find_if(g_items.begin(), g_items.end(),
+        [app_id](const auto& entry) { return entry.app_id == app_id; });
+    if (item == g_items.end() || g_download_queue.size() >= k_max_queued_downloads)
+      return false;
+    item->betas_loading = true;
+    g_download_queue.push_back({app_id, nullptr, std::string(), true});
+  }
+  start_next_steam_download();
+  return true;
+}
+
 bool steam_client_cancel_download(uint32_t app_id) {
   std::lock_guard<std::mutex> lock(g_mu);
   if (app_id && app_id == g_active_download && !g_install_committed) {
@@ -1978,7 +1998,7 @@ bool steam_client_cancel_download(uint32_t app_id) {
 }
 
 static void start_steam_download(uint32_t app_id, std::function<void()> on_complete,
-                                 std::string branch) {
+                                 std::string branch, bool list_betas) {
   const bool is_beta = !branch.empty();
   auto set_item_state = [app_id, is_beta](bool downloading, float pct,
                                  const std::string& st, bool installed = false,
@@ -2021,11 +2041,17 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
   }
   if (title.empty()) title = "SteamApp_" + std::to_string(app_id);
 
-  set_item_state(true, 0.02f, "steam: connecting to CM servers…");
+  set_item_state(true, 0.02f, list_betas ? "steam: checking betas…"
+                                         : "steam: connecting to CM servers…");
   try {
     std::thread([=]() {
     struct download_scope { ~download_scope() { finish_steam_download(); } } done;
     auto fail = [&](const std::string& msg) {
+      if (list_betas) {
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (auto& it : g_items)
+          if (it.app_id == app_id) it.betas_loading = false;
+      }
       const auto status = steam_download_cancelled() ? std::string("Download cancelled") : msg;
       log_line(("steam_dl[" + std::to_string(app_id) + "]: " + status).c_str());
       set_item_state(false, 0.0f, status);
@@ -2180,6 +2206,34 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
 
       std::unordered_map<uint32_t, std::string> appinfo;
       appinfo.emplace(app_id, fetch_appinfo(app_id));
+      // Remember the game's betas (console Steam tab: View lists them).
+      {
+        std::vector<trt_steam_branch> all;
+        trt_steam_list_branches(appinfo.at(app_id), &all);
+        std::vector<std::string> names;
+        for (const auto& b : all)
+          if (b.name != "public" && !b.password_required) names.push_back(b.name);
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (auto& it : g_items) {
+          if (it.app_id != app_id) continue;
+          it.betas = names;
+          it.betas_loaded = true;
+          it.betas_loading = false;
+        }
+        if (list_betas) {
+          std::string st = names.empty() ? std::string("No public Steam betas for this game")
+                                         : std::to_string(names.size()) + " Steam beta" +
+                                               (names.size() == 1 ? "" : "s") + " found";
+          for (auto& it : g_items)
+            if (it.app_id == app_id) {
+              it.downloading = false;
+              it.download_pct = it.installed ? 1.0f : 0.0f;
+              it.status_text = st;
+            }
+          if (g_acct.signed_in) g_acct.status_line = st;
+          return;
+        }
+      }
       if (is_beta) {
         std::vector<trt_steam_branch> branches;
         trt_steam_list_branches(appinfo.at(app_id), &branches);

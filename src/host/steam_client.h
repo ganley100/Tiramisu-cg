@@ -29,6 +29,11 @@ struct steam_library_item {
   std::string status_text;
   std::string install_dir;
   std::string main_exe;
+  // Steam betas (Properties > Betas) without a password, filled by
+  // steam_client_fetch_betas(); "public" is not listed.
+  std::vector<std::string> betas;
+  bool betas_loaded = false;
+  bool betas_loading = false;
 };
 
 struct steam_account_snapshot {
@@ -64,6 +69,9 @@ bool steam_client_download_app(uint32_t app_id,
                                std::function<void()> on_complete = nullptr,
                                const std::string& branch = "");
 bool steam_client_cancel_download(uint32_t app_id);
+// Ask Steam which betas a game has (signs in, reads its app info, downloads
+// nothing). The result lands in steam_library_item::betas.
+bool steam_client_fetch_betas(uint32_t app_id);
 
 // Snapshot current account + library items for UI/main loop (thread-safe).
 steam_account_snapshot steam_client_account();

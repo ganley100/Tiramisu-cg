@@ -11,6 +11,7 @@
 #include "ui_sfx.h"
 
 #include <algorithm>
+#include <map>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -1656,10 +1657,30 @@ void draw_steam_screen() {
     text_out(g_f_nav, right_x + sx(24.0f), by, right_w - sx(48.0f), sy(48.0f),
              bt.c_str(), action_enabled ? g_br_ink : g_br_dim, DWRITE_TEXT_ALIGNMENT_CENTER,
              DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    // Steam betas: each installs as its own game beside the current version.
+    if (g_steam_signed_in) {
+      const float bty = by + sy(54.0f);
+      std::wstring bl;
+      if (sel.betas_loading)
+        bl = L"Betas: checking Steam…";
+      else if (!sel.betas_loaded)
+        bl = L"⧉  Betas: press View to check";
+      else if (sel.betas.empty())
+        bl = L"Betas: none for this game";
+      else {
+        const int bi = std::clamp(g_steam_beta_idx[sel.app_id], 0, (int)sel.betas.size() - 1);
+        bl = L"Beta: " + sel.betas[(size_t)bi] + L"  (" + std::to_wstring(bi + 1) + L"/" +
+             std::to_wstring(sel.betas.size()) + L")   ⧉ next  ·  ☰ install";
+      }
+      text_out_line(g_f_small, right_x + sx(24.0f), bty, right_w - sx(48.0f), sy(24.0f),
+                    bl.c_str(), sel.betas.empty() ? g_br_dim : g_br_accent,
+                    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
   }
 
   // QR Box & Status
-  const float qy = top_y + sy(174.0f);
+  const float qy = top_y + sy(196.0f);  // below the action pill and the Betas line
   text_out(g_f_small, right_x + sx(24.0f), qy, right_w - sx(48.0f), sy(48.0f),
            g_steam_status_line.c_str(), g_br_sub);
 
@@ -2313,6 +2334,25 @@ void ui_steam_nav_down() {
     ui_sfx_move();
   }
 }
+// Shown beta per Steam game (index into ui_steam_item::betas).
+std::map<unsigned, int> g_steam_beta_idx;
+
+std::wstring ui_steam_selected_beta() {
+  if (g_steam_selected < 0 || g_steam_selected >= (int)g_steam_items.size()) return L"";
+  const auto& it = g_steam_items[g_steam_selected];
+  if (it.betas.empty()) return L"";
+  const int i = g_steam_beta_idx[it.app_id];
+  return it.betas[(size_t)std::clamp(i, 0, (int)it.betas.size() - 1)];
+}
+
+void ui_steam_next_beta() {
+  if (g_steam_selected < 0 || g_steam_selected >= (int)g_steam_items.size()) return;
+  const auto& it = g_steam_items[g_steam_selected];
+  if (it.betas.empty()) return;
+  int& i = g_steam_beta_idx[it.app_id];
+  i = (i + 1) % (int)it.betas.size();
+}
+
 unsigned ui_steam_selected_app() {
   return g_steam_selected >= 0 && g_steam_selected < static_cast<int>(g_steam_items.size())
              ? g_steam_items[g_steam_selected].app_id : 0;

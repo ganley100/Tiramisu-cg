@@ -59,6 +59,9 @@ struct ui_steam_item {
   float download_pct;
   std::wstring status_str;
   std::wstring install_dir;
+  std::vector<std::wstring> betas;  // Steam betas (no password); "public" not listed
+  bool betas_loaded = false;
+  bool betas_loading = false;
 };
 
 struct ui_steam_friend {
@@ -77,6 +80,10 @@ struct ui_steam_ach {
 void ui_steam_nav_up();
 void ui_steam_nav_down();
 unsigned ui_steam_selected_app();
+// Steam betas of the selected game: View steps through them, Menu installs.
+// Returns "" when the game's betas are not loaded or it has none.
+std::wstring ui_steam_selected_beta();
+void ui_steam_next_beta();
 void ui_steam_cycle_filter(int direction);
 void ui_set_steam_account(bool signed_in, uint64_t steamid64,
                           std::wstring persona, std::wstring status_line);

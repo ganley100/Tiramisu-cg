@@ -2192,6 +2192,9 @@ void sync_steam_to_ui() {
     u.download_pct = r.download_pct;
     u.status_str = u82ws(r.status_text);
     u.install_dir = u82ws(r.install_dir);
+    for (const auto& b : r.betas) u.betas.push_back(u82ws(b));
+    u.betas_loaded = r.betas_loaded;
+    u.betas_loading = r.betas_loading;
     ui_items.push_back(std::move(u));
   }
   longan::ui_set_steam_items(ui_items);
@@ -4205,6 +4208,59 @@ struct tiramisu_host
             steam_begin();
             longan::ui_toast(L"Generating Steam Mobile QR code…", 2.5f);
           } else if (!want_st) y_btn = false;
+          // Steam betas: View checks / steps through the game's betas (acts on
+          // release, so View+X and View+Menu combos never trigger it), Menu
+          // installs the shown beta as its own game.
+          {
+            static bool view_down = false, view_combo = false, menu_down = false;
+            const bool view = (b & XINPUT_GAMEPAD_BACK) != 0 || (!km_lock && launcher_key('V'));
+            const bool menu = ((b & XINPUT_GAMEPAD_START) != 0 && !(b & XINPUT_GAMEPAD_BACK)) ||
+                              (!km_lock && launcher_key('M'));
+            if (view) {
+              if (b & ~(XINPUT_GAMEPAD_BACK | 0x000F)) view_combo = true;  // any other button
+              view_down = true;
+            } else if (view_down) {
+              view_down = false;
+              const bool combo = view_combo;
+              view_combo = false;
+              const unsigned app = longan::ui_steam_selected_app();
+              if (!combo && app) {
+                const auto items = longan::steam_client_items();
+                const auto it = std::find_if(items.begin(), items.end(),
+                    [app](const auto& x) { return x.app_id == app; });
+                if (it == items.end()) {
+                } else if (!longan::steam_client_account().signed_in) {
+                  longan::ui_toast(L"Sign in with Steam to see betas", 2.5f);
+                } else if (!it->betas_loaded) {
+                  if (!it->betas_loading && longan::steam_client_fetch_betas(app))
+                    longan::ui_toast(L"Checking Steam betas for " + u82ws(it->title) + L"…", 2.5f);
+                } else if (it->betas.empty()) {
+                  longan::ui_toast(u82ws(it->title) + L" has no public Steam betas", 2.5f);
+                } else {
+                  longan::ui_steam_next_beta();
+                  longan::ui_sfx_move();
+                }
+              }
+            }
+            if (menu && !menu_down) {
+              menu_down = true;
+              const unsigned app = longan::ui_steam_selected_app();
+              const std::wstring beta = longan::ui_steam_selected_beta();
+              if (app && !beta.empty()) {
+                const std::string br = longan::host_ws2u8(beta.c_str());
+                if (longan::steam_client_download_app(
+                        app, []() { g_steam_needs_rescan.store(true); }, br)) {
+                  longan::ui_sfx_confirm();
+                  longan::ui_toast(L"Installing beta " + beta +
+                                   L" as its own game - the current version stays", 3.5f);
+                } else {
+                  longan::ui_toast(L"Could not queue the beta install", 2.5f);
+                }
+              }
+            } else if (!menu) {
+              menu_down = false;
+            }
+          }
           if (want_back && !b_btn) {
             b_btn = true;
             on_screen_enter(longan::UI_SHELF);
