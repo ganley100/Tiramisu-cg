@@ -1746,8 +1746,8 @@ void draw_library_screen() {
       ID2D1Bitmap* pv = get_hero_bitmap(gm.key_utf8);
       if (!pv) pv = get_header_bitmap(gm.key_utf8);
       if (pv) {
-        const float pw = sx(300.0f), phh = sy(150.0f);
-        const float pvx = g_w - sx(52.0f) - pw, pvy = sy(612.0f);
+        const float pw = sx(232.0f), phh = sy(108.0f);
+        const float pvx = g_w - sx(52.0f) - pw, pvy = sy(644.0f);
         stroke_rrect(pvx - sc(3.0f), pvy - sc(3.0f), pw + sc(6.0f), phh + sc(6.0f), sc(9.0f),
                      tmp_brush(acc, 0.45f), sc(4.0f));
         draw_clipped_cover(pv, pvx, pvy, pw, phh, sc(6.0f), 1.0f, false);
