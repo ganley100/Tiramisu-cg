@@ -16,6 +16,7 @@
 #include "cover_art.h"
 #include "game_library.h"
 #include "usb_storage.h"
+#include "disc_copy.h"
 #include "portal_drop.h"
 #include "webxfer.h"
 #include "host_autopilot.h"
@@ -3985,6 +3986,18 @@ struct tiramisu_host
                             (!km_lock && launcher_key('X'));
         const bool want_st = (b & XINPUT_GAMEPAD_Y) || (!km_lock && launcher_key('Y'));
         const bool pad_vm = (b & XINPUT_GAMEPAD_BACK) && (b & XINPUT_GAMEPAD_START);
+        // View + Y: copy the disc in the console's drive to an .iso (disc_copy.h).
+        {
+          static bool vy_was = false;
+          const bool vy = (b & XINPUT_GAMEPAD_BACK) && (b & XINPUT_GAMEPAD_Y);
+          if (vy && !vy_was && !g_guest_running.load()) {
+            if (longan::disc_copy_start(g_games_dir))
+              longan::ui_toast(L"Copying the disc to your Xbox…", 3.0f);
+            else
+              longan::ui_toast(L"A disc copy is already running", 2.5f);
+          }
+          vy_was = vy;
+        }
         if (g_guest_running.load()) {
           if (longan::webxfer_poll_stop()) request_guest_stop();
           // Force-kill watchdog (item 5): a stop request a hung guest
@@ -4508,6 +4521,20 @@ struct tiramisu_host
           std::string disc_notice;
           if (longan::usb_storage::take_disc_notice(&disc_notice))
             longan::ui_toast(u82ws(disc_notice), 6.0f);
+          std::string copied;
+          if (longan::disc_copy_take_result(&copied)) {
+            longan::ui_toast(u82ws(copied), 6.0f);
+            rescan_games();
+          } else {
+            static ULONGLONG last_pct_toast = 0;
+            const auto dc = longan::disc_copy_status();
+            if (dc.busy && GetTickCount64() - last_pct_toast > 10000) {
+              last_pct_toast = GetTickCount64();
+              wchar_t m[200];
+              swprintf(m, 200, L"Copying disc %ls: %d%%", u82ws(dc.label).c_str(), (int)(dc.pct * 100));
+              longan::ui_toast(m, 3.0f);
+            }
+          }
         }
         {
           std::string u_id, u_name;

@@ -18,6 +18,7 @@
 //   POST /api/rescan                            -> Force immediate game library rescan
 //   POST /api/config/<name>                     -> Save exe / appid / args / input preset
 //   DELETE /api/game/<name> | POST /api/delete/<name> -> Delete game directory
+#include "disc_copy.h"
 #include "webxfer.h"
 #include "game_versions.h"
 #include "webxfer_resumable.h"
@@ -2474,6 +2475,25 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
     }
     out += "]";
     respond(s, "200 OK", "application/json", out);
+    return false;
+  }
+  if (strcmp(method, "POST") == 0 && url_path == "/api/disc/copy") {
+    const bool ok = disc_copy_start(g_games_dir);
+    respond(s, ok ? "202 Accepted" : "409 Conflict", "text/plain",
+            ok ? "Copying the disc..." : "A disc copy is already running");
+    return false;
+  }
+  if (strcmp(method, "POST") == 0 && url_path == "/api/disc/cancel") {
+    disc_copy_cancel();
+    respond(s, "200 OK", "text/plain", "Cancelling the disc copy");
+    return false;
+  }
+  if (strcmp(method, "GET") == 0 && url_path == "/api/disc/status") {
+    const auto st = disc_copy_status();
+    respond(s, "200 OK", "application/json",
+            std::string("{\"busy\":") + (st.busy ? "true" : "false") +
+                ",\"pct\":" + std::to_string(st.pct) + ",\"label\":\"" + json_escape(st.label) +
+                "\",\"result\":\"" + json_escape(st.result) + "\"}");
     return false;
   }
   // /api/steam/build/<appid>/<depot>-<manifest>[-<depot>-<manifest>...]
