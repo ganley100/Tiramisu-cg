@@ -1,4 +1,4 @@
 The DLLs in this folder (msvcrt, msvcr71/80/90/100/110/120, msvcp60/71/80/90/100,
-ucrtbase) are built from the Wine project's sources as 32-bit (PE32) images.
+ucrtbase, d3dx9_43, d3dxof) are built from the Wine project's sources as 32-bit (PE32) images.
 Wine is licensed under the GNU Lesser General Public License, version 2.1 or
 later. Source: https://gitlab.winehq.org/wine/wine
