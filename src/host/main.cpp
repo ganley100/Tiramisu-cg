@@ -23,6 +23,7 @@
 #include "settings.h"
 #include "games_storage.h"
 #include "emulator_cores.h"
+#include "external_emulators.h"
 #include "ps3_core.h"
 #include "platforms.h"
 #include "crash_report.h"
@@ -156,6 +157,9 @@ struct pending_launch_request {
   std::string executable;
 };
 pending_launch_request g_pending_launch;
+// Message from an emulator-app launch (completes off the UI thread).
+std::mutex g_ext_msg_mu;
+std::string g_ext_msg;
 
 // In-console autopilot state owned by the host loop (see host_autopilot.h).
 // webxfer arms it on transfer; the launch handoff and its result drive the
@@ -4521,6 +4525,14 @@ struct tiramisu_host
           std::string disc_notice;
           if (longan::usb_storage::take_disc_notice(&disc_notice))
             longan::ui_toast(u82ws(disc_notice), 6.0f);
+          {
+            std::string em;
+            {
+              std::lock_guard<std::mutex> lk(g_ext_msg_mu);
+              em.swap(g_ext_msg);
+            }
+            if (!em.empty()) longan::ui_toast(u82ws(em), 6.0f);
+          }
           std::string copied;
           if (longan::disc_copy_take_result(&copied)) {
             longan::ui_toast(u82ws(copied), 6.0f);
@@ -4625,6 +4637,38 @@ struct tiramisu_host
           if (emu != g_games.end() && emu->platform == longan::kPlatformPS3 &&
               ps3_start_session(*emu)) {
             g_pending_launch = {};  // RPCS3 core built in: the session takes over
+          } else if (emu != g_games.end() && (emu->platform == longan::kPlatformXbox ||
+                                              emu->platform == longan::kPlatformXbox360)) {
+            // Xbox / Xbox 360: hand the game to the emulator app on the console.
+            const auto ext = longan::external_emulator_for(emu->platform, emu->image, emu->dir,
+                                                           emu->exe);
+            const std::string gname = emu->name;
+            if (ext.uri.empty()) {
+              longan::ui_sfx_back();
+              longan::ui_toast(u82ws(gname + ": " + ext.why_not), 4.5f);
+              longan::log_line(("launch: " + gname + " -> " + ext.why_not).c_str());
+            } else {
+              longan::log_line(("launch: " + gname + " -> " + ext.uri).c_str());
+              longan::ui_toast(u82ws("Starting " + gname + " in " + ext.app_name + "…"), 3.0f);
+              const std::string app = ext.app_name;
+              try {
+                winrt::Windows::System::Launcher::LaunchUriAsync(
+                    winrt::Windows::Foundation::Uri(u82ws(ext.uri)))
+                    .Completed([app, gname](auto const& op, auto) {
+                      bool ok = false;
+                      try { ok = op.GetResults(); } catch (...) {}
+                      longan::log_line(("launch: " + app + (ok ? " started" : " did not start")).c_str());
+                      if (!ok) {
+                        std::lock_guard<std::mutex> lk(g_ext_msg_mu);
+                        g_ext_msg = app + " isn't installed - install it in Dev Home, then try " +
+                                    gname + " again";
+                      }
+                    });
+              } catch (...) {
+                longan::ui_toast(u82ws("Could not start " + app), 4.0f);
+              }
+            }
+            g_pending_launch = {};
           } else if (emu != g_games.end() && emu->platform != longan::kPlatformPC) {
             const auto core = longan::emulator_core_for(emu->platform);
             longan::log_line(("launch: " + emu->name + " [" + emu->platform + " " +
