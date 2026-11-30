@@ -79,6 +79,8 @@ struct trt_steam_app_content {
 bool trt_steam_parse_app_content(const std::string& text, trt_steam_app_content* out,
                                  const std::string& branch = "public",
                                  const std::string& language = "english");
+// The game's name from its appinfo (common/name), "" when missing.
+std::string trt_steam_app_name(const std::string& text);
 // Languages with their own Windows depots (the regional versions), sorted.
 bool trt_steam_list_languages(const std::string& text, std::vector<std::string>* out);
 

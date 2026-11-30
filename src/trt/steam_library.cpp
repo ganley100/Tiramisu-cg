@@ -415,6 +415,12 @@ bool trt_steam_parse_app_content(const std::string& text, trt_steam_app_content*
   return !out->depots.empty();
 }
 
+std::string trt_steam_app_name(const std::string& text) {
+  std::vector<vdf_node> roots;
+  if (!app_nodes(text, &roots)) return {};
+  return value(child(find_root(roots, "common"), "name"));
+}
+
 bool trt_steam_list_languages(const std::string& text, std::vector<std::string>* out) {
   if (!out) return false;
   out->clear();

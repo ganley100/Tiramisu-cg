@@ -2477,6 +2477,26 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
     respond(s, "200 OK", "application/json", out);
     return false;
   }
+  // /api/steam/addfree/<appid>: add a free game / demo to the account, then download it
+  if (strcmp(method, "POST") == 0 && url_path.rfind("/api/steam/addfree/", 0) == 0) {
+    const std::string id = url_path.substr(19);
+    uint64_t v = 0;
+    bool ok = !id.empty() && id.size() <= 10;
+    for (char c : id) {
+      if (c < '0' || c > '9') ok = false;
+      else v = v * 10 + (uint64_t)(c - '0');
+    }
+    const bool accepted = ok && v && v <= UINT32_MAX &&
+        steam_client_add_free((uint32_t)v, []() {
+          std::lock_guard<std::mutex> lock(g_mu);
+          g.rescan_requested = true;
+          g.rescan_game.clear();
+        });
+    respond(s, accepted ? "202 Accepted" : "409 Conflict", "text/plain",
+            accepted ? "Asking Steam to add it to your library, then downloading - watch the game's status"
+                     : "Could not queue it (signed in to Steam? valid app id? already downloading?)");
+    return false;
+  }
   // /api/steam/lang/<appid>/<language>: the game's regional version
   if (strcmp(method, "POST") == 0 && url_path.rfind("/api/steam/lang/", 0) == 0) {
     const std::string rest = url_path.substr(16);

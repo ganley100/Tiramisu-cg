@@ -2006,6 +2006,28 @@ bool steam_client_download_build(uint32_t app_id, const std::string& pins_text,
   return true;
 }
 
+bool steam_client_add_free(uint32_t app_id, std::function<void()> on_complete) {
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (!app_id || !g_acct.signed_in || g_refresh_token.empty()) return false;
+    if (app_id == g_active_download || std::any_of(g_download_queue.begin(),
+        g_download_queue.end(), [app_id](const auto& job) { return job.app_id == app_id; }))
+      return false;
+    if (g_download_queue.size() >= k_max_queued_downloads) return false;
+    auto item = std::find_if(g_items.begin(), g_items.end(),
+        [app_id](const auto& entry) { return entry.app_id == app_id; });
+    if (item == g_items.end()) {
+      steam_library_item fresh;
+      fresh.app_id = app_id;
+      fresh.status_text = "Adding to your Steam library…";
+      g_items.push_back(std::move(fresh));
+    }
+    g_download_queue.push_back({app_id, std::move(on_complete), "@free"});
+  }
+  start_next_steam_download();
+  return true;
+}
+
 bool steam_client_download_language(uint32_t app_id, const std::string& language,
                                     std::function<void()> on_complete) {
   std::string l;
@@ -2086,7 +2108,9 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
   // "@lang:<language>" = the game's regional version (that language's depots)
   const bool is_lang = branch.rfind("@lang:", 0) == 0;
   const std::string lang = is_lang ? branch.substr(6) : std::string();
-  const bool is_beta = !branch.empty() && !is_pin && !is_lang;
+  // "@free" = ask Steam for the free licence first (free game / demo)
+  const bool is_free = branch == "@free";
+  const bool is_beta = !branch.empty() && !is_pin && !is_lang && !is_free;
   const bool separate = is_beta || is_pin || is_lang;  // its own game beside the current release
   const std::string pin_tag = pins.empty() ? std::string() : std::to_string(pins[0].second);
   auto set_item_state = [app_id, separate](bool downloading, float pct,
@@ -2133,7 +2157,7 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
   set_item_state(true, 0.02f, list_betas ? "steam: checking betas…"
                                          : "steam: connecting to CM servers…");
   try {
-    std::thread([=]() {
+    std::thread([=]() mutable {
     struct download_scope { ~download_scope() { finish_steam_download(); } } done;
     auto fail = [&](const std::string& msg) {
       if (list_betas) {
@@ -2228,6 +2252,38 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
         }
       }
 
+      if (is_free) {
+        // ClientRequestFreeLicense (5572): the store's "Add to Library".
+        set_item_state(true, 0.04f, "steam: adding the free game to your library…");
+        pb_writer fl;
+        fl.write_uint32(2, app_id);  // appids
+        cm->send_proto(5572 /* ClientRequestFreeLicense */, {}, fl, 1);
+        std::vector<uint8_t> resp;
+        if (!cm->recv_emsg(5573 /* ClientRequestFreeLicenseResponse */, &resp))
+          return fail("Steam did not answer the free licence request");
+        uint32_t eresult = 2, granted = 0;
+        pb_reader fr{resp.data(), resp.size()};
+        uint32_t f, wt;
+        while (fr.next(&f, &wt)) {
+          if (wt == 0) {
+            uint64_t v = 0;
+            fr.read_varint(&v);
+            if (f == 1) eresult = (uint32_t)v;
+            else if (f == 2 || f == 3) ++granted;
+          } else if (wt == 2 && (f == 2 || f == 3)) {
+            ++granted;  // packed repeated ids
+            fr.skip(wt);
+          } else {
+            fr.skip(wt);
+          }
+        }
+        log_line(("steam_dl[" + std::to_string(app_id) + "]: free licence eresult=" +
+                  std::to_string(eresult) + " grants=" + std::to_string(granted)).c_str());
+        if (eresult != 1)
+          return fail("Steam would not add this game for free (eresult " +
+                      std::to_string(eresult) + ") - is it free right now?");
+      }
+
       set_item_state(true, 0.06f, "steam: fetching Windows depot list…");
 
       auto fetch_appinfo = [&](uint32_t info_app) -> std::string {
@@ -2295,6 +2351,16 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
 
       std::unordered_map<uint32_t, std::string> appinfo;
       appinfo.emplace(app_id, fetch_appinfo(app_id));
+      // A game added by its id has no title yet: take Steam's name.
+      if (title.rfind("SteamApp_", 0) == 0) {
+        const std::string nm = trt_steam_app_name(appinfo.at(app_id));
+        if (!nm.empty()) {
+          title = nm;
+          std::lock_guard<std::mutex> lk(g_mu);
+          for (auto& it : g_items)
+            if (it.app_id == app_id) it.title = nm;
+        }
+      }
       // Remember the game's betas (console Steam tab: View lists them).
       {
         std::vector<trt_steam_branch> all;

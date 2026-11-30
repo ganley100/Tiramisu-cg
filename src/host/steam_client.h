@@ -78,6 +78,10 @@ bool steam_client_fetch_betas(uint32_t app_id);
 // ("Title (Steam build <manifest>)"), beside the current release.
 bool steam_client_download_build(uint32_t app_id, const std::string& depot_manifest_pairs,
                                  std::function<void()> on_complete = nullptr);
+// Add a free Steam app to the account - a free game, a free early access
+// game, a demo - exactly as the store's "Add to Library" does (Steam grants
+// the free licence; paid apps are refused by Steam), then download it.
+bool steam_client_add_free(uint32_t app_id, std::function<void()> on_complete = nullptr);
 // Install the game's regional version (its Steam language depots, e.g.
 // "polish", "japanese") as its own game: "Title (Steam language polish)".
 bool steam_client_download_language(uint32_t app_id, const std::string& language,
