@@ -51,6 +51,19 @@ else
   cp package/AppxManifest.xml "$out/layout/AppxManifest.xml"
 fi
 mkdir -p "$out/layout/Assets"
+# 32-bit C runtime for PE32 games (Wine's msvcrt/msvcr*/msvcp*/ucrtbase built
+# as PE32, LGPL-2.1+; run on the x86 engine). main.cpp points PE32 launches at
+# <package>\x86. Without it a 32-bit game's CRT imports are empty stubs.
+x86rt="${TRT_X86RT_DIR:-$HOME/.cache/tiramisu/x86rt}"
+rm -rf "$out/layout/x86"
+if ls "$x86rt"/*.dll >/dev/null 2>&1; then
+  mkdir -p "$out/layout/x86"
+  cp "$x86rt"/*.dll "$out/layout/x86/"
+  cp package/x86-runtime-NOTICE.txt "$out/layout/x86/NOTICE.txt"
+  echo "pack: x86 runtime: $(ls "$out/layout/x86"/*.dll | wc -l) DLLs"
+else
+  echo "pack: WARNING no x86 runtime at $x86rt (32-bit games get CRT stubs)" >&2
+fi
 cp tests/out/guest_hello.exe "$out/layout/guest_hello.exe"
 if [[ -f "package/branding/boot_anim.tanim" ]]; then
   cp package/branding/boot_anim.tanim "$out/layout/boot_anim.tanim"
