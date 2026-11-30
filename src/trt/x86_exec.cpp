@@ -1622,34 +1622,56 @@ int x86_step(x86_context* ctx) {
                 memcpy(ctx->regs.xmm[dst], out, 16);
                 return 0;
             }
-            // ---- MOVLPS / MOVHPS / MOVLPD / MOVHPD (0x12 load, 0x13 store) ----
-            if (op2 == 0x12 || op2 == 0x13) {
+            // ---- MOVLPS/MOVLPD (0x12 load, 0x13 store: low 8 bytes),
+            //      MOVHPS/MOVHPD (0x16 load, 0x17 store: high 8 bytes),
+            //      MOVHLPS / MOVLHPS (0x12 / 0x16 register forms),
+            //      SSE3 MOVSLDUP (F3 12), MOVDDUP (F2 12), MOVSHDUP (F3 16) ----
+            if (op2 == 0x12 || op2 == 0x13 || op2 == 0x16 || op2 == 0x17) {
                 uint8_t modrm = x86_mem_read8(ctx, ctx->regs.eip++);
                 int dst = modrm_reg(modrm);
-                int high = (op2 == 0x13) ? 1 : 0;
+                const bool load = (op2 == 0x12 || op2 == 0x16);
+                const bool high = (op2 == 0x16 || op2 == 0x17);
+                if (load && rep) {
+                    uint8_t src[16] = {0};
+                    if (rep == 2 && op2 == 0x12 && modrm_mod(modrm) != 3) {
+                        int c = 0;
+                        uint32_t addr = calc_ea(ctx, modrm, &c);
+                        ctx->regs.eip += c - 1;
+                        xg_read(ctx, addr, src, 8);
+                    } else {
+                        sse_fetch(ctx, modrm, src);
+                    }
+                    uint8_t out[16];
+                    if (rep == 2) {                       // MOVDDUP
+                        memcpy(out, src, 8); memcpy(out + 8, src, 8);
+                    } else if (op2 == 0x12) {             // MOVSLDUP
+                        memcpy(out + 0, src + 0, 4); memcpy(out + 4, src + 0, 4);
+                        memcpy(out + 8, src + 8, 4); memcpy(out + 12, src + 8, 4);
+                    } else {                              // MOVSHDUP
+                        memcpy(out + 0, src + 4, 4); memcpy(out + 4, src + 4, 4);
+                        memcpy(out + 8, src + 12, 4); memcpy(out + 12, src + 12, 4);
+                    }
+                    memcpy(ctx->regs.xmm[dst], out, 16);
+                    return 0;
+                }
                 if (modrm_mod(modrm) == 3) {
-                    // MOVHLPS/MOVLHPS register form
                     uint8_t src[16];
                     memcpy(src, ctx->regs.xmm[modrm_rm(modrm)], 16);
-                    uint8_t out[16];
-                    memcpy(out, ctx->regs.xmm[dst], 16);
-                    if (op2 == 0x12) memcpy(out, src + 8, 8);      // MOVHLPS
-                    else memcpy(out + 8, src, 8);                    // MOVLHPS
-                    memcpy(ctx->regs.xmm[dst], out, 16);
+                    if (op2 == 0x12) memcpy(ctx->regs.xmm[dst], src + 8, 8);      // MOVHLPS
+                    else if (op2 == 0x16) memcpy(ctx->regs.xmm[dst] + 8, src, 8); // MOVLHPS
                     return 0;
                 }
                 int c = 0;
                 uint32_t addr = calc_ea(ctx, modrm, &c);
                 ctx->regs.eip += c - 1;
-                uint8_t buf[16] = {0};
-                if (op2 == 0x12) {
+                uint8_t buf[8];
+                if (load) {
                     xg_read(ctx, addr, buf, 8);
-                    memcpy(ctx->regs.xmm[dst], buf, 8);
+                    memcpy(ctx->regs.xmm[dst] + (high ? 8 : 0), buf, 8);
                 } else {
-                    memcpy(buf, ctx->regs.xmm[dst] + 8, 8);
+                    memcpy(buf, ctx->regs.xmm[dst] + (high ? 8 : 0), 8);
                     xg_write(ctx, addr, buf, 8);
                 }
-                (void)high;
                 return 0;
             }
             // ---- PUNPCKLQDQ / PUNPCKHQDQ (0x0F 0x6C/0x6D with 66) ----

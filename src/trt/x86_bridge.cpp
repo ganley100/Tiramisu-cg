@@ -1770,7 +1770,8 @@ static uint32_t lookup_ptr_mask(x86_context* ctx, const char* module,
     }
     if (mod_eq(module, "advapi32")) {
         if (sym_eq(symbol, "RegOpenKeyExA") || sym_eq(symbol, "RegOpenKeyExW")) P(0x2);
-        if (sym_eq(symbol, "RegQueryValueExA") || sym_eq(symbol, "RegQueryValueExW")) P(0x32);
+        // (hKey, lpValueName, lpReserved, lpType, lpData, lpcbData)
+        if (sym_eq(symbol, "RegQueryValueExA") || sym_eq(symbol, "RegQueryValueExW")) P(0x3E);
         if (sym_eq(symbol, "RegSetValueExA") || sym_eq(symbol, "RegSetValueExW")) P(0x12);
         if (sym_eq(symbol, "RegCreateKeyExA") || sym_eq(symbol, "RegCreateKeyExW")) P(0x2);
     }
@@ -1932,10 +1933,56 @@ static void* x86_resolve_dynamic(const char* module, const char* symbol,
     return nullptr;
 }
 
+extern "C" {
+int TRT_GUEST_ABI trt_RegOpenKeyExW(u64 hkey, const u16* subkey, u32 options, u32 sam,
+                                   void** out);
+int TRT_GUEST_ABI trt_RegCreateKeyExW(u64 hkey, const u16* subkey, u32 reserved, void* cls,
+                                     u32 options, u32 sam, void** out, u32* disposition);
+}
+
 static int x86_pe32_runtime(x86_context* ctx, const char* module,
                             const char* symbol, const uint32_t* args,
                             uint32_t* out) {
     if (!ctx->mem.base) return 0;  // 64-bit guest: the classic bridges apply
+
+    // Registry keys a 32-bit game opens: the HKEY comes back through a 4-byte
+    // guest slot (the 64-bit bridge wrote 8 bytes to an untranslated address:
+    // FlatOut's SOFTWARE\Microsoft\DirectX check crashed the host).
+    if (mod_eq(module, "advapi32") &&
+        (sym_eq(symbol, "RegOpenKeyExA") || sym_eq(symbol, "RegOpenKeyExW") ||
+         sym_eq(symbol, "RegOpenKeyA") || sym_eq(symbol, "RegOpenKeyW") ||
+         sym_eq(symbol, "RegCreateKeyExA") || sym_eq(symbol, "RegCreateKeyExW") ||
+         sym_eq(symbol, "RegCreateKeyA") || sym_eq(symbol, "RegCreateKeyW"))) {
+        const bool wide = symbol[strlen(symbol) - 1] == 'W';
+        const bool create = strncmp(symbol, "RegCreate", 9) == 0;
+        const bool ex = strstr(symbol, "Ex") != nullptr;
+        u16 name[512];
+        name[0] = 0;
+        const bool has_name = args[1] != 0;
+        if (has_name) {
+            for (uint32_t i = 0; i + 1 < 512; ++i) {
+                const u16 c = wide ? x86_mem_read16(ctx, args[1] + i * 2)
+                                   : (u16)x86_mem_read8(ctx, args[1] + i);
+                name[i] = c;
+                name[i + 1] = 0;
+                if (!c) break;
+            }
+        }
+        const uint32_t phk = !ex ? args[2] : (create ? args[7] : args[4]);
+        const uint32_t disp_va = (create && ex) ? args[8] : 0;
+        void* hk = nullptr;
+        u32 disp = 0;
+        const u64 parent = (u64)args[0];
+        const int rc = create
+            ? trt_RegCreateKeyExW(parent, has_name ? name : nullptr, 0, nullptr,
+                                  ex ? args[4] : 0, ex ? args[5] : 0, &hk, &disp)
+            : trt_RegOpenKeyExW(parent, has_name ? name : nullptr, ex ? args[2] : 0,
+                                ex ? args[3] : 0, &hk);
+        if (phk) x86_mem_write32(ctx, phk, rc == 0 ? (uint32_t)(uintptr_t)hk : 0);
+        if (disp_va && rc == 0) x86_mem_write32(ctx, disp_va, disp);
+        *out = (uint32_t)rc;
+        return 1;
+    }
 
     // Local atom table (AddAtom / FindAtom / GetAtomName / DeleteAtom). MinGW's
     // startup keeps its shared-pointer handshake in atoms and asserts when
@@ -2551,6 +2598,14 @@ extern "C" uint32_t x86_dispatch_import(x86_context* ctx, int trap_index,
                 x86_mem_write32(ctx, ctx->regs.fs_base, args[0] ? args[0] : rec);
             }
             r = args[3]; n = 4; cd = 0;
+        } else if (sym_eq(symbol, "NtSetInformationThread") ||
+                   sym_eq(symbol, "ZwSetInformationThread")) {
+            // (thread, class, info, length): games call it with the 32-bit
+            // pseudo-handle -2 (ThreadHideFromDebugger, priorities). Passed
+            // through, the zero-extended handle made ntdll raise
+            // STATUS_INVALID_HANDLE (Urban Trial Freestyle). Nothing to hide
+            // from and no thread state to change here: succeed.
+            r = 0; n = 4; cd = 0;
         } else if (sym_eq(symbol, "__wine_dbg_get_channel_flags")) {
             r = 0;  // every debug channel off
         } else if (sym_eq(symbol, "__wine_dbg_header")) {
