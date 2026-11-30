@@ -74,8 +74,13 @@ struct trt_steam_app_content {
 // default launch entry, neutral and English files, and the applicable PC arch.
 // `branch` selects a Steam beta ("public" = the current release); depots the
 // beta does not change keep their public manifest.
+// `language` picks the regional files ("english", "polish", "japanese"...):
+// depots for that language replace the English ones.
 bool trt_steam_parse_app_content(const std::string& text, trt_steam_app_content* out,
-                                 const std::string& branch = "public");
+                                 const std::string& branch = "public",
+                                 const std::string& language = "english");
+// Languages with their own Windows depots (the regional versions), sorted.
+bool trt_steam_list_languages(const std::string& text, std::vector<std::string>* out);
 
 // Look up one depot's public manifest in its source app, without applying
 // the source app's platform or language selection to the requesting app.

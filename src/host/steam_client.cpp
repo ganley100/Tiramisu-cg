@@ -2006,6 +2006,30 @@ bool steam_client_download_build(uint32_t app_id, const std::string& pins_text,
   return true;
 }
 
+bool steam_client_download_language(uint32_t app_id, const std::string& language,
+                                    std::function<void()> on_complete) {
+  std::string l;
+  for (char c : language) {
+    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    if (c >= 'a' && c <= 'z') l.push_back(c);
+    else if (c != ' ') return false;
+  }
+  if (l.empty() || l.size() > 32) return false;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (!app_id || !g_acct.signed_in || g_refresh_token.empty()) return false;
+    if (app_id == g_active_download || std::any_of(g_download_queue.begin(),
+        g_download_queue.end(), [app_id](const auto& job) { return job.app_id == app_id; }))
+      return false;
+    const auto item = std::find_if(g_items.begin(), g_items.end(),
+        [app_id](const auto& entry) { return entry.app_id == app_id; });
+    if (item == g_items.end() || g_download_queue.size() >= k_max_queued_downloads) return false;
+    g_download_queue.push_back({app_id, std::move(on_complete), "@lang:" + l});
+  }
+  start_next_steam_download();
+  return true;
+}
+
 bool steam_client_fetch_betas(uint32_t app_id) {
   {
     std::lock_guard<std::mutex> lock(g_mu);
@@ -2059,8 +2083,11 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
       at = comma + 1;
     }
   }
-  const bool is_beta = !branch.empty() && !is_pin;
-  const bool separate = is_beta || is_pin;  // its own game beside the current release
+  // "@lang:<language>" = the game's regional version (that language's depots)
+  const bool is_lang = branch.rfind("@lang:", 0) == 0;
+  const std::string lang = is_lang ? branch.substr(6) : std::string();
+  const bool is_beta = !branch.empty() && !is_pin && !is_lang;
+  const bool separate = is_beta || is_pin || is_lang;  // its own game beside the current release
   const std::string pin_tag = pins.empty() ? std::string() : std::to_string(pins[0].second);
   auto set_item_state = [app_id, separate](bool downloading, float pct,
                                  const std::string& st, bool installed = false,
@@ -2315,9 +2342,22 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
         log_line(("steam_dl[" + std::to_string(app_id) + "]: beta " + branch + " build " +
                   std::to_string(br->build_id)).c_str());
       }
+      if (is_lang) {
+        std::vector<std::string> langs;
+        trt_steam_list_languages(appinfo.at(app_id), &langs);
+        if (std::find(langs.begin(), langs.end(), lang) == langs.end()) {
+          std::string avail;
+          for (const auto& l : langs) avail += (avail.empty() ? "" : ", ") + l;
+          return fail("no " + lang + " version" +
+                      (avail.empty() ? std::string(" - this game has one version for every language")
+                                     : " - versions: " + avail));
+        }
+        log_line(("steam_dl[" + std::to_string(app_id) + "]: regional version " + lang).c_str());
+      }
       trt_steam_app_content content;
       if (!trt_steam_parse_app_content(appinfo.at(app_id), &content,
-                                       is_beta ? branch : std::string("public")))
+                                       is_beta ? branch : std::string("public"),
+                                       is_lang ? lang : std::string("english")))
         return fail("no supported public Windows depots found in Steam appinfo");
       if (is_pin) {
         // Download exactly the pinned depots at the pinned manifests.
@@ -2598,6 +2638,7 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
       std::string install_dir = games_dir + "\\" + sanitize_dirname(
           is_beta  ? title + " (Steam beta " + branch + ")"
           : is_pin ? title + " (Steam build " + pin_tag + ")"
+          : is_lang ? title + " (Steam language " + lang + ")"
                    : title);
       auto can_install_at = [app_id](const std::string& dir) {
         if (GetFileAttributesA(dir.c_str()) == INVALID_FILE_ATTRIBUTES) return true;
@@ -2778,6 +2819,7 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
       set_item_state(false, 1.0f,
                      is_beta  ? "Beta " + branch + " ready to play"
                      : is_pin ? "Old build " + pin_tag + " ready to play"
+                     : is_lang ? "Regional version (" + lang + ") ready to play"
                               : "Ready to Play",
                      true, install_dir);
       if (on_complete) {

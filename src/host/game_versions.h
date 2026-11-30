@@ -120,6 +120,20 @@ inline game_version parse_game_version(const std::string& name) {
         return v;
       }
     }
+    // "Title (Steam language polish)": a regional version
+    const auto lat = low.rfind("steam language ");
+    if (lat != std::string::npos && lat > 0) {
+      std::string l = name.substr(lat + 15);
+      while (!l.empty() && (l.back() == ')' || l.back() == ']' || l.back() == ' ')) l.pop_back();
+      const std::string base = detail::trim_tail(name.substr(0, lat));
+      if (!l.empty() && !base.empty() && l.find(' ') == std::string::npos) {
+        l[0] = (char)std::toupper((unsigned char)l[0]);
+        v.base = base;
+        v.tag = l;
+        v.age = 0;
+        return v;
+      }
+    }
     const auto at = low.rfind("steam beta ");
     if (at != std::string::npos && at > 0) {
       std::string br = name.substr(at + 11);

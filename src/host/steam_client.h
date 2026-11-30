@@ -78,6 +78,10 @@ bool steam_client_fetch_betas(uint32_t app_id);
 // ("Title (Steam build <manifest>)"), beside the current release.
 bool steam_client_download_build(uint32_t app_id, const std::string& depot_manifest_pairs,
                                  std::function<void()> on_complete = nullptr);
+// Install the game's regional version (its Steam language depots, e.g.
+// "polish", "japanese") as its own game: "Title (Steam language polish)".
+bool steam_client_download_language(uint32_t app_id, const std::string& language,
+                                    std::function<void()> on_complete = nullptr);
 
 // Snapshot current account + library items for UI/main loop (thread-safe).
 steam_account_snapshot steam_client_account();

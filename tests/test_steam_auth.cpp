@@ -245,6 +245,27 @@ int main() {
               branches[2].password_required && !branches[1].password_required,
           "betas are listed with build ids, descriptions and password flags");
 
+    // Regional versions: language depots replace the English ones
+    const std::string lang_vdf = std::string("\x01\0", 2) + R"vdf(
+      "2000" {
+        "depots" {
+          "2001" { "manifests" { "public" { "gid" "31" } } }
+          "2002" { "config" { "language" "english" } "manifests" { "public" { "gid" "32" } } }
+          "2003" { "config" { "language" "polish" } "manifests" { "public" { "gid" "33" } } }
+          "2004" { "config" { "language" "japanese,schinese" "oslist" "windows" } "manifests" { "public" { "gid" "34" } } }
+        }
+      })vdf";
+    trt_steam_app_content en, pl;
+    CHECK(trt_steam_parse_app_content(lang_vdf, &en) && en.depots.size() == 2 &&
+              en.depots[1].id == 2002, "English picks the shared and English depots");
+    CHECK(trt_steam_parse_app_content(lang_vdf, &pl, "public", "polish") && pl.depots.size() == 2 &&
+              pl.depots[0].id == 2001 && pl.depots[1].id == 2003,
+          "a regional version swaps in its language depot");
+    std::vector<std::string> langs;
+    CHECK(trt_steam_list_languages(lang_vdf, &langs) && langs.size() == 4 &&
+              langs[0] == "english" && langs[1] == "japanese" && langs[3] == "schinese",
+          "regional versions are listed");
+
     trt_steam_depot_layout layout;
     CHECK(trt_steam_add_depot_path(layout, "Content\\Assets.pak", {0, 0, false}) &&
               trt_steam_add_depot_path(layout, "Bin\\Game.exe", {1, 0, false}) &&

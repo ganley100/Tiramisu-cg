@@ -340,7 +340,8 @@ bool looks_like_path(const std::string& s) {
 // ---------------------------------------------------------------------------
 
 bool trt_steam_parse_app_content(const std::string& text, trt_steam_app_content* out,
-                                 const std::string& branch) {
+                                 const std::string& branch, const std::string& language_in) {
+  const std::string want_lang = language_in.empty() ? std::string("english") : lower(language_in);
   if (!out) return false;
   *out = {};
   std::vector<vdf_node> roots;
@@ -365,7 +366,7 @@ bool trt_steam_parse_app_content(const std::string& text, trt_steam_app_content*
     const auto* config = child(&node, "config");
     const auto os = value(child(config, "oslist"));
     const auto language = value(child(config, "language"));
-    if (!config_allows(os, "windows") || !config_allows(language, "english")) continue;
+    if (!config_allows(os, "windows") || !config_allows(language, want_lang.c_str())) continue;
     const auto arch = value(child(config, "osarch"));
     if (!arch.empty() && !depot.optional_dlc) {
       has_32 |= config_allows(arch, "32");
@@ -412,6 +413,33 @@ bool trt_steam_parse_app_content(const std::string& text, trt_steam_app_content*
     out->working_dir = value(child(selected_launch, "workingdir"));
   }
   return !out->depots.empty();
+}
+
+bool trt_steam_list_languages(const std::string& text, std::vector<std::string>* out) {
+  if (!out) return false;
+  out->clear();
+  std::vector<vdf_node> roots;
+  if (!app_nodes(text, &roots)) return false;
+  const vdf_node* depots = find_root(roots, "depots");
+  if (!depots) return false;
+  for (const auto& node : depots->kids) {
+    const auto* config = child(&node, "config");
+    if (!config_allows(value(child(config, "oslist")), "windows")) continue;
+    std::string list = lower(value(child(config, "language")));
+    size_t at = 0;
+    while (!list.empty() && at <= list.size()) {
+      size_t comma = list.find(',', at);
+      std::string l = list.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+      l.erase(std::remove_if(l.begin(), l.end(), [](unsigned char c) { return std::isspace(c); }), l.end());
+      if (!l.empty() && std::find(out->begin(), out->end(), l) == out->end()) out->push_back(l);
+      if (comma == std::string::npos) break;
+      at = comma + 1;
+    }
+  }
+  if (std::find(out->begin(), out->end(), "english") == out->end() && !out->empty())
+    out->push_back("english");
+  std::sort(out->begin(), out->end());
+  return !out->empty();
 }
 
 bool trt_steam_find_public_depot(const std::string& text, uint32_t depot_id,
