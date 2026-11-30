@@ -1197,16 +1197,27 @@ struct steam_grid {
   int cols, rows_vis, top_row;
 };
 int g_lib_grid_top = 0;  // first visible grid row (kept across frames)
+// Banners for All Games and PC; box art for console categories.
+inline bool lib_banner_mode() { return g_lib_platform.empty() || g_lib_platform == "pc"; }
 inline steam_grid steam_grid_get(int sel_pos) {
   steam_grid g{};
-  // Box-art shelf: 7 tall covers (2:3) per row, two rows on screen.
-  g.cols = 7;
-  g.gap = sx(26.0f);
-  g.vgap = sy(22.0f);
   g.x0 = sx(52.0f);
   g.y0 = sy(172.0f);
-  g.tile_h = sy(214.0f);
-  g.tile_w = g.tile_h * 2.0f / 3.0f;
+  if (lib_banner_mode()) {
+    // PC games (All Games / PC): Steam's 460x215 banners, 6 per row.
+    g.cols = 6;
+    g.gap = sx(16.0f);
+    g.vgap = sy(16.0f);
+    g.tile_w = (g_w - 2.0f * g.x0 - (float)(g.cols - 1) * g.gap) / (float)g.cols;
+    g.tile_h = g.tile_w * 215.0f / 460.0f;
+  } else {
+    // Console categories: 7 tall box-art covers (2:3) per row, two rows.
+    g.cols = 7;
+    g.gap = sx(26.0f);
+    g.vgap = sy(22.0f);
+    g.tile_h = sy(214.0f);
+    g.tile_w = g.tile_h * 2.0f / 3.0f;
+  }
   const float bottom = sy(640.0f);  // the title strip starts here
   g.rows_vis = std::max(1, (int)((bottom - g.y0 + g.vgap) / (g.tile_h + g.vgap)));
   const int sel_row = sel_pos / g.cols;
@@ -1289,19 +1300,22 @@ void draw_steam_grid(const std::vector<int>& view) {
       float w = G.tile_w, h = G.tile_h;
       const D2D1_COLOR_F acc = platform_rgb(g_games[i].platform);
       if (is_sel) {  // the selected cover grows a little
-        x -= sx(6.0f); y -= sy(6.0f); w += sx(12.0f); h += sy(12.0f);
+        const float k = lib_banner_mode() ? 0.04f : 0.08f;
+        x -= w * k * 0.5f; y -= h * k * 0.5f; w *= 1.0f + k; h *= 1.0f + k;
         for (int k = 3; k >= 1; --k)  // soft glow
           stroke_rrect(x - sc(2.0f * k), y - sc(2.0f * k), w + sc(4.0f * k), h + sc(4.0f * k),
                        sc(6.0f + 2.0f * k), tmp_brush(acc, 0.12f * (4 - k)), sc(3.0f));
       }
       const std::string& key = g_games[i].key_utf8;
-      ID2D1Bitmap* cov = get_cover_bitmap(key);
-      ID2D1Bitmap* hdr = cov ? nullptr : get_header_bitmap(key);
+      const bool banner = lib_banner_mode();
+      ID2D1Bitmap* hdr = banner ? get_header_bitmap(key) : nullptr;
+      ID2D1Bitmap* cov = hdr ? nullptr : get_cover_bitmap(key);
       ID2D1Bitmap* hero = (cov || hdr) ? nullptr : get_hero_bitmap(key);
-      const float rad = sc(5.0f);
+      if (!banner && !cov && !hero) hdr = get_header_bitmap(key);
+      const float rad = sc(banner ? 3.0f : 5.0f);
       fill_rrect(x, y, w, h, rad, steam_brush(kSteamTop));
-      if (cov) draw_clipped_cover(cov, x, y, w, h, rad, 1.0f, false, true);
-      else if (hdr) draw_clipped_cover(hdr, x, y, w, h, rad, 1.0f, false);
+      if (hdr) draw_clipped_cover(hdr, x, y, w, h, rad, 1.0f, false);
+      else if (cov) draw_clipped_cover(cov, x, y, w, h, rad, 1.0f, false, !banner);
       else if (hero) draw_clipped_cover(hero, x, y, w, h, rad, 1.0f, false);
       else
         text_out_line(g_f_body, x + sx(8.0f), y, w - sx(16.0f), h, g_games[i].name.c_str(),
