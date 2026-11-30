@@ -2021,9 +2021,14 @@ static int x86_pe32_runtime(x86_context* ctx, const char* module,
         uint32_t h = 0;
         const int is_ex = symbol[16] != 0;
         if (!is_ex) {
+            // GetModuleHandleW takes a UTF-16 name: read as a C string,
+            // L"kernel32.dll" became "k" (Spintires: GetProcAddress(k!...)
+            // failed, then the game hit its INT3 trap).
+            const bool wide = sym_eq(symbol, "GetModuleHandleW");
             if (!args[0]) {
                 h = ctx->image_va;
-            } else if (x86_read_cstr(ctx, args[0], name, sizeof(name))) {
+            } else if (wide ? x86_read_wstr(ctx, args[0], name, sizeof(name))
+                            : x86_read_cstr(ctx, args[0], name, sizeof(name))) {
                 h = x86_mod_handle(name);
             }
             *out = h;
