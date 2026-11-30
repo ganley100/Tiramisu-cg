@@ -382,8 +382,8 @@ inline library_layout lib_layout(const std::vector<lib_tab>& tabs) {
   for (int i = 0; i < l.tab_n; ++i) {
     // ~11.5 design px per uppercase char at the 18pt nav font, plus padding
     l.tab_x[i] = tx;
-    l.tab_w[i] = sx(11.5f) * (float)tabs[i].label.size() + sx(16.0f);
-    tx += l.tab_w[i] + sx(22.0f);
+    l.tab_w[i] = sx(10.5f) * (float)tabs[i].label.size() + sx(36.0f);
+    tx += l.tab_w[i] + sx(10.0f);
   }
   l.act_y = sy(112.0f);
   l.act_h = sy(34.0f);
@@ -1193,20 +1193,22 @@ void draw_home_backdrop() {
 // the active collection.
 // ---- 2016 Steam library (Library tab): 6-column grid of 460x215 headers ----
 struct steam_grid {
-  float x0, y0, tile_w, tile_h, gap;
+  float x0, y0, tile_w, tile_h, gap, vgap;
   int cols, rows_vis, top_row;
 };
 int g_lib_grid_top = 0;  // first visible grid row (kept across frames)
 inline steam_grid steam_grid_get(int sel_pos) {
   steam_grid g{};
-  g.cols = 6;
-  g.gap = sx(10.0f);
-  g.x0 = sx(44.0f);
-  g.y0 = sy(162.0f);
-  g.tile_w = (g_w - 2.0f * g.x0 - (float)(g.cols - 1) * g.gap) / (float)g.cols;
-  g.tile_h = g.tile_w * 215.0f / 460.0f;
-  const float bottom = sy(560.0f);  // the game strip starts here
-  g.rows_vis = std::max(1, (int)((bottom - g.y0 + g.gap) / (g.tile_h + g.gap)));
+  // Box-art shelf: 7 tall covers (2:3) per row, two rows on screen.
+  g.cols = 7;
+  g.gap = sx(26.0f);
+  g.vgap = sy(22.0f);
+  g.x0 = sx(52.0f);
+  g.y0 = sy(172.0f);
+  g.tile_h = sy(214.0f);
+  g.tile_w = g.tile_h * 2.0f / 3.0f;
+  const float bottom = sy(640.0f);  // the title strip starts here
+  g.rows_vis = std::max(1, (int)((bottom - g.y0 + g.vgap) / (g.tile_h + g.vgap)));
   const int sel_row = sel_pos / g.cols;
   int top = g_lib_grid_top;
   if (sel_row < top) top = sel_row;
@@ -1243,6 +1245,30 @@ ID2D1SolidColorBrush* steam_brush(int which) {
 enum { kSteamBg = 0, kSteamPanel, kSteamBlue, kSteamText, kSteamGreenDark, kSteamGreen,
        kSteamTop, kSteamGrey };
 
+// Per-console accent (chips, selection glow, backdrop tint).
+D2D1_COLOR_F platform_rgb(const std::string& p) {
+  uint32_t c = 0x16a34a;  // PC / all games: green
+  if (p == "ps3") c = 0x2563eb;
+  else if (p == "ps2") c = 0x3b82f6;
+  else if (p == "ps1") c = 0x9ca3af;
+  else if (p == "xbox") c = 0x22c55e;
+  else if (p == "xbox360") c = 0x84cc16;
+  return D2D1::ColorF(((c >> 16) & 255) / 255.0f, ((c >> 8) & 255) / 255.0f, (c & 255) / 255.0f, 1.0f);
+}
+ID2D1SolidColorBrush* tmp_brush(D2D1_COLOR_F c, float a = 1.0f) {
+  static ID2D1SolidColorBrush* b = nullptr;
+  if (!b && g_ctx) g_ctx->CreateSolidColorBrush(c, &b);
+  if (!b) return g_br_white;
+  c.a = a;
+  b->SetColor(c);
+  return b;
+}
+std::string lib_accent_platform() {
+  if (!g_lib_platform.empty()) return g_lib_platform;
+  if (g_selected >= 0 && g_selected < (int)g_games.size()) return g_games[g_selected].platform;
+  return "pc";
+}
+
 void draw_steam_grid(const std::vector<int>& view) {
   int sel_pos = 0;
   for (int p = 0; p < (int)view.size(); ++p)
@@ -1259,41 +1285,41 @@ void draw_steam_grid(const std::vector<int>& view) {
       const int i = view[pos];
       const int r = pos / G.cols - G.top_row, c = pos % G.cols;
       float x = G.x0 + (float)c * (G.tile_w + G.gap);
-      float y = G.y0 + (float)r * (G.tile_h + G.gap);
+      float y = G.y0 + (float)r * (G.tile_h + G.vgap);
       float w = G.tile_w, h = G.tile_h;
-      if (is_sel) {  // Steam's hover lift
-        x -= sx(4.0f); y -= sy(4.0f); w += sx(8.0f); h += sy(8.0f);
+      const D2D1_COLOR_F acc = platform_rgb(g_games[i].platform);
+      if (is_sel) {  // the selected cover grows a little
+        x -= sx(6.0f); y -= sy(6.0f); w += sx(12.0f); h += sy(12.0f);
+        for (int k = 3; k >= 1; --k)  // soft glow
+          stroke_rrect(x - sc(2.0f * k), y - sc(2.0f * k), w + sc(4.0f * k), h + sc(4.0f * k),
+                       sc(6.0f + 2.0f * k), tmp_brush(acc, 0.12f * (4 - k)), sc(3.0f));
       }
       const std::string& key = g_games[i].key_utf8;
-      ID2D1Bitmap* hdr = get_header_bitmap(key);
-      ID2D1Bitmap* hero = hdr ? nullptr : get_hero_bitmap(key);
-      ID2D1Bitmap* cov = (hdr || hero) ? nullptr : get_cover_bitmap(key);
-      const float rad = sc(2.0f);
-      if (hdr) draw_clipped_cover(hdr, x, y, w, h, rad, 1.0f, false);
+      ID2D1Bitmap* cov = get_cover_bitmap(key);
+      ID2D1Bitmap* hdr = cov ? nullptr : get_header_bitmap(key);
+      ID2D1Bitmap* hero = (cov || hdr) ? nullptr : get_hero_bitmap(key);
+      const float rad = sc(5.0f);
+      fill_rrect(x, y, w, h, rad, steam_brush(kSteamTop));
+      if (cov) draw_clipped_cover(cov, x, y, w, h, rad, 1.0f, false, true);
+      else if (hdr) draw_clipped_cover(hdr, x, y, w, h, rad, 1.0f, false);
       else if (hero) draw_clipped_cover(hero, x, y, w, h, rad, 1.0f, false);
-      else if (cov) draw_clipped_cover(cov, x, y, w, h, rad, 1.0f, false, true);
-      else {
-        fill_rrect(x, y, w, h, rad, steam_brush(kSteamPanel));
+      else
         text_out_line(g_f_body, x + sx(8.0f), y, w - sx(16.0f), h, g_games[i].name.c_str(),
-                      steam_brush(kSteamText), DWRITE_TEXT_ALIGNMENT_CENTER,
+                      g_br_white, DWRITE_TEXT_ALIGNMENT_CENTER,
                       DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
-      }
-      // platform / USB tags bottom-right (version tags are not drawn on tiles)
-      float bx = x + w - sx(50.0f);
-      auto badge = [&](const wchar_t* txt) {
-        fill_rrect(bx, y + h - sy(26.0f), sx(44.0f), sy(20.0f), sy(2.0f), steam_brush(kSteamTop));
-        text_out_line(g_f_btn, bx, y + h - sy(26.0f), sx(44.0f), sy(20.0f), txt,
-                      steam_brush(kSteamBlue), DWRITE_TEXT_ALIGNMENT_CENTER,
+      if (g_games[i].is_external) {
+        fill_rrect(x + w - sx(44.0f), y + h - sy(24.0f), sx(38.0f), sy(18.0f), sy(4.0f),
+                   steam_brush(kSteamTop));
+        text_out_line(g_f_btn, x + w - sx(44.0f), y + h - sy(24.0f), sx(38.0f), sy(18.0f),
+                      L"USB", g_br_white, DWRITE_TEXT_ALIGNMENT_CENTER,
                       DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        bx -= sx(50.0f);
-      };
-      if (g_games[i].platform != kPlatformPC) badge(platform_label(g_games[i].platform));
-      if (g_games[i].is_external) badge(L"USB");
+      }
       if (is_sel) {
-        stroke_rrect(x - sc(2.0f), y - sc(2.0f), w + sc(4.0f), h + sc(4.0f), rad + sc(2.0f),
-                     steam_brush(kSteamBlue), sc(3.0f));
-      } else if (ptr_in(x, y, w, h)) {
-        stroke_rrect(x, y, w, h, rad, steam_brush(kSteamText), sc(1.2f));
+        stroke_rrect(x - sc(1.5f), y - sc(1.5f), w + sc(3.0f), h + sc(3.0f), rad + sc(1.5f),
+                     tmp_brush(acc), sc(3.5f));
+      } else {
+        stroke_rrect(x, y, w, h, rad, tmp_brush(acc, ptr_in(x, y, w, h) ? 0.9f : 0.35f),
+                     sc(1.5f));
       }
     }
   }
@@ -1546,16 +1572,22 @@ void draw_library_screen() {
   const int act_tab = lib_active_tab(tabs);
 
   // ---- collection tabs: ALL GAMES n | PC n | PS3 n | USB / DRIVES n ----
-  for (int i = 0; i < L.tab_n; ++i) {
+  for (int i = 0; i < L.tab_n; ++i) {  // category chips
     const bool act = (i == act_tab);
     const bool hov = !act && ptr_in(L.tab_x[i], L.tab_y, L.tab_w[i], L.tab_h);
-    text_out_line(g_f_nav, L.tab_x[i], L.tab_y, L.tab_w[i], L.tab_h - sy(6.0f),
-                  tabs[i].label.c_str(), act ? g_br_white : (hov ? g_br_sub : g_br_dim),
-                  DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    const float r = L.tab_h * 0.5f;
     if (act) {
-      fill_rrect(L.tab_x[i], L.tab_y + L.tab_h - sy(4.0f), L.tab_w[i] - sx(14.0f),
-                 sy(3.0f), sy(1.5f), g_br_accent);
+      fill_rrect(L.tab_x[i], L.tab_y, L.tab_w[i], L.tab_h, r,
+                 tmp_brush(platform_rgb(tabs[i].platform.empty() || tabs[i].platform == "usb"
+                                            ? "pc" : tabs[i].platform)));
+    } else {
+      fill_rrect(L.tab_x[i], L.tab_y, L.tab_w[i], L.tab_h, r, g_br_pill_bg);
+      stroke_rrect(L.tab_x[i], L.tab_y, L.tab_w[i], L.tab_h, r,
+                   hov ? g_br_border_hi : g_br_border, sc(1.0f));
     }
+    text_out_line(g_f_nav, L.tab_x[i], L.tab_y, L.tab_w[i], L.tab_h, tabs[i].label.c_str(),
+                  act || hov ? g_br_white : g_br_sub, DWRITE_TEXT_ALIGNMENT_CENTER,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
   }
 
   // ---- add-game actions (were the left rail) ----
@@ -1689,9 +1721,38 @@ void draw_library_screen() {
                   DWRITE_TEXT_ALIGNMENT_CENTER);
   } else {
     draw_steam_grid(view);
-    // separator + game strip (2016 Steam game page bar)
-    fill_rrect(sx(44.0f), sy(556.0f), g_w - sx(88.0f), sy(1.5f), 0.0f, steam_brush(kSteamPanel));
-    draw_game_row(steam_strip_layout(), view, true, false);
+    // selected game: big title, tag pills, preview art on the right
+    if (g_selected >= 0 && g_selected < (int)g_games.size()) {
+      const ui_game& gm = g_games[g_selected];
+      const D2D1_COLOR_F acc = platform_rgb(gm.platform);
+      text_out_line(g_f_hero_md, sx(52.0f), sy(644.0f), g_w * 0.62f, sy(56.0f), gm.name.c_str(),
+                    g_br_white, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    true);
+      float px = sx(52.0f);
+      const float py = sy(706.0f), ph = sy(26.0f);
+      auto pill = [&](const std::wstring& t, bool filled) {
+        if (t.empty()) return;
+        const float pw = sx(9.0f) * (float)t.size() + sx(26.0f);
+        fill_rrect(px, py, pw, ph, ph * 0.5f, filled ? tmp_brush(acc) : g_br_pill_bg);
+        text_out_line(g_f_small, px, py, pw, ph, t.c_str(), g_br_white,
+                      DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        px += pw + sx(8.0f);
+      };
+      pill(platform_label(gm.platform), true);
+      pill(gm.version_tag, false);
+      pill(gm.engine_type, false);
+      if (gm.is_external) pill(gm.source_badge, false);
+      // preview art (hero / header) bottom right
+      ID2D1Bitmap* pv = get_hero_bitmap(gm.key_utf8);
+      if (!pv) pv = get_header_bitmap(gm.key_utf8);
+      if (pv) {
+        const float pw = sx(300.0f), phh = sy(150.0f);
+        const float pvx = g_w - sx(52.0f) - pw, pvy = sy(612.0f);
+        stroke_rrect(pvx - sc(3.0f), pvy - sc(3.0f), pw + sc(6.0f), phh + sc(6.0f), sc(9.0f),
+                     tmp_brush(acc, 0.45f), sc(4.0f));
+        draw_clipped_cover(pv, pvx, pvy, pw, phh, sc(6.0f), 1.0f, false);
+      }
+    }
   }
   draw_controller_footer({{L'A', L"Play"},
                           {L'X', L"Switch Exe"},
@@ -1705,26 +1766,36 @@ void draw_library_screen() {
 void draw_library_backdrop() {
   // Same full-screen art as Home (PS4 style); not behind the USB list.
   if (g_lib_filter != 0) return;
-  // 2016 Steam: dark blue body with a lighter band behind the top
+  // Near-black body with a soft glow of the console's colour from the top.
+  g_ctx->FillRectangle(D2D1::RectF(0, 0, g_w, g_h), tmp_brush(D2D1::ColorF(0.035f, 0.04f, 0.05f)));
   static ID2D1LinearGradientBrush* grad = nullptr;
   if (!grad && g_ctx) {
-    D2D1_GRADIENT_STOP stops[3] = {
-        {0.0f, D2D1::ColorF(0x2a / 255.0f, 0x47 / 255.0f, 0x5e / 255.0f, 1.0f)},
-        {0.35f, D2D1::ColorF(0x1b / 255.0f, 0x28 / 255.0f, 0x38 / 255.0f, 1.0f)},
-        {1.0f, D2D1::ColorF(0x17 / 255.0f, 0x1a / 255.0f, 0x21 / 255.0f, 1.0f)}};
+    D2D1_GRADIENT_STOP stops[2] = {{0.0f, D2D1::ColorF(1, 1, 1, 1)}, {1.0f, D2D1::ColorF(1, 1, 1, 0)}};
     ID2D1GradientStopCollection* coll = nullptr;
-    if (SUCCEEDED(g_ctx->CreateGradientStopCollection(stops, 3, &coll))) {
+    if (SUCCEEDED(g_ctx->CreateGradientStopCollection(stops, 2, &coll))) {
       g_ctx->CreateLinearGradientBrush(
-          D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, 1080)),
-          coll, &grad);
+          D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, 1)), coll,
+          &grad);
       coll->Release();
     }
   }
   if (grad) {
-    grad->SetEndPoint(D2D1::Point2F(0, g_h));
-    g_ctx->FillRectangle(D2D1::RectF(0, 0, g_w, g_h), grad);
-  } else {
-    g_ctx->FillRectangle(D2D1::RectF(0, 0, g_w, g_h), steam_brush(kSteamBg));
+    grad->SetStartPoint(D2D1::Point2F(0, 0));
+    grad->SetEndPoint(D2D1::Point2F(g_w * 0.25f, g_h * 0.9f));
+    grad->SetOpacity(0.22f);
+    // tint: draw the white ramp through a coloured layer
+    const D2D1_COLOR_F acc = platform_rgb(lib_accent_platform());
+    ID2D1Layer* layer = nullptr;
+    g_ctx->CreateLayer(nullptr, &layer);
+    if (layer) {
+      g_ctx->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), nullptr,
+                                             D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                             D2D1::IdentityMatrix(), 1.0f, grad),
+                       layer);
+      g_ctx->FillRectangle(D2D1::RectF(0, 0, g_w, g_h), tmp_brush(acc));
+      g_ctx->PopLayer();
+      layer->Release();
+    }
   }
 }
 
@@ -3230,14 +3301,11 @@ ui_click ui_hit_test(int x, int y) {
       for (int pos = first; pos < last; ++pos) {
         const int r = pos / G.cols - G.top_row, c = pos % G.cols;
         const float x = G.x0 + (float)c * (G.tile_w + G.gap);
-        const float y = G.y0 + (float)r * (G.tile_h + G.gap);
+        const float y = G.y0 + (float)r * (G.tile_h + G.vgap);
         if (hits(x, y, G.tile_w, G.tile_h))
           return pos == sel_pos ? ui_click{ui_click_type::play, view[pos]}
                                 : ui_click{ui_click_type::select_game, view[pos]};
       }
-      // strip buttons: same rectangles as draw_game_row's buttons
-      const ui_click c = row_hit(steam_strip_layout(), view, true);
-      if (c.type != ui_click_type::none) return c;
     }
   } else if (g_screen == UI_GOG) {
     const gog_layout L = gog_layout_get();
