@@ -2,6 +2,7 @@
 // Automatic local + Steam CDN game cover art loader (premultiplied BGRA for D2D).
 #include "cover_art.h"
 #include "game_versions.h"
+#include "mini_json.h"
 #include "host_log.h"
 #include "platforms.h"
 #include "settings.h"
@@ -23,6 +24,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <mutex>
 #include <set>
 #include <string>
@@ -757,7 +759,52 @@ void cover_worker_loop() {
     //     SteamGridDB 460x215 / 920x430 grid.
     if (want_header) {
       std::vector<uint8_t> hb;
-      if (resolved_id > 0) {
+      // An old build / beta of a Steam game (installed with a
+      // .tiramisu\steam_branch.txt marker) gets the banner from back then:
+      // the Internet Archive's earliest saved copy of its Steam header
+      // (or the one closest to .tiramisu\build_date.txt, YYYYMMDD).
+      if (resolved_id > 0 && !job.game_dir.empty() &&
+          GetFileAttributesA((job.game_dir + "\\.tiramisu\\steam_branch.txt").c_str()) !=
+              INVALID_FILE_ATTRIBUTES) {
+        std::string when = "2005";
+        {
+          std::ifstream bd(job.game_dir + "\\.tiramisu\\build_date.txt");
+          std::string d;
+          if (bd >> d && d.size() >= 4 && d.size() <= 14 &&
+              d.find_first_not_of("0123456789") == std::string::npos)
+            when = d;
+        }
+        const std::string id_s = std::to_string(resolved_id);
+        std::string best_url, best_ts;
+        for (const char* host : {"cdn.akamai.steamstatic.com", "steamcdn-a.akamaihd.net",
+                                 "cdn.cloudflare.steamstatic.com"}) {
+          const std::string orig = std::string(host) + "/steam/apps/" + id_s + "/header.jpg";
+          std::vector<uint8_t> js;
+          if (!http_get_bytes("https://archive.org/wayback/available?url=" + orig +
+                                  "&timestamp=" + when, &js))
+            continue;
+          json::value v;
+          if (!json::parse(std::string(js.begin(), js.end()), &v)) continue;
+          const json::value& c = v["archived_snapshots"]["closest"];
+          const std::string ts = c["timestamp"].as_string();
+          if (!c["available"].as_bool() || c["status"].as_string() != "200" || ts.size() != 14)
+            continue;
+          // closest to the wanted date: the earliest when no date is known
+          auto dist = [&](const std::string& t) {
+            const double a = atof(t.substr(0, 8).c_str()), b = atof((when + "0101").substr(0, 8).c_str());
+            return a > b ? a - b : b - a;
+          };
+          if (best_ts.empty() || dist(ts) < dist(best_ts)) {
+            best_ts = ts;
+            best_url = "https://web.archive.org/web/" + ts + "id_/https://" + orig;
+          }
+        }
+        if (!best_url.empty() && http_get_bytes(best_url, &hb) && hb.size() > 1000)
+          log_line(("cover_art: old banner (" + best_ts.substr(0, 8) + ") for " + job.game_name).c_str());
+        else
+          hb.clear();
+      }
+      if (hb.empty() && resolved_id > 0) {
         const std::string id_s = std::to_string(resolved_id);
         for (const std::string& u :
              {"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/" + id_s +
