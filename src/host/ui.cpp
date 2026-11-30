@@ -1197,8 +1197,9 @@ struct steam_grid {
   int cols, rows_vis, top_row;
 };
 int g_lib_grid_top = 0;  // first visible grid row (kept across frames)
-// Banners for All Games and PC; box art for console categories.
-inline bool lib_banner_mode() { return g_lib_platform.empty() || g_lib_platform == "pc"; }
+// Every category uses 460x215 banners (Steam header, SteamGridDB header,
+// else the box art cropped); the box-art layout below stays for reference.
+inline bool lib_banner_mode() { return true; }
 inline steam_grid steam_grid_get(int sel_pos) {
   steam_grid g{};
   g.x0 = sx(52.0f);
