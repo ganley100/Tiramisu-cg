@@ -1844,6 +1844,41 @@ static uint32_t x86_mod_handle(const char* name) {
     return e.h;
 }
 
+// A real 32-bit DLL for `name`: one already mapped (the game's own or the
+// 32-bit runtime in x86\), or - with `load` - one found on the DLL search
+// path, mapped now with its DllMain run on this engine. Its handle is its
+// guest base, so GetProcAddress returns the real export (emulated code calling
+// emulated code) instead of a 64-bit bridge. 0 when there is no such DLL.
+static uint32_t x86_pe32_module(x86_context* ctx, const char* name, bool load) {
+    if (!name || !name[0]) return 0;
+    trt_image* img = trt_images_find(name);
+    if (img && img->is_pe32) return img->guest_base;
+    if (img || !load) return 0;
+    char path[1024];
+    if (trt_runtime_find_dll(name, path, sizeof(path)) != 0) return 0;
+    img = trt_load_pe(path, name, 1);
+    if (!img || !img->is_pe32) return 0;
+    // DllMain (and TLS callbacks) of it and of the DLLs it pulled in
+    trt_image* dlls[64];
+    int run_entry[64];
+    const int n = trt_images_take_pe32_pending(dlls, run_entry, 64);
+    for (int i = 0; i < n; ++i) {
+        const trt_image* d = dlls[i];
+        if (!d || !d->is_pe32) continue;
+        const uint32_t a[3] = {d->guest_base, 1u, 0u};  // DLL_PROCESS_ATTACH
+        for (int t = 0; t < d->tls_callback_count; ++t)
+            x86_call_guest(ctx, d->guest_base + (uint32_t)d->tls_callback_rvas[t], a, 3);
+        if (run_entry[i] && d->entry_rva) {
+            const uint32_t r = x86_call_guest(ctx, d->guest_base + d->entry_rva, a, 3);
+            char line[200];
+            snprintf(line, sizeof(line), "x86: LoadLibrary DllMain(PROCESS_ATTACH) image@%08X eax=%u",
+                     d->guest_base, r);
+            if (ctx->log) ctx->log(line);
+        }
+    }
+    return img->guest_base;
+}
+
 static bool x86_read_cstr(x86_context* ctx, uint32_t va, char* out, size_t cap) {
     if (!ctx->mem.base || !va || cap == 0) return false;
     for (size_t i = 0; i + 1 < cap; i++) {
@@ -2029,7 +2064,8 @@ static int x86_pe32_runtime(x86_context* ctx, const char* module,
                 h = ctx->image_va;
             } else if (wide ? x86_read_wstr(ctx, args[0], name, sizeof(name))
                             : x86_read_cstr(ctx, args[0], name, sizeof(name))) {
-                h = x86_mod_handle(name);
+                h = x86_pe32_module(ctx, name, false);
+                if (!h) h = x86_mod_handle(name);
             }
             *out = h;
             return 1;
@@ -2039,7 +2075,12 @@ static int x86_pe32_runtime(x86_context* ctx, const char* module,
         } else {
             if (args[1]) x86_read_wstr(ctx, args[1], name, sizeof(name));
         }
-        h = name[0] ? x86_mod_handle(name) : ctx->image_va;
+        if (name[0]) {
+            h = x86_pe32_module(ctx, name, false);
+            if (!h) h = x86_mod_handle(name);
+        } else {
+            h = ctx->image_va;
+        }
         if (args[2]) x86_mem_write32(ctx, args[2], h);
         *out = h ? 1 : 0;
         return 1;
@@ -2050,6 +2091,15 @@ static int x86_pe32_runtime(x86_context* ctx, const char* module,
         const bool wide = symbol[strlen(symbol) - 1] == 'W';
         if (wide) x86_read_wstr(ctx, args[0], name, sizeof(name));
         else x86_read_cstr(ctx, args[0], name, sizeof(name));
+        const uint32_t real = x86_pe32_module(ctx, name, true);
+        if (real) {
+            char line[256];
+            snprintf(line, sizeof(line), "x86: LoadLibrary(\"%s\") -> 32-bit DLL image 0x%08X",
+                     name, real);
+            if (ctx->log) ctx->log(line);
+            *out = real;
+            return 1;
+        }
         const uint32_t h = x86_mod_handle(name);
         char line[256];
         snprintf(line, sizeof(line),
@@ -2397,8 +2447,9 @@ extern "C" uint32_t x86_dispatch_import(x86_context* ctx, int trap_index,
         nargs = trt_dynamic_deduce_arg_count(module, symbol);
         char buf[256];
         snprintf(buf, sizeof(buf),
-                 "x86_bridge: [AUTONOMOUS SYNTHESIS] %s!%s deduced stdcall nargs=%d",
-                 module, symbol ? symbol : "?", nargs);
+                 "x86_bridge: [AUTONOMOUS SYNTHESIS] %s!%s deduced %s nargs=%d",
+                 module, symbol ? symbol : "?",
+                 (cdecl_call || is_crt_module(module)) ? "cdecl" : "stdcall", nargs);
         if (ctx->log) ctx->log(buf);
     }
 
