@@ -7,7 +7,6 @@
 #include "audio_codecs.h"
 #include "acm_codec.h"
 #include "bridge_fmod_studio.h"
-#include "fsb_vorbis_setups.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -35,14 +34,11 @@ int stb_vorbis_get_frame_short_interleaved(stb_vorbis* f, int num_c,
 
 namespace {
 
+// Vorbis setup packets are Apache-2.0 data and are not compiled into this
+// GPL-2.0 build: they load at runtime from the FMOD setup folder
+// (bridge_fmod_studio.cpp, trt_fmod_set_vorbis_setup_dir).
 static const u8* find_vorbis_setup(u32 crc, size_t* len_out) {
-  for (size_t i = 0; i < sizeof(kFsbVorbisSetups) / sizeof(kFsbVorbisSetups[0]); ++i) {
-    if (kFsbVorbisSetups[i].crc == crc) {
-      *len_out = kFsbVorbisSetups[i].len;
-      return kFsbVorbisSetups[i].data;
-    }
-  }
-  return nullptr;
+  return trt_fmod_find_vorbis_setup(crc, len_out);
 }
 
 static void vorbis_id_header(u8 out[30], int channels, u32 rate) {

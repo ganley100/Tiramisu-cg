@@ -508,6 +508,13 @@ bool fsb_parse(FILE* f, u64 fsb_off, u64 file_bytes, fsb_bank* out) {
 // Where vorbis_setup_<CRC>.bin files are read from (the host passes
 // LocalState\fmod). TIRAMISU_VORBIS_SETUP_DIR overrides it for the offline
 // gate, which decodes real Celeste banks when they are present.
+extern "C" const unsigned char* trt_fmod_find_vorbis_setup(unsigned int crc, size_t* len_out) {
+  size_t n = 0;
+  const u8* p = find_vorbis_setup((u32)crc, &n);
+  if (len_out) *len_out = p ? n : 0;
+  return p;
+}
+
 extern "C" void trt_fmod_set_vorbis_setup_dir(const char* dir) {
   std::lock_guard<std::mutex> lk(g_vorbis_setup_mu);
   const char* env = getenv("TIRAMISU_VORBIS_SETUP_DIR");

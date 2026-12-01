@@ -366,6 +366,9 @@ void trt_fsb5_set_console_decode(int on);
 // Folder holding vorbis_setup_<CRC32 hex>.bin (FSB5 Vorbis setup packets,
 // supplied by the user; not shipped). TIRAMISU_VORBIS_SETUP_DIR overrides it.
 void trt_fmod_set_vorbis_setup_dir(const char* dir);
+// One setup packet by CRC32, loaded from that folder (nullptr when the file
+// is missing). Shared by the FMOD Studio bridge and audio_codecs.cpp.
+const unsigned char* trt_fmod_find_vorbis_setup(unsigned int crc, size_t* len_out);
 
 #ifdef __cplusplus
 }
