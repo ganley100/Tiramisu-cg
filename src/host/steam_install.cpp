@@ -34,8 +34,9 @@ steam_local_install inspect_steam_install(const std::string& game_dir) {
     std::ifstream file(launch_path, std::ios::binary);
     char buffer[1024]{};
     if (!file.getline(buffer, sizeof(buffer))) return local;
-    launch.assign(buffer, static_cast<size_t>(file.gcount()) - (file.eof() ? 0 : 1));
-    if (!launch.empty() && launch.back() == '\r') launch.pop_back();
+    launch = buffer;
+    while (!launch.empty() && (launch.back() == '\r' || launch.back() == '\n' || launch.back() == ' '))
+      launch.pop_back();
     if (!trt_steam_normalize_content_path(launch, &launch)) return local;
   }
   if (trt_find_guest_executable(game_dir.c_str(), has_launch_file ? launch.c_str() : nullptr,

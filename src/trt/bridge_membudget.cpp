@@ -27,7 +27,7 @@
 // refusal code (ERROR_NOT_ENOUGH_MEMORY, 8 — not 1455).
 //
 // Budget: env TRT_MEM_BUDGET_MB, default 5120 (5 GB), clamped 1..16384.
-// VA budget: env TRT_MEM_VA_BUDGET_MB, default 65536 (64 GB), clamped
+// VA budget: env TRT_MEM_VA_BUDGET_MB, default 1048576 (1 TB), clamped
 // 1024..1048576. Both read once per process (like the TRT_MAX_MAPS
 // ceiling) so a test that needs a small budget re-execs itself with the
 // env set.
@@ -89,14 +89,14 @@ u64 get_active_budget_bytes() {
 }
 
 u64 budget_va_bytes_once() {
-  // VA is cheap until it isn't: a game that reserves a 100 GB arena (or a
-  // runaway reserve loop) must hear about it before the address space is
-  // gone. 64 GB is far above any legitimate game's reservation footprint
-  // (Unity-class arenas are single-digit GB) — this is a tripwire, not a
-  // tight cap.
+  // VA is cheap until it isn't: a game that reserves a runaway reserve loop
+  // must hear about it before the address space is gone. 1 TB (1048576 MB)
+  // accommodates modern runtimes (V8/Chromium/Electron 64GB pointer compression
+  // cages, WASM memory cages, Rust/Go arenas) while still guarding against
+  // runaway loops in a 128 TB 64-bit user address space.
   static const u64 budget = [] {
     const char* env = getenv("TRT_MEM_VA_BUDGET_MB");
-    u64 mb = 65536;  // 64 GB of virtual address space
+    u64 mb = 1048576;  // 1 TB of virtual address space
     if (env && *env) {
       const long long v = atoll(env);
       if (v > 0) mb = (u64)v;

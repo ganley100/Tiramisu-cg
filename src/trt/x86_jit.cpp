@@ -201,7 +201,8 @@ static int jit_decode(x86_context* c, uint32_t va, jit_op* op) {
             if (!op->is_mem && !byte) op->src = op->rm; // dst <- rm
             if (!op->is_mem && byte) op->src = op->rm;
         } else {
-            op->kind = byte ? J_MOV8_MR : J_MOV_MR;
+            op->kind = byte ? (op->is_mem ? J_MOV8_MR : J_MOV8_RR)
+                            : (op->is_mem ? J_MOV_MR : J_MOV_RR);
             if (!op->is_mem) {
                 op->dst = op->rm;
                 op->src = (uint8_t)reg;
@@ -624,22 +625,28 @@ int x86_jit_step(x86_context* c) {
             break;
         }
 
-        case J_PUSH_R:
+        case J_PUSH_R: {
+            const uint32_t value = *R[op.dst];
             c->regs.esp -= 4;
-            x86_mem_write32(c, c->regs.esp, *R[op.dst]);
+            x86_mem_write32(c, c->regs.esp, value);
             break;
-        case J_POP_R:
-            *R[op.dst] = x86_mem_read32(c, c->regs.esp);
+        }
+        case J_POP_R: {
+            const uint32_t value = x86_mem_read32(c, c->regs.esp);
             c->regs.esp += 4;
+            *R[op.dst] = value;
             break;
+        }
         case J_PUSH_I:
             c->regs.esp -= 4;
             x86_mem_write32(c, c->regs.esp, op.imm);
             break;
-        case J_PUSH_RM:
+        case J_PUSH_RM: {
+            const uint32_t value = op.is_mem ? x86_mem_read32(c, ea) : *R[op.rm];
             c->regs.esp -= 4;
-            x86_mem_write32(c, c->regs.esp, op.is_mem ? x86_mem_read32(c, ea) : *R[op.rm]);
+            x86_mem_write32(c, c->regs.esp, value);
             break;
+        }
 
         case J_MOVZX8:
             *R[op.dst] = op.is_mem ? (uint32_t)x86_mem_read8(c, ea) : (uint32_t)*jit_r8(c, op.rm);

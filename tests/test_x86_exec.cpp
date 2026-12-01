@@ -14,6 +14,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <ctime>
+#include <initializer_list>
 
 extern "C" uint32_t x86_dispatch_import(x86_context* ctx, int trap_index,
                                        const char* module, const char* symbol,
@@ -569,7 +570,10 @@ int main() {
         CHECK(x86_is_cdecl("kernel32", "Sleep") == 0, "Sleep classified __stdcall");
         CHECK(x86_arg_count("kernel32", "CreateFileW") == 7, "CreateFileW arg count 7");
         CHECK(x86_arg_count("user32", "CreateWindowExW") == 12, "CreateWindowExW arg count 12");
-        CHECK(x86_arg_count("d3d11", "D3D11CreateDevice") == 7, "D3D11CreateDevice arg count 7");
+        // D3D11CreateDevice takes 10 arguments (adapter, driver type, software,
+        // flags, feature levels, level count, SDK version, device, level,
+        // context); the table carried 7, which under-popped a PE32 guest.
+        CHECK(x86_arg_count("d3d11", "D3D11CreateDevice") == 10, "D3D11CreateDevice arg count 10");
         CHECK(x86_arg_count("kernel32", "TlsSetValue") == 2, "TlsSetValue arg count 2");
     }
 
@@ -1053,6 +1057,44 @@ int main() {
                   "both immediate widths use the displacement before the operand value");
             x86_mem_free(&c);
         }
+    }
+
+    printf("== PE32 stack-pointer operand ordering ==\n");
+    {
+        const uint8_t code[] = {
+            0x54,             // push esp
+            0x58,             // pop eax
+            0xFF, 0xF4,       // push esp (ModRM register form)
+            0x59,             // pop ecx
+            0x68, 0x00, 0xE0, 0x10, 0x00, // push 0x0010E000
+            0x5C,             // pop esp
+            0x89, 0xE2,       // mov edx, esp
+            0xF4,             // hlt
+        };
+        x86_context cpu;
+        for (int jit : {0, 1}) {
+            run_prog(&cpu, code, sizeof(code), jit, 100);
+            CHECK(cpu.execution == X86_EXEC_OK && cpu.regs.eax == 0x0010F000 &&
+                      cpu.regs.ecx == 0x0010F000 && cpu.regs.edx == 0x0010E000,
+                  jit ? "JIT handles PUSH and POP ESP ordering" :
+                        "interpreter handles PUSH and POP ESP ordering");
+            x86_mem_free(&cpu);
+        }
+    }
+
+    printf("== JIT: register-destination MOV encodings ==\n");
+    {
+        const uint8_t code[] = {
+            0xB8, 0x78, 0x56, 0x34, 0x12, // mov eax, 0x12345678
+            0x88, 0xC7,                   // mov bh, al
+            0x89, 0xDA,                   // mov edx, ebx
+            0xF4,                         // hlt
+        };
+        x86_context cpu;
+        run_prog(&cpu, code, sizeof(code), 1, 100);
+        CHECK(cpu.execution == X86_EXEC_OK && cpu.regs.edx == 0x7800,
+              "MOV r/m8,r8 and MOV r/m32,r32 both handle register destinations");
+        x86_mem_free(&cpu);
     }
 
     printf("== JIT: memory operands, CMP/JE, value round-trip ==\n");

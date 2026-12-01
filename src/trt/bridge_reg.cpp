@@ -217,10 +217,14 @@ void delete_value(reg_key* key, const char* name) {
 
 // ------------------------------------------------------------- persistence
 
-void host_path_of_hive(char* out, size_t cap) {
+void host_path_of_hive(char* out, size_t cap, int for_write = 0) {
   out[0] = 0;
-  if (!g_hive_path[0]) return;
-  if (trt_vfs_resolve_utf16(g_hive_path, out, cap) != 0) return;
+  if (!g_hive_path[0]) {
+    static const u16 k_def_hive[] = {'c', ':', '\\', 'r', 'e', 'g', 'i', 's', 't', 'r', 'y', '.', 'h', 'i', 'v', 'e', 0};
+    for (size_t i = 0; i < sizeof(k_def_hive) / sizeof(k_def_hive[0]); ++i)
+      g_hive_path[i] = k_def_hive[i];
+  }
+  if (trt_vfs_resolve_utf16_rw(g_hive_path, for_write, out, cap) != 0) return;
 }
 
 // full path of a key under its root ("Software\\Tiramisu", "" for a root)
@@ -263,7 +267,7 @@ bool hex_decode(const char* hex, u8* out, size_t cap, u32* size) {
 
 void write_hive() {
   char host[512];
-  host_path_of_hive(host, sizeof(host));
+  host_path_of_hive(host, sizeof(host), 1);
   if (!host[0]) return;
   FILE* f = fopen(host, "wb");
   if (!f) return;
@@ -350,7 +354,7 @@ void load_hive() {
   }
   seed_registry();  // before the persisted hive: real values win over seeds
   char host[512];
-  host_path_of_hive(host, sizeof(host));
+  host_path_of_hive(host, sizeof(host), 0);
   if (!host[0]) return;
   FILE* f = fopen(host, "rb");
   if (!f) return;

@@ -1101,8 +1101,13 @@ static int TRT_GUEST_ABI host_d3d12_submit(const trt_d3d12_submit_desc* sd) {
   if (!g_ctx || g_in_d3d12) return (int)E_FAIL;  // no D3D11 path while D3D12 swap is active
   for (u32 i = 0; i < sd->count && sd->draws; ++i) {
     const auto& d = sd->draws[i];
-    g_ctx->DrawInstanced(d.vertices, d.instances,
-                         d.start_vertex, d.start_instance);
+    if (d.is_indexed) {
+      g_ctx->DrawIndexedInstanced(d.vertices, d.instances,
+                                  d.start_vertex, d.base_vertex, d.start_instance);
+    } else {
+      g_ctx->DrawInstanced(d.vertices, d.instances,
+                           d.start_vertex, d.start_instance);
+    }
   }
   return (int)S_OK;
 }

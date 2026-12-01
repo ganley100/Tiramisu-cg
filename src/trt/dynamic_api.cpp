@@ -157,8 +157,16 @@ uint64_t trt_dynamic_deduce_return_val(const char* module, const char* symbol) {
   }
   if (strncmp(symbol, "Crashpad_", 9) == 0 ||
       strncmp(symbol, "Breakpad_", 9) == 0 ||
-      strncmp(symbol, "sentry_", 7) == 0) {
+      strncmp(symbol, "sentry_", 7) == 0 ||
+      strcmp(symbol, "crs_start_handler") == 0) {
     return 0;
+  }
+
+  // TPM Base Services (tbs.dll) - returns TBS_E_TPM_NOT_FOUND (0x80284001)
+  if ((module && strcmp(module, "tbs.dll") == 0) ||
+      strncmp(symbol, "Tbsi_", 5) == 0 ||
+      strncmp(symbol, "Tbsip_", 6) == 0) {
+    return 0x80284001u;
   }
 
   // 4. Handle & Object Creators / Openers / Loaders

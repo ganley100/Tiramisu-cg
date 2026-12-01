@@ -11,5 +11,15 @@ most valuable API in the corpus.
 
 | # | symbol | class | titles needing it |
 |---:|---|---|---:|
+| 1 | `mscoree.dll!_CorDllMain` | named-silent | 61 |
+| 2 | `MFReadWrite.dll!MFCreateSourceReaderFromMediaSource` | named-silent | 1 |
+| 3 | `MFReadWrite.dll!MFCreateSourceReaderFromURL` | named-silent | 1 |
+| 4 | `bink2w64.dll!BinkGetFrameBuffersInfo` | named-silent | 1 |
+| 5 | `bink2w64.dll!BinkGetRealtime` | named-silent | 1 |
+| 6 | `bink2w64.dll!BinkWait` | named-silent | 1 |
+| 7 | `mss32.dll!_AIL_digital_latency@4` | named-silent | 1 |
+| 8 | `steam_api64.dll!SteamAPI_SetTryCatchCallbacks` | named-silent | 1 |
+| 9 | `steam_api64.dll!SteamAPI_UseBreakpadCrashHandler` | named-silent | 1 |
+| 10 | `steam_api64.dll!SteamAPI_WriteMiniDump` | named-silent | 1 |
 
-Total: 0 distinct gap symbol(s).
+Total: 10 distinct gap symbol(s).

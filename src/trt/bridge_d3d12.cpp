@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -143,12 +144,14 @@ std::atomic<u64> g_next_desc{0x240000000ULL};
 // a view only validates against a resource the bridge actually created; a PSO
 // root-signature pointer must reference a root signature CreateRootSignature
 // returned. Everything else fails VISIBLY with a named log line.
+struct d3d12_simple_child;
 std::mutex g_live_mu;
 std::unordered_set<void*> g_live_heaps;
 std::unordered_set<void*> g_live_resources;
 std::unordered_set<void*> g_live_rootsigs;
 std::unordered_set<void*> g_live_psos;
 std::unordered_set<void*> g_live_cmdlists;
+std::unordered_map<u64, d3d12_simple_child*> g_pso_cache;
 
 // log-once gate for recording-level success lines / soft warnings (the
 // fail-visible E_INVALIDARG lines log EVERY time — garbage is rare and each
@@ -1608,6 +1611,7 @@ static_assert(sizeof(g_resource_vtbl) / sizeof(g_resource_vtbl[0]) == 15,
 // validate pRootSignature against); the PSO fields carry the shader bytecode
 // the (graphics/compute/stream) desc parsers extracted.
 struct d3d12_simple_child : com_base {
+  u64 pso_fingerprint = 0;
   d3d12_heap_desc_t heap_desc{};
   std::vector<u8> cached_pso;
   // Root-signature layout recovered from the blob CreateRootSignature
@@ -1636,6 +1640,12 @@ void simple_child_destroy(com_base* b) {
   {
     std::lock_guard<std::mutex> lk(g_live_mu);
     g_live_psos.erase(c);
+    if (c->pso_fingerprint) {
+      auto it = g_pso_cache.find(c->pso_fingerprint);
+      if (it != g_pso_cache.end() && it->second == c) {
+        g_pso_cache.erase(it);
+      }
+    }
   }
   delete c;
 }
@@ -1762,7 +1772,7 @@ struct d3d12_cmd_list : com_base {
   u32 type = 0;
   bool closed = false;
   u32 draws = 0;
-  struct draw_rec { u32 verts, insts, sv, siv; };
+  struct draw_rec { u32 verts, insts, sv, siv; u32 is_indexed; i32 base_vertex; };
   std::vector<draw_rec> recorded_draws;  // submission replay payload
   u32 dispatches = 0;
   u32 clears = 0;
@@ -1871,7 +1881,7 @@ void TRT_GUEST_ABI cmd_draw_inst(void* self, u32 verts, u32 insts, u32 sv,
                                  u32 siv) {
   auto* cl = (d3d12_cmd_list*)self;
   ++cl->draws;
-  cl->recorded_draws.push_back({verts, insts, sv, siv});
+  cl->recorded_draws.push_back({verts, insts, sv, siv, 0, 0});
   // fail-visible: the draw is RECORDED into the list (offline never renders);
   // the TRIANGLE GATE asserts this line exists in the host log.
   char line[96];
@@ -1880,7 +1890,17 @@ void TRT_GUEST_ABI cmd_draw_inst(void* self, u32 verts, u32 insts, u32 sv,
            verts, insts, sv, siv, cl->draws);
   trt_core_log(line);
 }
-void TRT_GUEST_ABI cmd_draw_idx(void* self, u32, u32, u32, i32, u32) { ++((d3d12_cmd_list*)self)->draws; }
+void TRT_GUEST_ABI cmd_draw_idx(void* self, u32 count, u32 insts, u32 start_idx,
+                                i32 base_vert, u32 start_inst) {
+  auto* cl = (d3d12_cmd_list*)self;
+  ++cl->draws;
+  cl->recorded_draws.push_back({count, insts, start_idx, start_inst, 1, base_vert});
+  char line[96];
+  snprintf(line, sizeof(line),
+           "d3d12: cl DrawIndexedInstanced(%u,%u,%u,%d,%u) recorded (draws=%u)",
+           count, insts, start_idx, base_vert, start_inst, cl->draws);
+  trt_core_log(line);
+}
 void TRT_GUEST_ABI cmd_dispatch(void* self, u32, u32, u32) { ++((d3d12_cmd_list*)self)->dispatches; }
 void TRT_GUEST_ABI cmd_barrier(void* self, u32 n, const void*) { ((d3d12_cmd_list*)self)->barriers += n; }
 void TRT_GUEST_ABI cmd_clear_rtv(void* self, u64, const void*, u32, const void*) { ++((d3d12_cmd_list*)self)->clears; }
@@ -2537,7 +2557,7 @@ void TRT_GUEST_ABI queue_exec_lists(void* self, u32 count, void* const* lists) {
       std::lock_guard<std::mutex> lk2(q->mu);
       for (const auto& sub : q->submissions) {
         for (const auto& dr : sub.draws) {
-          draws.push_back({sub.topology, dr.verts, dr.insts, dr.sv, dr.siv});
+          draws.push_back({sub.topology, dr.verts, dr.insts, dr.sv, dr.siv, dr.is_indexed, dr.base_vertex});
         }
       }
     }
@@ -2747,6 +2767,67 @@ static void warn_dxbc(const d3d12_shader_bytecode_t& s, const char* name) {
   }
 }
 
+static inline u64 fnv1a64_step(u64 h, const void* data, size_t len) {
+  const u8* p = (const u8*)data;
+  for (size_t i = 0; i < len; ++i) {
+    h ^= p[i];
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+static u64 pso_gfx_fingerprint(const d3d12_gpsd_t* d) {
+  u64 h = 14695981039346656037ULL;
+  const u32 tag = 0x47465850;  // 'GFXP'
+  h = fnv1a64_step(h, &tag, sizeof(tag));
+  h = fnv1a64_step(h, &d->p_root_signature, sizeof(d->p_root_signature));
+  const d3d12_shader_bytecode_t* shaders[5] = {&d->vs, &d->ps, &d->ds, &d->hs, &d->gs};
+  for (int i = 0; i < 5; ++i) {
+    h = fnv1a64_step(h, &shaders[i]->bytecode_length, sizeof(shaders[i]->bytecode_length));
+    if (shaders[i]->p_shader_bytecode && shaders[i]->bytecode_length > 0) {
+      h = fnv1a64_step(h, shaders[i]->p_shader_bytecode, shaders[i]->bytecode_length);
+    }
+  }
+  h = fnv1a64_step(h, &d->primitive_topology_type, sizeof(d->primitive_topology_type));
+  h = fnv1a64_step(h, &d->num_render_targets, sizeof(d->num_render_targets));
+  h = fnv1a64_step(h, d->rtv_formats, sizeof(d->rtv_formats));
+  h = fnv1a64_step(h, &d->dsv_format, sizeof(d->dsv_format));
+  h = fnv1a64_step(h, &d->sample_mask, sizeof(d->sample_mask));
+  h = fnv1a64_step(h, &d->sample_count, sizeof(d->sample_count));
+  h = fnv1a64_step(h, &d->sample_quality, sizeof(d->sample_quality));
+  h = fnv1a64_step(h, &d->flags, sizeof(d->flags));
+  h = fnv1a64_step(h, d->blend_state, sizeof(d->blend_state));
+  h = fnv1a64_step(h, d->rasterizer_state, sizeof(d->rasterizer_state));
+  h = fnv1a64_step(h, d->depth_stencil_state, sizeof(d->depth_stencil_state));
+  h = fnv1a64_step(h, &d->input_element_count, sizeof(d->input_element_count));
+  return h;
+}
+
+static u64 pso_compute_fingerprint(const d3d12_cpsd_t* d) {
+  u64 h = 14695981039346656037ULL;
+  const u32 tag = 0x434D5050;  // 'CMPP'
+  h = fnv1a64_step(h, &tag, sizeof(tag));
+  h = fnv1a64_step(h, &d->p_root_signature, sizeof(d->p_root_signature));
+  h = fnv1a64_step(h, &d->cs.bytecode_length, sizeof(d->cs.bytecode_length));
+  if (d->cs.p_shader_bytecode && d->cs.bytecode_length > 0) {
+    h = fnv1a64_step(h, d->cs.p_shader_bytecode, d->cs.bytecode_length);
+  }
+  h = fnv1a64_step(h, &d->flags, sizeof(d->flags));
+  h = fnv1a64_step(h, &d->node_mask, sizeof(d->node_mask));
+  return h;
+}
+
+static u64 pso_stream_fingerprint(const d3d12_stream_desc_t* d) {
+  u64 h = 14695981039346656037ULL;
+  const u32 tag = 0x53545250;  // 'STRP'
+  h = fnv1a64_step(h, &tag, sizeof(tag));
+  h = fnv1a64_step(h, &d->size_in_bytes, sizeof(d->size_in_bytes));
+  if (d->p_subobject_stream && d->size_in_bytes > 0) {
+    h = fnv1a64_step(h, d->p_subobject_stream, d->size_in_bytes);
+  }
+  return h;
+}
+
 static int pso_finish(void* self, d3d12_simple_child* p, void** out_pso,
                       const char* api, u32 ok_bit) {
   p->vtbl = g_pso_vtbl;
@@ -2755,6 +2836,9 @@ static int pso_finish(void* self, d3d12_simple_child* p, void** out_pso,
   {
     std::lock_guard<std::mutex> lk(g_live_mu);
     g_live_psos.insert(p);
+    if (p->pso_fingerprint) {
+      g_pso_cache[p->pso_fingerprint] = p;
+    }
   }
   *out_pso = p;
   char line[96];
@@ -2824,7 +2908,20 @@ int TRT_GUEST_ABI dev_create_pso_gfx(void* self, const d3d12_gpsd_t* desc,
         "(accepted; a stale guest PSO mirror reads zeros at the real "
         "offsets)");
   }
+  const u64 fp = pso_gfx_fingerprint(desc);
+  {
+    std::lock_guard<std::mutex> lk(g_live_mu);
+    auto it = g_pso_cache.find(fp);
+    if (it != g_pso_cache.end()) {
+      auto* existing = it->second;
+      base_addref(existing);
+      *out_pso = existing;
+      d3d12_log_once(24, "d3d12: CreateGraphicsPipelineState dedup hit (cached)");
+      return k_s_ok;
+    }
+  }
   auto* p = new d3d12_simple_child();
+  p->pso_fingerprint = fp;
   p->root_sig = desc->p_root_signature;
   p->vs_blob = const_cast<void*>(desc->vs.p_shader_bytecode);
   p->vs_size = desc->vs.bytecode_length;
@@ -2863,7 +2960,20 @@ int TRT_GUEST_ABI dev_create_pso_compute(void* self, const d3d12_cpsd_t* desc,
               "CachedPSO pointer/size are not paired");
     return k_e_invalidarg;
   }
+  const u64 fp = pso_compute_fingerprint(desc);
+  {
+    std::lock_guard<std::mutex> lk(g_live_mu);
+    auto it = g_pso_cache.find(fp);
+    if (it != g_pso_cache.end()) {
+      auto* existing = it->second;
+      base_addref(existing);
+      *out_pso = existing;
+      d3d12_log_once(25, "d3d12: CreateComputePipelineState dedup hit (cached)");
+      return k_s_ok;
+    }
+  }
   auto* p = new d3d12_simple_child();
+  p->pso_fingerprint = fp;
   p->is_compute = true;
   p->root_sig = desc->p_root_signature;
   p->cs_blob = const_cast<void*>(desc->cs.p_shader_bytecode);
@@ -2977,7 +3087,20 @@ int TRT_GUEST_ABI dev_create_pso_stream(void* self,
     }
     if (check[i]) warn_dxbc(*check[i], names[i]);
   }
+  const u64 fp = pso_stream_fingerprint(desc);
+  {
+    std::lock_guard<std::mutex> lk(g_live_mu);
+    auto it = g_pso_cache.find(fp);
+    if (it != g_pso_cache.end()) {
+      auto* existing = it->second;
+      base_addref(existing);
+      *out_pso = existing;
+      d3d12_log_once(26, "d3d12: CreatePipelineState(stream) dedup hit (cached)");
+      return k_s_ok;
+    }
+  }
   auto* p = new d3d12_simple_child();
+  p->pso_fingerprint = fp;
   p->is_compute = have_cs && !have_vs;
   p->root_sig = rs_ptr;
   if (vs) {

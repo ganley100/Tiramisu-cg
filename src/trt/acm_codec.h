@@ -48,6 +48,12 @@ bool trt_acm_supported(u16 tag);
 // Can this format be an ACM destination? (PCM and IEEE float only)
 bool trt_acm_dst_supported(const trt_acm_fmt& f);
 
+// Decode up to the requested number of interleaved frames from one MS ADPCM
+// block. A null coefficient table selects the seven standard predictors.
+bool trt_decode_ms_adpcm_block(const u8* block, u32 bytes, u32 channels,
+                               const i16* coefficients, u32 coefficient_count,
+                               i16* pcm, u32 frames);
+
 // Source bytes -> destination bytes (feeds acmStreamSize with SIZE_FROM_SOURCE).
 // 0 = the conversion is impossible.
 u32 trt_acm_out_size(const trt_acm_fmt& src, const trt_acm_fmt& dst, u32 in_bytes);

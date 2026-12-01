@@ -639,6 +639,11 @@ void scan_game_entry(
       ge.gfx_name = trt_graphics_api_name(prof.preferred_gfx);
       ge.audio_name = trt_audio_middleware_name(prof.preferred_audio);
       ge.synthesized = true;
+      if (ge.input_mode.empty() || ge.input_mode == "auto") {
+        if (!prof.default_input_mode.empty()) {
+          ge.input_mode = prof.default_input_mode;
+        }
+      }
       if (!prof.main_exe_rel.empty() && prof.main_exe_rel != ge.exe) {
         for (size_t k = 0; k < ge.exes.size(); ++k) {
           if (!_stricmp(ge.exes[k].c_str(), prof.main_exe_rel.c_str())) {
@@ -706,6 +711,7 @@ std::wstring infer_engine_label(const game_entry& ge) {
   if (c.find("d3d12") != std::string::npos) return L"Direct3D 12";
   if (c.find("vulkan") != std::string::npos) return L"Vulkan -> D3D11";
   if (c.find("unity") != std::string::npos) return L"Unity Engine";
+  if (c.find("adobe air") != std::string::npos || c.find("flash") != std::string::npos) return L"Adobe AIR (Flash)";
   if (c.find("d3d11") != std::string::npos) return L"Direct3D 11";
   if (c.find("opengl") != std::string::npos) return L"OpenGL -> D3D11";
   if (c.find("d3d9") != std::string::npos) return L"Direct3D 9";

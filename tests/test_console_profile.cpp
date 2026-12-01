@@ -49,6 +49,18 @@ int main() {
   };
 
   constexpr uint64_t mib = 1024ULL * 1024ULL;
+  CHECK(parse_console_generation_string("Xbox One") == xbox_console_generation::xbox_one,
+        "Xbox One product name identifies Durango");
+  CHECK(parse_console_generation_string("Xbox One S (Edmonton)") == xbox_console_generation::xbox_one_s,
+        "Xbox One S product name identifies Edmonton");
+  CHECK(parse_console_generation_string("Microsoft Xbox Series X") == xbox_console_generation::xbox_series_x,
+        "vendor-prefixed Series X product name identifies Anaconda");
+  CHECK(parse_console_generation_string("  series_s  ") == xbox_console_generation::xbox_series_s,
+        "console override accepts padded family identifiers");
+  CHECK(parse_console_generation_string("All-in-One Desktop PC") == xbox_console_generation::unknown,
+        "desktop product name is not treated as an Xbox One");
+  CHECK(parse_console_generation_string("Phone") == xbox_console_generation::unknown,
+        "unrelated model containing one does not select the Xbox One profile");
   CHECK(console_guest_memory_budget_mb(5120, 240 * mib, 1024 * mib) == 784,
         "restricted Dev Mode budget subtracts the host working set");
   CHECK(console_guest_memory_budget_mb(5120, 1024 * mib, 1024 * mib) == 1,

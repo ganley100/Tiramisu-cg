@@ -193,6 +193,7 @@ bool is_overridable_module(const char* name) {
       "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
       "combase.dll", "dwrite.dll", "d2d1.dll", "d3d10.dll", "d3d12.dll",
       "dxgi.dll", "version.dll", "steam_api.dll", "steam_api64.dll",
+      "amd_ags_x64.dll", "amd_ags_x86.dll",
   };
   for (const char* no : kNoOverride)
     if (name_eq(name, no)) return false;
@@ -399,8 +400,63 @@ const impl_override k_impl_classes[] = {
     {"bink2w64.dll", nullptr, TRT_IMPL_NAMED_SILENT},
     {"binkw64.dll", nullptr, TRT_IMPL_NAMED_SILENT},
     {"bink2w32.dll", nullptr, TRT_IMPL_NAMED_SILENT},
+    {"bink2w64.dll", "BinkOpen", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkOpenWithOptions", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkOpenDirect", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkClose", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkDoFrame", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkNextFrame", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkGoto", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkPause", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkShouldSkip", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkGetFrameNum", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkSetVolume", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkSetPan", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkSetMixBins", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkSetMixBinVolumes", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkSetSoundTrack", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkSetSpeakerVolumes", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkSetSoundOnOff", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkSetVideoOnOff", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkSetSoundSystem", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkOpenDirectSound", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkOpenXAudio2", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkSetMemory", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkSetIOSize", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkControlBackgroundIO", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkRegisterFrameBuffers", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkAllocateFrameBuffers", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkFreeFrameBuffers", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkStartAsyncThread", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkRequestStopAsyncThread", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkWaitStopAsyncThread", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkDoFrameAsyncMulti", TRT_IMPL_REAL},
+    {"bink2w64.dll", "BinkDoFrameAsyncWait", TRT_IMPL_REAL},
     {"mss32.dll", nullptr, TRT_IMPL_NAMED_SILENT},
     {"miles.dll", nullptr, TRT_IMPL_NAMED_SILENT},
+    // ...and the sample/stream surface inside that fallback is real: a handle
+    // decodes WAV/MP3/Ogg (or raw PCM) and submits it to the mixer, keeps the
+    // ring size, open buffer, user-data slots, per-channel levels and the EOB
+    // callback, and reports them back. Only the calls with nothing underneath
+    // them stay named-silent (no device latency probe, no 3D provider).
+    {"mss32.dll", "_AIL_allocate_sample_handle@4", TRT_IMPL_REAL},
+    {"mss32.dll", "_AIL_init_sample@8", TRT_IMPL_REAL},
+    {"mss32.dll", "_AIL_load_sample_buffer@16", TRT_IMPL_REAL},
+    {"mss32.dll", "_AIL_mem_alloc_lock_info@12", TRT_IMPL_REAL},
+    {"mss32.dll", "_AIL_mem_free_lock@4", TRT_IMPL_REAL},
+    {"mss32.dll", "_AIL_minimum_sample_buffer_size@12", TRT_IMPL_REAL},
+    {"mss32.dll", "_AIL_register_EOB_callback@8", TRT_IMPL_REAL},
+    {"mss32.dll", "_AIL_release_sample_handle@4", TRT_IMPL_REAL},
+    {"mss32.dll", "_AIL_resume_sample@4", TRT_IMPL_REAL},
+    {"mss32.dll", "_AIL_sample_buffer_available@4", TRT_IMPL_REAL},
+    {"mss32.dll", "_AIL_sample_buffer_info@24", TRT_IMPL_REAL},
+    {"mss32.dll", "_AIL_sample_user_data@8", TRT_IMPL_REAL},
+    {"mss32.dll", "_AIL_set_sample_buffer_count@8", TRT_IMPL_REAL},
+    {"mss32.dll", "_AIL_set_sample_channel_levels@20", TRT_IMPL_REAL},
+    {"mss32.dll", "_AIL_set_sample_playback_rate@8", TRT_IMPL_REAL},
+    {"mss32.dll", "_AIL_set_sample_user_data@12", TRT_IMPL_REAL},
+    {"mss32.dll", "_AIL_set_sample_volume_pan@12", TRT_IMPL_REAL},
+    {"mss32.dll", "_AIL_stop_sample@4", TRT_IMPL_REAL},
     // Media Foundation hands out metadata + a clean EOS; no frames decode.
     {"mfplat.dll", nullptr, TRT_IMPL_NAMED_SILENT},
     {"mfreadwrite.dll", nullptr, TRT_IMPL_NAMED_SILENT},
@@ -415,6 +471,20 @@ const impl_override k_impl_classes[] = {
     {"mfplat.dll", "MFCreateMediaType", TRT_IMPL_REAL},
     {"mfplat.dll", "MFCreateMemoryBuffer", TRT_IMPL_REAL},
     {"mfplat.dll", "MFCreateSample", TRT_IMPL_REAL},
+    // The uncompressed-format stride is computed, not canned: the row rule and
+    // the bottom-up sign convention are the ones mfplat documents/applies.
+    {"mfplat.dll", "MFGetStrideForBitmapInfoHeader", TRT_IMPL_REAL},
+    // ...as are the raw attribute store and the async result: each holds the
+    // items/object it was given and answers them back (a MediaType is just
+    // that store with a major type, so classifying one REAL and not the other
+    // was the drift this file exists to prevent).
+    {"mfplat.dll", "MFCreateAttributes", TRT_IMPL_REAL},
+    {"mfplat.dll", "MFCreateAsyncResult", TRT_IMPL_REAL},
+    // MFCreateFile opens the title's own file and hands back an IMFByteStream
+    // over its bytes (Read/Seek/GetLength/IsEndOfStream/Close), and the source
+    // resolver resolves a URL to that same stream. Neither needs a decoder.
+    {"mfplat.dll", "MFCreateFile", TRT_IMPL_REAL},
+    {"mfplat.dll", "MFCreateSourceResolver", TRT_IMPL_REAL},
     // .NET Framework and the Steam auth layer are honest surfaces only.
     // mscoree: CorExitProcess is REAL (clean guest quit); entry points stay
     // named-silent because there is no CLR on the console.
@@ -446,6 +516,30 @@ const impl_override k_impl_classes[] = {
     {"steam_api64.dll", "SteamUser", TRT_IMPL_REAL},
     {"steam_api64.dll", "SteamUserStats", TRT_IMPL_REAL},
     {"steam_api64.dll", "SteamUtils", TRT_IMPL_REAL},
+    // The handles, the install path, the Breakpad app id/comment and the whole
+    // dedicated-server role answer from live state (the client pipe/user, the
+    // scanned Steam root, g_app_id, the kept comment, the game-server role's
+    // own pipe/user/CSteamID/VAC flag), and g_pSteamClientGameServer is the
+    // data export that role publishes.
+    {"steam_api64.dll", "SteamAPI_GetHSteamPipe", TRT_IMPL_REAL},
+    {"steam_api64.dll", "SteamAPI_GetHSteamUser", TRT_IMPL_REAL},
+    {"steam_api64.dll", "SteamAPI_GetSteamInstallPath", TRT_IMPL_REAL},
+    {"steam_api64.dll", "SteamAPI_InitSafe", TRT_IMPL_REAL},
+    {"steam_api64.dll", "SteamAPI_IsSteamRunning", TRT_IMPL_REAL},
+    {"steam_api64.dll", "SteamAPI_SetBreakpadAppID", TRT_IMPL_REAL},
+    {"steam_api64.dll", "SteamAPI_SetMiniDumpComment", TRT_IMPL_REAL},
+    {"steam_api64.dll", "SteamGameServer_Init", TRT_IMPL_REAL},
+    {"steam_api64.dll", "SteamGameServer_InitSafe", TRT_IMPL_REAL},
+    {"steam_api64.dll", "SteamGameServer_Shutdown", TRT_IMPL_REAL},
+    {"steam_api64.dll", "SteamGameServer_RunCallbacks", TRT_IMPL_REAL},
+    {"steam_api64.dll", "SteamGameServer_GetSteamID", TRT_IMPL_REAL},
+    {"steam_api64.dll", "SteamGameServer_BSecure", TRT_IMPL_REAL},
+    {"steam_api64.dll", "SteamGameServer_GetHSteamPipe", TRT_IMPL_REAL},
+    {"steam_api64.dll", "SteamGameServer_GetHSteamUser", TRT_IMPL_REAL},
+    {"steam_api64.dll", "Steam_GetHSteamUserCurrent", TRT_IMPL_REAL},
+    {"steam_api64.dll", "Steam_RegisterInterfaceFuncs", TRT_IMPL_REAL},
+    {"steam_api64.dll", "Steam_RunCallbacks", TRT_IMPL_REAL},
+    {"steam_api64.dll", "g_pSteamClientGameServer", TRT_IMPL_REAL},
     // Shell icon extraction (ExtractIconExW/A, ExtractIconW/A) parses PE .rsrc
     // RT_GROUP_ICON directories into live user32 icon handles -> REAL.
     // waveOut is REAL: one output device backed by the host sink. waveIn is
@@ -470,6 +564,14 @@ bool g_impl_applied = false;
 // are consulted directly, so they can say REAL about one symbol inside a module
 // that is otherwise recording only.
 trt_impl_class symbol_override_class(const char* module, const char* symbol, bool* found) {
+  // mss32.dll and miles.dll register the identical AIL table, so one symbol
+  // list describes both; classify the second spelling by the first.
+  if (module && name_eq(module, "miles.dll")) module = "mss32.dll";
+  // The four Bink DLL spellings register one identical table; classify them all
+  // by the 64-bit name so a 32-bit title is not reported as a stub.
+  if (module && (name_eq(module, "binkw64.dll") || name_eq(module, "bink2w32.dll") ||
+                 name_eq(module, "binkw32.dll")))
+    module = "bink2w64.dll";
   for (const impl_override& o : k_impl_classes) {
     if (o.symbol && name_eq(o.module, module) && strcmp(o.symbol, symbol) == 0) {
       if (found) *found = true;
@@ -864,6 +966,7 @@ const mod_default k_defaults[] = {
     {"dbgcore.dll", TRT_ROUTE_BUILTIN},   // STAGE 5: dump engine (same surface)
     {"dxcore.dll", TRT_ROUTE_BUILTIN},
     {"directxmath.dll", TRT_ROUTE_BUILTIN},
+    {"tbs.dll", TRT_ROUTE_BUILTIN},
 
     // ---- input: XInput (console = XINPUTUAP) ----
     {"xinput1_4.dll", TRT_ROUTE_SYSTEM},

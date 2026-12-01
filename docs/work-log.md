@@ -2,6 +2,205 @@
 
 Entries are appended as work lands; every claim points at a gate or a file.
 
+## 2026-12-01 — server role, file-backed MF streams, Bink container parse
+
+- **`src/trt/bridge_steam.cpp` + `.h`:** `SteamGameServer_*` is a real second
+  Steam role, not an alias of the client. `gameserver_state` keeps the AppID,
+  the bound IP and the three ports, `EServerMode`, the version string, the
+  anonymous game-server CSteamID (`0x0140...` = universe 1 / AnonGameServer,
+  AppID in the low 32 bits) and the VAC-secure flag (mode 3). `Init`/`InitSafe`
+  parse those arguments, `Shutdown` clears them, `GetSteamID`/`BSecure`/
+  `GetHSteamPipe`/`GetHSteamUser`/`RunCallbacks` answer from that state, and the
+  server role gets its own pipe/user (2/2) instead of echoing the client's 1.
+  `g_pSteamClientGameServer` is now null until the server role initialises and
+  null again after Shutdown, as the SDK's global is. The client side of the
+  same surface is state-derived too: `GetHSteamUser`/`GetHSteamPipe` return the
+  live handles, `IsSteamRunning` reads the initialised flag,
+  `GetSteamInstallPath` returns the Steam root the user's own
+  `libraryfolders.vdf` scan found (or `TIRAMISU_STEAM_PATH`) as a `Z:` guest
+  path instead of a canned `C:\Program Files (x86)\Steam`, `SetMiniDumpComment`
+  keeps the text, `Steam_RegisterInterfaceFuncs` keeps the module handle, and
+  `SetBreakpadAppID` feeds the AppID the SDK reports.
+  **Evidence:** `tests/test_mf_steam_impl.cpp` drives Init(auth+secure) ->
+  CSteamID type/AppID bits -> BSecure 1 -> server handles -> published
+  `g_pSteamClientGameServer`, then Shutdown -> all cleared, then
+  NoAuthentication -> BSecure 0.
+- **`src/trt/bridge_mf.cpp`:** `MFCreateFile` had FIVE parameters; mfapi.h has
+  six (`url, attributes, out`), so the caller's attributes pointer was written
+  as if it were the out pointer and the real out slot was never filled. The
+  signature now matches, and the stream is no longer an empty shell:
+  `mf_bytestream_obj` holds the host `FILE*`, its length, its capability mask
+  and the last read/write count, and `Read`/`BeginRead`/`EndRead`/
+  `Write`/`EndWrite`/`Seek`/`GetLength`/`SetCurrentPosition`/`IsEndOfStream`/
+  `Flush`/`Close`/`GetCapabilities` answer from the file. The source resolver's
+  `CreateObjectFromURL` opens the same file for a bytestream result and returns
+  `HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)` for a missing one instead of an
+  empty stream that reads zero bytes forever. `MFCreateFile` and
+  `MFCreateSourceResolver` are classified REAL; the two source readers stay
+  named-silent because they still cannot decode a frame.
+  **Evidence:** `tests/test_mf_steam_impl.cpp` writes a 15-byte file, opens it
+  through `MFCreateFile`, asserts `GetLength` = 15, `Read` returns the real
+  first eight bytes, the position advances, `IsEndOfStream` flips after seeking
+  to the length, and a missing path fails with a null out.
+- **`src/trt/bridge_bink.cpp` + `.h`:** the Bink fallback opened nothing. It
+  now opens the `.bik` the title names through the VFS, parses the 44-byte Bink 1
+  header (file size, frame count, largest frame, width, height, fps
+  numerator/denominator, audio tracks) into the guest-visible `BINK` fields, and
+  records the Bink 2 (`KB2`) container type without inventing geometry. The
+  per-handle audio/IO surface is real state: selected track, 16 track
+  volumes/pans, 8 speaker levels, mix-bin counts, sound/video on-off, background
+  IO, IO size, the registered frame-buffer set, the allocated buffer set (freed
+  on `BinkFreeFrameBuffers`/`BinkClose`, honouring `BinkSetMemory` allocators),
+  the sound-system objects returned by `BinkOpenDirectSound`/`BinkOpenXAudio2`,
+  the async thread count and the pending async frame. `BinkShouldSkip` reads the
+  pause state instead of always answering 1. 22 of the 25 Bink gaps are REAL;
+  `BinkWait`, `BinkGetRealtime` and `BinkGetFrameBuffersInfo` stay named-silent
+  (frame pacing and two undocumented-to-us struct layouts).
+  **Evidence:** `tests/test_middleware_bridges.cpp` writes a real 1280x720 /
+  120-frame / 30000:1001 .bik and asserts the parsed fields, then walks the
+  pause/skip pair, the track+volume round trip, buffer allocation and release,
+  background IO, the async frame and the async thread count through
+  `trt_bink_snapshot_state`.
+- **Measured result:** `tools/support-matrix.sh` regenerated both docs — the gap
+  worklist went 52 -> 10 distinct symbols and the corpus totals moved from
+  `real=11693 named-silent=112` to `imports=11805 real=11735 recorded=0
+  named-silent=70 unresolved=0`.
+- **Gate:** `tools/build-test.sh` -> exit 0, 69 suites `RESULT: ALL PASS`
+  (`/tmp/tiramisu-gate7.log`); `test_mf_steam_impl` 107 checks pass,
+  `test_middleware_bridges` ALL PASS.
+
+## 2026-12-01 — Miles sample surface, real MF stride, worklist that tells the truth
+
+- **`src/trt/bridge_miles.cpp`:** the sample-buffer surface is per-handle state
+  now, not constants. Each handle keeps the ring size (1..8), the open buffer
+  with its guest pointer and length, four channel levels (their mean is the
+  mixer voice gain), eight user-data slots, the playback format and the EOB
+  callback. `AIL_init_sample`, `AIL_sample_buffer_info`,
+  `AIL_sample_buffer_available`, `AIL_set_sample_buffer_count`,
+  `AIL_sample_user_data`/`set_sample_user_data`,
+  `AIL_set_sample_channel_levels`, `AIL_minimum_sample_buffer_size` (a tenth
+  of a second at the requested rate/format) and `AIL_end_sample` (fires the
+  EOB callback with the lock dropped, re-entrancy guarded) read and write it;
+  `AIL_load_sample_buffer` records the buffer it decodes.
+  **Evidence:** `tests/test_middleware_bridges.cpp` gained checks for
+  pos/len/max_len/pool_len/buffer from `AIL_sample_buffer_info`, availability
+  across a submit, the user-data round trip, 19,200 bytes minimum at 48 kHz
+  stereo 16-bit, and rate 22050 + mean channel level 0.75 reaching the mixer
+  voice → `RESULT: ALL PASS`.
+- **`src/trt/bridge_mf.cpp`:** `MFGetStrideForBitmapInfoHeader` now answers the
+  real row rule per format — `(width * bytes_per_pixel + align) & ~align`,
+  negative for the packed-RGB formats whose MF default is bottom-up, Y-plane
+  width for planar YUV, `2 * width` for P010 — and returns
+  `MF_E_INVALIDMEDIATYPE` with `*stride = 0` for a compressed/unknown subtype.
+  It used to return `width * 4` for every format, which is wrong for RGB24,
+  RGB565, every YUV format and the sign convention (cross-checked against
+  mfplat's own `MFVideoFormat_*` bpp/alignment/bottom-up table).
+- **The worklist was lying.** `mss32.dll`, `miles.dll` and `mfplat.dll` carry a
+  module-level named-silent default, so implemented symbols were reported as
+  gaps. Added symbol-level `TRT_IMPL_REAL` entries for the 18 Miles gap symbols
+  that now hold state, for `MFCreateAttributes`/`MFCreateAsyncResult` (a live
+  attribute store and async result, the same objects `MFCreateMediaType` is
+  built on) and for `MFGetStrideForBitmapInfoHeader`; `miles.dll` is classified
+  from mss32's list because both register the identical AIL table. Genuinely
+  empty surfaces stay named-silent: `MFCreateFile` ignores its URL, the source
+  readers report EOS, Bink decodes no video, the crash-dump entry points are
+  no-ops.
+- **Evidence:** `docs/gap-worklist.md` regenerated by `tools/support-matrix.sh`
+  → **52 distinct gaps (was 73)**, corpus totals `imports=11805 real=11693
+  named-silent=112 unresolved=0`. `tests/test_mf_steam_impl` → 89 passed,
+  0 failed (new: RGB32/RGB24/RGB565/YUY2/NV12/P010 stride values, refusal of
+  `'H264'`, attribute-store and async-result round trips, 24 symbols pinned
+  REAL). `tools/build-test.sh` → exit 0, 69 suites `RESULT: ALL PASS`.
+- **Still named:** `mscoree.dll!_CorDllMain` (61 managed assemblies — needs a
+  CLR host, not a stub), the 25 Bink video exports (no video decode), the four
+  MF byte-stream/source-reader entries, and the Steam auth/no-op tails.
+
+## 2026-11-30 — ABI remainder: 431 gaps → 116 (second pass over the named list)
+
+- **Parser fixes in `tools/gen_abi_entries.py`:** the trailing token on a spec
+  line is Wine's *implementation* function, not a rename, so
+  `EnumProcessModules(...) K32EnumProcessModules` is still exported as
+  `EnumProcessModules` (the old rule dropped every such export). Whole
+  D3DX10/11 and vendor groups were also being discarded because Wine writes a
+  real signature on the `@ stub` line; those now count, with the convention
+  taken from the module's own dominant one.
+- **New sources, each declared in the file it comes from:** Wine's public
+  `include/*.h` for modules Wine only ever stubbed (wer, powrprof, wincred,
+  mswsock, ntdll's evntprov), header `.inl` bodies for the D3DX math surface,
+  the `LPFN_*` typedefs for the WinSock extension exports (ConnectEx,
+  TransmitPackets, WSARecvMsg, WSASendMsg), Khronos `vk.xml` for the Vulkan
+  commands (aliases stated, not suffix-guessed), the local
+  `third_party/gl4es/include/GL/glext.h` for the GL extensions, and Wine 6.0's
+  `xinput1_3` spec for the pre-1.4 ordinal `#6`. Ad-hoc convention macros are
+  learned from the header (`#define EVNTAPI ... WINAPI`), and A/W, `*64` and
+  `LPFN_` spellings resolve to the declared variant.
+- **Entry keys are canonicalised.** The dispatcher rewrites a forwarder module
+  before searching (`abi_module_alias`), so entries generated for `dbgcore` or
+  `shfolder` were unreachable; they are now stored under `dbghelp`/`shell32`.
+- **64-bit parameters are marshalled** (`x86_bridge.cpp`): `n` is the guest
+  slot count, a new `wide` mask marks parameters that occupy two slots, and
+  `x86_call_fn` merges low/high into one host argument before the call. This
+  is what the 26 `int64` exports needed — `ntdll!EtwEventWrite*`,
+  `EventWrite*`, `dbghelp/dbgcore!SymFromAddr`, `SymLoadModuleEx`,
+  `oleacc!AccessibleObjectFromPoint`. The mask lookup is memoised on the
+  table's string pointers so hot imports do not re-search per call.
+- **Pinned, not guessed:** eight exports no machine-readable source declares
+  (`D3DX11CreateShaderResourceViewFromFileA/W`,
+  `D3DX10CreateShaderResourceViewFromMemory`, `PowerCreateRequest`,
+  `PowerSetRequest`, `PowerClearRequest`, `EventWriteEx`,
+  `EventActivityIdControl`) carry the published parameter list and the
+  `learn.microsoft.com` page it was read from.
+- **Evidence:** `tests/out/test_conformance` → `builtin=6905 with_abi=5027
+  cdecl=1764 gaps=114`, `new=0`, ALL PASS (was `with_abi=4710 gaps=431`).
+  The generated include is 1,826 `__stdcall` (30 with a wide mask) + 206
+  `__cdecl`. `tests/abi-gaps.baseline` regenerated to 114 entries.
+  `SKIP_PRECOMPILE=1 tools/build-test.sh` → exit 0, all suites `ALL PASS`;
+  `SKIP_GATE=1 tools/build-host.sh` → exit 0.
+- **Remainder, still named in the baseline:** 72 CRIWARE exports (no spec and
+  no SDK header anywhere local — the bridge stubs declare fewer parameters
+  than the real API, so its signature is not an ABI source), 27 ordinal-only
+  XInput entries (`#101`–`#103` guide-button exports and the 9_1_0 layout have
+  no spec in any Wine generation), and 15 vendor tails (`ncrypt` 4,
+  `dhcpcsvc` 3, `cryptui` 2, `AVISendMessage`,
+  `XAudio2CreateWithVersionInfo`, `PowerCloseRequest`, `directxmath`,
+  `comctl32!#380`).
+
+## 2026-11-30 — full PE32 ABI surface (generated from Wine specs + bridge prototypes)
+
+- **New:** `tools/gen_abi_entries.py` reads Wine's DLL specs (calling
+  convention and exact parameter list for every export) plus Tiramisu's own
+  bridge prototypes for the extensions those specs do not list, and writes
+  `src/trt/gen/gen_abi_arity.inc` (1,511 `__stdcall` + 206 `__cdecl` entries).
+  It handles spec flags on either side of the convention, `-arch=win32`/`i386`
+  preference, ordinal imports, forwarder aliases, the XInput ordinal family,
+  D3DX10/11 cross-exports and Vulkan/GL promoted aliases.
+- **x86_bridge.cpp:** the trap dispatcher now answers from that table (binary
+  search, module alias folding for kernelbase/winmmbase/wsock32/dstoragecore/
+  sechost/d3d12core/shfolder/dbgcore/sspicli/api-ms sets, and a retry under
+  the import's own module name after the hand table's alias rewrites) and
+  declares whole `__cdecl` surfaces by convention (Steamworks `S_API`,
+  msvcrt/vcruntime/ucrtbase) instead of guessing four arguments per symbol.
+  The hand table is consulted first so a deliberate correction there stays
+  authoritative; the generated table fills everything it does not name.
+  Regenerating is idempotent: entries already in the include are carried
+  over, so a shrinking baseline never deletes coverage.
+- **Hand table audit:** a hand-only build of the table compared against 12,165
+  spec symbols found six wrong arities, all fixed: `D3D11CreateDevice` 7→10,
+  `DirectInput8Create` 4→5, `CreateDXGIFactory`/`CreateDXGIFactory1` 1→2,
+  `AddFontResourceExW` 4→3, `GetCharacterPlacementW` 5→6,
+  `ScriptGetLogicalWidths` 6→7. `tests/test_x86_exec.cpp` asserted the old
+  `D3D11CreateDevice` value and now asserts 10.
+- **Evidence:** `tests/out/test_conformance` → `builtin=6905 with_abi=4710
+  cdecl=1764 gaps=431` (was `with_abi=2938 gaps=3967`), new=0, ALL PASS;
+  `tests/abi-gaps.baseline` regenerated to 431 entries. `tools/build-test.sh`
+  green end to end (69× `RESULT: ALL PASS`, exit 0). `SKIP_GATE=1
+  tools/build-host.sh` exit 0 (`out/layout/tiramisu.exe`, 11,107,328 bytes),
+  which also caught `unsigned cdecl` being an MSVC keyword in a struct field.
+- **Remainder, named in the baseline:** 72 CRIWARE exports (no local spec or
+  SDK header), 47 Vulkan + 45 GL extension aliases whose core name is absent,
+  22 dbghelp/dbgcore and 17 ntdll exports with `int64` parameters the
+  dispatcher cannot marshal, and small vendor tails. None are guessed.
+
 ## 2026-11-25 — desktop pixel output (GDI raster surface + paint cycle)
 
 - **New:** `src/trt/gdi_raster.cpp` — a per-DC 32-bit raster surface (clip

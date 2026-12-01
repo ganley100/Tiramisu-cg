@@ -557,6 +557,67 @@ int main(int argc, char** argv) {
                 logfonta[28] == 'A' && logfonta[31] == 'a',
             "GetObjectA(font) -> LOGFONTA with the face name");
 
+      // Stock font / brush query tests: Qt 6 and Win32 UI toolkits query
+      // GetStockObject(DEFAULT_GUI_FONT) and expect GetObjectW/A to fill the
+      // font record. Stock objects must answer without a GDI_HANDLE_TAG lookup.
+      using fn_getstock = void*(TRT_GUEST_ABI*)(i32);
+      auto p_stock = (fn_getstock)resolve_gdi("GetStockObject");
+      CHECK(p_stock != nullptr, "gdi32!GetStockObject resolves");
+      if (p_stock) {
+        void* hgui = p_stock(17);  // DEFAULT_GUI_FONT
+        CHECK(hgui != nullptr, "GetStockObject(DEFAULT_GUI_FONT) returns non-null");
+        auto p_getobjw = (fn_getobj)resolve_gdi("GetObjectW");
+        if (p_getobjw) {
+          u8 lfgui[92] = {};
+          CHECK(p_getobjw(hgui, 92, lfgui) == 92,
+                "GetObjectW on DEFAULT_GUI_FONT fills LOGFONTW");
+          CHECK(*(i32*)(lfgui + 0) == -12, "DEFAULT_GUI_FONT lfHeight is -12");
+          CHECK(*(i32*)(lfgui + 16) == 400, "DEFAULT_GUI_FONT lfWeight is 400");
+          CHECK(lfgui[23] == 1, "DEFAULT_GUI_FONT lfCharSet is DEFAULT_CHARSET");
+        }
+        u8 lfgui_a[60] = {};
+        CHECK(p_getobj(hgui, 60, lfgui_a) == 60,
+              "GetObjectA on DEFAULT_GUI_FONT fills LOGFONTA");
+        CHECK(strcmp((const char*)(lfgui_a + 28), "Segoe UI") == 0,
+              "DEFAULT_GUI_FONT face name is Segoe UI");
+
+        void* hwhite = p_stock(0);  // WHITE_BRUSH
+        u8 lb[16] = {};
+        auto p_getobjw2 = (fn_getobj)resolve_gdi("GetObjectW");
+        CHECK(p_getobjw2 && p_getobjw2(hwhite, 16, lb) == 16 &&
+                  *(u32*)(lb + 4) == 0x00FFFFFFu,
+              "GetObjectW on WHITE_BRUSH fills LOGBRUSH with 0x00FFFFFF");
+      }
+
+      // Non-client metrics: Qt 6 QWindowsFontDatabase requires
+      // SystemParametersInfoW(SPI_GETNONCLIENTMETRICS) to discover system fonts.
+      using fn_spi_w = int(TRT_STDCALL*)(u32, u32, void*, u32);
+      auto p_spiw = (fn_spi_w)resolve_user32("SystemParametersInfoW");
+      auto p_spia = (fn_spi_w)resolve_user32("SystemParametersInfoA");
+      CHECK(p_spiw != nullptr && p_spia != nullptr,
+            "user32!SystemParametersInfoW/A resolve");
+      if (p_spiw && p_spia) {
+        u8 ncm[504] = {};
+        *(u32*)ncm = 504;
+        CHECK(p_spiw(0x0029, 504, ncm, 0) == 1,
+              "SystemParametersInfoW(SPI_GETNONCLIENTMETRICS) succeeds");
+        CHECK(*(i32*)(ncm + 4) == 1, "NONCLIENTMETRICSW iBorderWidth is 1");
+        CHECK(*(i32*)(ncm + 408) == -12,
+              "NONCLIENTMETRICSW lfMessageFont.lfHeight is -12");
+
+        u8 ncma[344] = {};
+        *(u32*)ncma = 344;
+        CHECK(p_spia(0x0029, 344, ncma, 0) == 1,
+              "SystemParametersInfoA(SPI_GETNONCLIENTMETRICS) succeeds");
+        CHECK(strcmp((const char*)(ncma + 4 + 20 + 60 + 8 + 60 + 8 + 60 + 60 + 28),
+                     "Segoe UI") == 0,
+              "NONCLIENTMETRICSA lfMessageFont.lfFaceName is Segoe UI");
+
+        int smoothing = 0;
+        CHECK(p_spiw(0x006E, 0, &smoothing, 0) == 1 && smoothing == 1,
+              "SystemParametersInfoW(SPI_GETFONTSMOOTHING) reports enabled");
+      }
+
       u8 cs[32] = {};
       CHECK(p_tci((void*)(uintptr_t)1252, cs, 2) == 1 &&
                 *(u32*)(cs + 0) == 0 && *(u32*)(cs + 4) == 1252,
@@ -907,6 +968,43 @@ int main(int argc, char** argv) {
       g_endpath(dc);
       CHECK(g_pathtorgn && g_pathtorgn(dc) != 0,
             "PathToRegion returns a region handle for the recorded path");
+
+      // ---- GDI Region Hit-Testing and Operations ----
+      auto g_crrgn = (void*(TRT_GUEST_ABI*)(i32, i32, i32, i32))resolve_gdi("CreateRectRgn");
+      auto g_ptinrgn = (int(TRT_GUEST_ABI*)(void*, int, int))resolve_gdi("PtInRegion");
+      auto g_rectinrgn = (int(TRT_GUEST_ABI*)(void*, const void*))resolve_gdi("RectInRegion");
+      auto g_combinergn = (int(TRT_GUEST_ABI*)(void*, void*, void*, int))resolve_gdi("CombineRgn");
+      auto g_delobj_rgn = (int(TRT_GUEST_ABI*)(void*))resolve_gdi("DeleteObject");
+
+      if (g_crrgn && g_ptinrgn && g_rectinrgn && g_combinergn) {
+        void* r1 = g_crrgn(100, 100, 200, 200);
+        void* r2 = g_crrgn(150, 150, 250, 250);
+        void* rdst = g_crrgn(0, 0, 0, 0);
+
+        CHECK(g_ptinrgn(r1, 150, 150) == 1, "PtInRegion(150, 150) inside [100,200)");
+        CHECK(g_ptinrgn(r1, 100, 100) == 1, "PtInRegion(100, 100) on top-left edge inside [100,200)");
+        CHECK(g_ptinrgn(r1, 200, 200) == 0, "PtInRegion(200, 200) on bottom-right boundary outside");
+        CHECK(g_ptinrgn(r1, 50, 50) == 0, "PtInRegion(50, 50) outside [100,200)");
+
+        i32 rect_inside[4] = {120, 120, 180, 180};
+        i32 rect_overlap[4] = {150, 150, 250, 250};
+        i32 rect_outside[4] = {0, 0, 50, 50};
+        CHECK(g_rectinrgn(r1, rect_inside) == 1, "RectInRegion fully contained inside");
+        CHECK(g_rectinrgn(r1, rect_overlap) == 1, "RectInRegion overlapping edge inside");
+        CHECK(g_rectinrgn(r1, rect_outside) == 0, "RectInRegion outside returns 0");
+
+        // CombineRgn: RGN_AND = 1
+        int c_res = g_combinergn(rdst, r1, r2, 1);
+        CHECK(c_res == 2, "CombineRgn(AND) returns SIMPLEREGION");
+        CHECK(g_ptinrgn(rdst, 175, 175) == 1, "AND region contains intersection (175,175)");
+        CHECK(g_ptinrgn(rdst, 120, 120) == 0, "AND region excludes non-intersection (120,120)");
+
+        if (g_delobj_rgn) {
+          g_delobj_rgn(r1);
+          g_delobj_rgn(r2);
+          g_delobj_rgn(rdst);
+        }
+      }
 
       // ---- GDI+ renders on the same DC surface ----------------------
       auto gp_start = (i32(TRT_GUEST_ABI*)(u64*, const void*, void*))

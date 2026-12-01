@@ -233,8 +233,11 @@ void* TRT_STDCALL trt_CreateWindowExW(u32 exstyle, const wchar_t* cls,
   const wchar_t* title_ptr = title;
   void* previous_focus = nullptr;
   bool sync_create = false;
-  const bool initially_visible = (style & 0x10000000u /*WS_VISIBLE*/) != 0;
-  const bool activate = initially_visible && window_can_activate(style, exstyle);
+  const bool is_message_only = (parent == (void*)(uintptr_t)-3) ||
+                                (parent == (void*)0xFFFFFFFFFFFFFFFDULL) ||
+                                (parent == (void*)0xFFFFFFFDULL);
+  const bool initially_visible = !is_message_only && (style & 0x10000000u /*WS_VISIBLE*/) != 0;
+  const bool activate = !is_message_only && initially_visible && window_can_activate(style, exstyle);
   {
     std::lock_guard<std::mutex> lk(g_win_mu);
     if (g_wins.capacity() < 256) g_wins.reserve(256);
@@ -342,8 +345,8 @@ void* TRT_STDCALL trt_CreateWindowExW(u32 exstyle, const wchar_t* cls,
     std::lock_guard<std::mutex> lock(g_win_mu);
     g_focus_window = reinterpret_cast<void*>(hwnd);
   }
-  trt_msg_post_to(hwnd, 0x0018, 1, 0);                        // WM_SHOWWINDOW
-  if (style != 0 && !parent && !(style & 0x40000000u /*WS_CHILD*/)) {
+  if (!is_message_only) trt_msg_post_to(hwnd, 0x0018, 1, 0);                        // WM_SHOWWINDOW
+  if (!is_message_only && style != 0 && !parent && !(style & 0x40000000u /*WS_CHILD*/)) {
     // The paint cycle every desktop window receives after being shown:
     // WM_MOVE, WM_SIZE, WM_NCPAINT, WM_ERASEBKGND, WM_PAINT. Without these a
     // desktop app never runs its own WM_PAINT handler, so it draws nothing

@@ -11,7 +11,9 @@
 #  include <pthread.h>
 #endif
 #include "iso.h"
+#include "vfs_remote.h"
 #include <algorithm>
+#include <memory>
 #include "trt.h"
 #include "pe.h"
 #include "thunk.h"
@@ -47,6 +49,7 @@ extern "C" int trt_cs_size_for_guest(void);
 #include <unistd.h>
 #endif
 #ifdef _WIN32
+#include <fcntl.h>
 #include <io.h>
 #endif
 #include "bridge_openal.h"
@@ -329,6 +332,7 @@ trt_vmem_commit_fn g_vmem_commit = nullptr;
 trt_vmem_decommit_fn g_vmem_decommit = nullptr;
 std::atomic<bool> g_va_defer_data{false};
 std::atomic<bool> g_va_has_deferred_data{false};
+std::atomic<size_t> g_va_defer_threshold{16ULL * 1024 * 1024};
 
 unsigned va_prot_bits(u32 wp) {
   switch (wp & 0xFFu) {
@@ -515,6 +519,14 @@ extern "C" void trt_set_vmem_hooks(trt_vmem_reserve_fn reserve_fn,
 
 extern "C" void trt_va_enable_deferred_data(int enabled) {
   g_va_defer_data.store(enabled != 0);
+}
+
+extern "C" void trt_va_set_deferred_threshold(size_t bytes) {
+  g_va_defer_threshold.store(bytes ? bytes : (16ULL * 1024 * 1024));
+}
+
+extern "C" size_t trt_va_get_deferred_threshold() {
+  return g_va_defer_threshold.load();
 }
 
 // The logical MEM_COMMIT state is already visible through VirtualQuery.
@@ -876,6 +888,13 @@ void* TRT_STDCALL trt_VirtualAlloc(void* addr, u64 bytes, u32 type, u32 prot) {
   // with exactly this combination). Rejecting it fails the whole GC probe.
   const bool write_watch = (type & 0x00200000u) != 0;
   type &= ~0x00200000u;
+  // MEM_LARGE_PAGES (0x20000000): UWP AppContainer lacks SeLockMemoryPrivilege.
+  // Degrade to 4 KB pages silently instead of failing the allocation.
+  const bool large_pages = (type & 0x20000000u) != 0;
+  type &= ~0x20000000u;
+  if (large_pages) {
+    trt_core_log("kernel32: VirtualAlloc MEM_LARGE_PAGES -> degrading to 4KB pages (no SeLockMemoryPrivilege)");
+  }
   if (!(type & 0x3000u)) {
     set_err_for_current_thread(87);  // INVALID_PARAMETER
     return nullptr;
@@ -1006,7 +1025,7 @@ void* TRT_STDCALL trt_VirtualAlloc(void* addr, u64 bytes, u32 type, u32 prot) {
   const size_t sz = (size_t)(bytes ? ((bytes + 4095ULL) & ~4095ULL) : 4096ULL);
   const bool want_commit = (type & 0x1000u) != 0;
   bool defer_data = g_va_defer_data.load() && want_commit && !addr && !write_watch &&
-      prot == 0x04u && (type & ~0x00103000u) == 0 && sz >= 128ULL * 1024 * 1024;
+      prot == 0x04u && (type & ~0x00103000u) == 0 && sz >= g_va_defer_threshold.load();
   trt_vmem_reserve_fn rfn = nullptr;
   if (!want_commit || defer_data) {
     std::lock_guard<std::mutex> lk(g_va_mu);
@@ -2016,7 +2035,24 @@ void trt_bridge_boot(const trt_backend* be) {
 // ================= files on the VFS (the game-transfer path) ================
 namespace {
 
-struct file_rec { void* os; u8 mode; u32 refs; char vpath[512]; u32 io_modes; };
+struct nt_directory_cursor {
+  std::basic_string<u16> search;
+  alignas(u64) u8 entry[592];
+  void* find = nullptr;
+  bool started = false;
+  bool pending = false;
+
+  void reset();
+};
+
+struct file_rec {
+  void* os;
+  u8 mode;
+  u32 refs;
+  char vpath[512];
+  u32 io_modes;
+  std::unique_ptr<nt_directory_cursor> directory;
+};
 std::deque<file_rec> g_files;
 std::mutex g_files_mu;
 
@@ -2053,12 +2089,19 @@ int file_release_locked(u32 idx) {
   }
   // .252 FIX: directory handles hold a real host HANDLE
   // (mode 'd'), not a FILE* -- CloseHandle it instead of fclose.
+  // Remote VFS handles hold a trt_remote_file* (mode 'R').
+  if (g_files[idx].mode == 'R') {
+    trt_vfs_remote_close((trt_remote_file*)g_files[idx].os);
+  } else {
 #ifdef _WIN32
-  if (g_files[idx].mode == 'd') ::CloseHandle((HANDLE)g_files[idx].os);
-  else fclose((FILE*)g_files[idx].os);
+    if (g_files[idx].mode == 'd') ::CloseHandle((HANDLE)g_files[idx].os);
+    else fclose((FILE*)g_files[idx].os);
 #else
-  fclose((FILE*)g_files[idx].os);
+    fclose((FILE*)g_files[idx].os);
 #endif
+  }
+  if (g_files[idx].directory) g_files[idx].directory->reset();
+  g_files[idx].directory.reset();
   g_files[idx].os = nullptr;
   g_files[idx].refs = 0;
   g_files[idx].vpath[0] = 0;
@@ -2068,16 +2111,24 @@ int file_release_locked(u32 idx) {
 FILE* file_os(void* h) {
   std::lock_guard<std::mutex> lk(g_files_mu);
   file_rec* r = file_at_locked(h);
-  // .252 FIX: directory handles (mode 'd', host HANDLE in os)
-  // are not FILE* -- return null so ReadFile/WriteFile/
-  // GetFileSizeEx/GetFileInformationByHandle fail gracefully
-  // (ERROR_INVALID_HANDLE) instead of passing a HANDLE to stdio.
-  if (!r || r->mode == 'd') return nullptr;
+  // .252 FIX: directory handles (mode 'd', host HANDLE in os) and remote
+  // HTTP-streamed handles (mode 'R', trt_remote_file* in os) are not FILE*.
+  if (!r || r->mode == 'd' || r->mode == 'R') return nullptr;
   return (FILE*)r->os;
 }
 
-// extern-C accessors for gap / ntdll bridges
+// extern-C accessors for gap / ntdll / thread bridges
 extern "C" FILE* trt_file_os(void* h) { return file_os(h); }
+extern "C" int trt_file_is_regular_open(void* h) {
+  std::lock_guard<std::mutex> lk(g_files_mu);
+  file_rec* r = file_at_locked(h);
+  return (r && r->mode != 'd') ? 1 : 0;
+}
+extern "C" int trt_file_is_dir(void* h) {
+  std::lock_guard<std::mutex> lk(g_files_mu);
+  file_rec* r = file_at_locked(h);
+  return (r && r->mode == 'd') ? 1 : 0;
+}
 extern "C" const char* trt_file_vpath(void* h) {
   std::lock_guard<std::mutex> lk(g_files_mu);
   file_rec* r = file_at_locked(h);
@@ -2141,7 +2192,7 @@ void* file_alloc(FILE* os, u8 mode, const char* vpath = nullptr) {
   rec.refs = 1;
   snprintf(rec.vpath, sizeof(rec.vpath), "%s", vpath ? vpath : "");
   const u32 idx = (u32)g_files.size();
-  g_files.push_back(rec);
+  g_files.push_back(std::move(rec));
   return (void*)(uintptr_t)(0x77700000u | idx);
 }
 
@@ -2190,6 +2241,43 @@ void trt_bridge_set_cwd(const char* guest_dir) {
   }
 }
 
+// Preserve the atomic create-if-absent contract in the host filesystem.
+static FILE* create_new_file(const char* host, u32 share, u32* error) {
+#ifdef _WIN32
+  wchar_t wide[1024];
+  if (::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, host, -1, wide, 1024) <= 0) {
+    *error = 3; // ERROR_PATH_NOT_FOUND
+    return nullptr;
+  }
+  const HANDLE handle = ::CreateFile2(wide, GENERIC_READ | GENERIC_WRITE,
+                                      share & 7u, CREATE_NEW, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) {
+    *error = ::GetLastError();
+    return nullptr;
+  }
+  const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(handle), _O_BINARY | _O_RDWR);
+  if (fd < 0) {
+    ::CloseHandle(handle);
+    *error = 4; // ERROR_TOO_MANY_OPEN_FILES
+    return nullptr;
+  }
+  if (FILE* file = _fdopen(fd, "r+b")) return file;
+  _close(fd);
+  *error = 8; // ERROR_NOT_ENOUGH_MEMORY
+#else
+  (void)share;
+  if (FILE* file = fopen(host, "w+bx")) return file;
+  switch (errno) {
+    case EEXIST: *error = 80; break; // ERROR_FILE_EXISTS
+    case EACCES: *error = 5; break;  // ERROR_ACCESS_DENIED
+    case ENOSPC: *error = 112; break; // ERROR_DISK_FULL
+    case EMFILE: *error = 4; break; // ERROR_TOO_MANY_OPEN_FILES
+    default: *error = 2; break; // ERROR_FILE_NOT_FOUND
+  }
+#endif
+  return nullptr;
+}
+
 // Open an existing writable file before shortening it. The open handle keeps a
 // concurrent rename from redirecting the truncation to a replacement pathname.
 static FILE* truncate_existing_file(const u16* name, const char* host, u32* error) {
@@ -2208,11 +2296,8 @@ static FILE* truncate_existing_file(const u16* name, const char* host, u32* erro
     // The base file exists only in the read-only install. Its truncated
     // contents are empty, so materialize just that result in the overlay.
     trt_vfs_ensure_parents(host);
-    if (FILE* created = fopen(host, "w+bx")) return created;
-    if (errno != EEXIST) {
-      *error = errno == ENOSPC ? 112 : 5;
-      return nullptr;
-    }
+    if (FILE* created = create_new_file(host, 7, error)) return created;
+    if (*error != 80 && *error != 183) return nullptr;
   }
   FILE* file = fopen(host, "r+b");
   if (!file) {
@@ -2243,6 +2328,7 @@ void* TRT_STDCALL trt_CreateFileW(const u16* name, u32 access, u32 share,
   // disposition: 1 CREATE_NEW, 2 CREATE_ALWAYS, 3 OPEN_EXISTING,
   // 4 OPEN_ALWAYS, 5 TRUNCATE_EXISTING
   const u32 disp = disposition ? disposition : 3;
+  if (disp == 1) gap_trace_record("CreateFileW(CREATE_NEW)");
   if (disp == 5 && !(access & (0x40000000u | 0x10000000u | 0x00000002u))) {
     err_ref_for_current_thread() = 5;  // Truncation requires FILE_WRITE_DATA.
     return (void*)(uintptr_t)-1;
@@ -2361,9 +2447,10 @@ void* TRT_STDCALL trt_CreateFileW(const u16* name, u32 access, u32 share,
   }
   FILE* os = nullptr;
   if (disp == 1) {
-    os = fopen(host, "w+bx");
-    if (!os && errno == EEXIST) {
-      err_ref_for_current_thread() = 80;  // ERROR_FILE_EXISTS
+    u32 error = 0;
+    os = create_new_file(host, share, &error);
+    if (!os) {
+      err_ref_for_current_thread() = error;
       return (void*)(uintptr_t)-1;
     }
   } else if (disp == 2) {
@@ -2392,17 +2479,41 @@ void* TRT_STDCALL trt_CreateFileW(const u16* name, u32 access, u32 share,
     os = fopen(host, "r+b");
     if (!os && disp == 2) os = fopen(host, "w+b");
   }
+  if (!os && !for_write && disp == 3 && trt_vfs_remote_active()) {
+    if (trt_remote_file* rf = trt_vfs_remote_open_utf16(name)) {
+      char vpath[512];
+      build_guest_vpath(name, vpath, sizeof(vpath));
+      void* rh = file_alloc((FILE*)rf, 'R', vpath);
+      if (rh == (void*)(uintptr_t)-1) {
+        trt_vfs_remote_close(rf);
+        err_ref_for_current_thread() = 8;
+        return rh;
+      }
+      err_ref_for_current_thread() = 0;
+      char rlog[768];
+      snprintf(rlog, sizeof(rlog),
+               "kernel32: CreateFileW opened REMOTE '%s' (%llu bytes)",
+               vpath, (unsigned long long)trt_vfs_remote_size(rf));
+      trt_core_log(rlog);
+      return rh;
+    }
+  }
   if (!os) {
     const int open_errno = errno;
     int cf_is_dir = 0;
     (void)trt_vfs_stat(host, &cf_is_dir, nullptr);
     err_ref_for_current_thread() = 2; // FILE_NOT_FOUND
     trt_core_log("kernel32: CreateFileW open failed on host (see path)");
-    char plog[1100];
+    char raw_guest[256];
+    size_t rgi = 0;
+    for (; name && name[rgi] && rgi + 1 < sizeof(raw_guest); ++rgi)
+      raw_guest[rgi] = (name[rgi] >= 0x20 && name[rgi] < 0x7f) ? (char)name[rgi] : '?';
+    raw_guest[rgi] = 0;
+    char plog[1400];
     snprintf(plog, sizeof(plog),
-             "  path was: %s (access=0x%08x disposition=%u write=%d "
+             "  path was: %s (guest='%s' access=0x%08x disposition=%u write=%d "
              "flags=0x%08x is_dir=%d errno=%d)",
-             host, access, disp, write, flags, cf_is_dir, open_errno);
+             host, raw_guest, access, disp, write, flags, cf_is_dir, open_errno);
     trt_core_log(plog);
     return (void*)(uintptr_t)-1;
   }
@@ -2424,8 +2535,9 @@ static bool file_pread_mmap_locked(FILE* os, u64 offset, void* dst,
 
 static int file_xfer_impl(void* h, void* buf, u32 bytes, int is_write,
                           void* overlapped, size_t* n_out, u32* io_err_out) {
-  std::lock_guard<std::mutex> lk(g_files_mu);
-  file_rec* rec = file_at_locked(h);
+  std::unique_lock<std::mutex> lk(g_files_mu);
+  u32 rec_idx = 0;
+  file_rec* rec = file_at_locked(h, &rec_idx);
   // .252 FIX: directory handles (mode 'd') are not FILE* --
   // ReadFile/WriteFile on a directory fails with
   // ERROR_ACCESS_DENIED on real Windows, so fail here instead
@@ -2434,6 +2546,39 @@ static int file_xfer_impl(void* h, void* buf, u32 bytes, int is_write,
     trt_SetLastError(5);
     if (n_out) *n_out = 0;
     return 0;
+  }
+  if (rec && rec->mode == 'R') {
+    if (is_write) {
+      trt_SetLastError(5);
+      if (n_out) *n_out = 0;
+      return 0;
+    }
+    if (!buf && bytes > 0) {
+      trt_SetLastError(87);
+      if (n_out) *n_out = 0;
+      return 0;
+    }
+    trt_remote_file* rf = (trt_remote_file*)rec->os;
+    ++rec->refs;
+    lk.unlock();
+    size_t got = 0;
+    int ok = 0;
+    if (overlapped) {
+      const u64 off = ((const u64*)overlapped)[2];
+      ok = trt_vfs_remote_pread(rf, off, buf, bytes, &got);
+    } else {
+      ok = trt_vfs_remote_read(rf, buf, bytes, &got);
+    }
+    lk.lock();
+    file_release_locked(rec_idx);
+    if (!ok) {
+      trt_SetLastError(5);
+      if (n_out) *n_out = 0;
+      return 0;
+    }
+    if (n_out) *n_out = got;
+    if (io_err_out) *io_err_out = (bytes > 0 && got == 0) ? 38u : 0u;
+    return 1;
   }
   FILE* os = rec ? (FILE*)rec->os : nullptr;
   if (!os) {
@@ -2598,6 +2743,10 @@ int trt_file_stat_size(void* handle, u64* size_out) {
   // on a directory returns failure here (real Windows:
   // INVALID_FILE_SIZE).
   if (rec->mode == 'd') return 0;
+  if (rec->mode == 'R') {
+    if (size_out) *size_out = trt_vfs_remote_size((trt_remote_file*)rec->os);
+    return 1;
+  }
   FILE* os = (FILE*)rec->os;
   fflush(os);
   const i64 cur = os_tell64(os);
@@ -2619,7 +2768,7 @@ int trt_file_host_fd(void* handle, u64* size_out) {
 #ifdef __linux__
   std::lock_guard<std::mutex> lk(g_files_mu);
   file_rec* rec = file_at_locked(handle);
-  if (!rec || !rec->os) return -1;
+  if (!rec || !rec->os || rec->mode == 'd' || rec->mode == 'R') return -1;
   FILE* os = (FILE*)rec->os;
   fflush(os);  // pending guest writes must be visible to the mapped pages
   const int fd = fileno(os);
@@ -2676,12 +2825,25 @@ int trt_file_pread(void* handle, u64 offset, void* dst, size_t bytes,
                    size_t* read_out) {
   if (read_out) *read_out = 0;
   if ((!dst && bytes > 0) || !trt_va_prepare_data_range(dst, bytes)) return 0;
-  std::lock_guard<std::mutex> lk(g_files_mu);
-  file_rec* rec = file_at_locked(handle);
+  std::unique_lock<std::mutex> lk(g_files_mu);
+  u32 rec_idx = 0;
+  file_rec* rec = file_at_locked(handle, &rec_idx);
   if (!rec) return 0;
   // .252 FIX: directory handles are not FILE* -- pread on a
   // directory fails (real Windows: ERROR_ACCESS_DENIED).
   if (rec->mode == 'd') return 0;
+  if (rec->mode == 'R') {
+    trt_remote_file* rf = (trt_remote_file*)rec->os;
+    ++rec->refs;
+    lk.unlock();
+    size_t got = 0;
+    const int ok = trt_vfs_remote_pread(rf, offset, dst, bytes, &got);
+    lk.lock();
+    file_release_locked(rec_idx);
+    if (!ok) return 0;
+    if (read_out) *read_out = got;
+    return 1;
+  }
   FILE* os = (FILE*)rec->os;
   size_t got = 0;
   if (file_pread_mmap_locked(os, offset, dst, bytes, &got)) {
@@ -2705,7 +2867,7 @@ int trt_file_pwrite(void* handle, u64 offset, const void* src, size_t bytes,
   if ((!src && bytes > 0) || !trt_va_prepare_data_range(src, bytes)) return 0;
   std::lock_guard<std::mutex> lk(g_files_mu);
   file_rec* rec = file_at_locked(handle);
-  if (!rec || rec->mode == 'd') return 0;
+  if (!rec || rec->mode == 'd' || rec->mode == 'R') return 0;
   FILE* os = (FILE*)rec->os;
   const i64 cur = os_tell64(os);
   if (!os_seek64(os, (i64)offset, SEEK_SET)) {
@@ -2765,6 +2927,25 @@ u32 TRT_STDCALL trt_SetFilePointer(void* h, i64 dist, i64* dist_hi, u32 method) 
   if (rec->mode == 'd') {
     err_ref_for_current_thread() = 6;
     return 0xFFFFFFFFu;
+  }
+  if (rec->mode == 'R') {
+    i64 off = (i64)(i32)dist;
+    if (dist_hi) {
+      i32* hi32 = (i32*)dist_hi;
+      off = (i64)(((u64)(u32)*hi32 << 32) | (u32)dist);
+    }
+    const i64 pos = trt_vfs_remote_seek((trt_remote_file*)rec->os, off,
+                                        method == 0 ? 0 : method == 1 ? 1 : 2);
+    if (pos < 0) {
+      err_ref_for_current_thread() = 131;
+      return 0xFFFFFFFFu;
+    }
+    if (dist_hi) {
+      i32* hi32 = (i32*)dist_hi;
+      *hi32 = (i32)((u64)pos >> 32);
+    }
+    err_ref_for_current_thread() = 0;
+    return (u32)((u64)pos & 0xFFFFFFFFu);
   }
   FILE* os = (FILE*)rec->os;
   i64 off = (i64)(i32)dist;
@@ -2930,13 +3111,13 @@ u32 TRT_STDCALL trt_GetModuleFileNameW(void* mod, u16* buf, u32 len) {
 }
 
 int TRT_STDCALL trt_GetSystemDirectoryW(u16* buf, u32 len) {
-  if (!buf || len < 18) return 18;
   const char* s = "C:\\Windows\\System32";
+  const u32 slen = 19;  // strlen("C:\\Windows\\System32")
+  if (!buf || len < slen + 1) return (int)(slen + 1);
   { char st_line[256]; snprintf(st_line, sizeof(st_line), "strtrace: GetSystemDirectoryW -> buf=%p len=%u value=\"%.128s\"", (void*)buf, len, s); trt_core_log(st_line); }
-  u32 i = 0;
-  for (; s[i]; ++i) buf[i] = (u16)(u8)s[i];
-  buf[i] = 0;
-  return i;
+  for (u32 i = 0; i < slen; ++i) buf[i] = (u16)(u8)s[i];
+  buf[slen] = 0;
+  return (int)slen;
 }
 
 void trt_bridge_new_thread_id(u32 id) {
@@ -3724,10 +3905,14 @@ void fill_startup_info_a(void* si) {
 struct find_ctx {
   void* os_dir;
   void* os_dir2;
+  void* os_dir_mod[16];
   char pattern[260];
   bool have_pattern;
   char host_path[1024];
   char host_path2[1024];
+  char host_path_mod[16][1024];
+  int mod_dir_count;
+  int mod_dir_index;
   char z_rel[512];
   bool is_z;
   bool opaque_ro;
@@ -3743,6 +3928,7 @@ struct find_ctx {
 };
 find_ctx g_find_ctx[32];
 bool g_find_used[32];
+std::mutex g_find_mu;
 
 char find_lower_c(char c) {
   return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
@@ -3780,6 +3966,12 @@ void find_free(int slot) {
     FindClose(g_find_ctx[slot].os_dir2);
     g_find_ctx[slot].os_dir2 = nullptr;
   }
+  for (int i = 0; i < g_find_ctx[slot].mod_dir_count; ++i) {
+    if (g_find_ctx[slot].os_dir_mod[i]) {
+      FindClose(g_find_ctx[slot].os_dir_mod[i]);
+      g_find_ctx[slot].os_dir_mod[i] = nullptr;
+    }
+  }
 #else
   if (g_find_ctx[slot].os_dir) {
     closedir((DIR*)g_find_ctx[slot].os_dir);
@@ -3789,7 +3981,15 @@ void find_free(int slot) {
     closedir((DIR*)g_find_ctx[slot].os_dir2);
     g_find_ctx[slot].os_dir2 = nullptr;
   }
+  for (int i = 0; i < g_find_ctx[slot].mod_dir_count; ++i) {
+    if (g_find_ctx[slot].os_dir_mod[i]) {
+      closedir((DIR*)g_find_ctx[slot].os_dir_mod[i]);
+      g_find_ctx[slot].os_dir_mod[i] = nullptr;
+    }
+  }
 #endif
+  g_find_ctx[slot].mod_dir_count = 0;
+  g_find_ctx[slot].mod_dir_index = 0;
   g_find_ctx[slot].seen.clear();
   g_find_ctx[slot].is_z = false;
   g_find_ctx[slot].opaque_ro = false;
@@ -3905,13 +4105,18 @@ bool find_advance_posix(int slot, void* info, char* matched_name,
   find_ctx& c = g_find_ctx[slot];
   for (;;) {
     if (c.phase == 0) {
-      if (!c.os_dir) { c.phase = 1; continue; }
+      if (!c.os_dir) {
+        c.phase = 1;
+        c.mod_dir_index = 0;
+        continue;
+      }
       errno = 0;
       dirent* e = readdir((DIR*)c.os_dir);
       if (!e) {
         closedir((DIR*)c.os_dir);
         c.os_dir = nullptr;
         c.phase = 1;
+        c.mod_dir_index = 0;
         continue;
       }
       if (find_skip_dot(e->d_name)) continue;
@@ -3920,6 +4125,62 @@ bool find_advance_posix(int slot, void* info, char* matched_name,
       struct stat st;
       char fullp[1100];
       snprintf(fullp, sizeof(fullp), "%s/%s", c.host_path, e->d_name);
+      off_t sz = 0;
+      bool isdir = (e->d_type == DT_DIR);
+      i64 ct = 0, at = 0, mt = 0;
+      if (stat(fullp, &st) == 0) {
+        sz = st.st_size;
+        isdir = S_ISDIR(st.st_mode);
+        ct = (i64)st.st_ctime;
+        at = (i64)st.st_atime;
+        mt = (i64)st.st_mtime;
+      }
+      find_fill_data(info, e->d_name, isdir, sz, ct, at, mt);
+      if (matched_name && matched_cap)
+        snprintf(matched_name, matched_cap, "%s", e->d_name);
+      return true;
+    } else if (c.phase == 1) {
+      if (c.mod_dir_index >= c.mod_dir_count) {
+        c.phase = 2;
+        continue;
+      }
+      if (!c.os_dir_mod[c.mod_dir_index]) {
+        ++c.mod_dir_index;
+        continue;
+      }
+      errno = 0;
+      dirent* e = readdir((DIR*)c.os_dir_mod[c.mod_dir_index]);
+      if (!e) {
+        closedir((DIR*)c.os_dir_mod[c.mod_dir_index]);
+        c.os_dir_mod[c.mod_dir_index] = nullptr;
+        ++c.mod_dir_index;
+        continue;
+      }
+      if (find_skip_dot(e->d_name)) continue;
+      const size_t nlen = strlen(e->d_name);
+      static const char k_tomb_sfx[] = ".shim-removed";
+      const size_t sfx_len = sizeof(k_tomb_sfx) - 1;
+      if (nlen > sfx_len && strcmp(e->d_name + nlen - sfx_len, k_tomb_sfx) == 0) {
+        char base_name[260];
+        size_t b_len = nlen - sfx_len;
+        if (b_len >= sizeof(base_name)) b_len = sizeof(base_name) - 1;
+        memcpy(base_name, e->d_name, b_len);
+        base_name[b_len] = 0;
+        find_seen_push(c, base_name);
+        continue;
+      }
+      if (find_seen_has(c, e->d_name)) continue;
+      if (!find_match(c.pattern, e->d_name)) continue;
+      if (c.is_z) {
+        char child[1024];
+        if (c.z_rel[0]) snprintf(child, sizeof(child), "%s/%s", c.z_rel, e->d_name);
+        else snprintf(child, sizeof(child), "%s", e->d_name);
+        if (trt_vfs_is_z_deleted_rel(child, 1)) continue;
+        find_seen_push(c, e->d_name);
+      }
+      struct stat st;
+      char fullp[1100];
+      snprintf(fullp, sizeof(fullp), "%s/%s", c.host_path_mod[c.mod_dir_index], e->d_name);
       off_t sz = 0;
       bool isdir = (e->d_type == DT_DIR);
       i64 ct = 0, at = 0, mt = 0;
@@ -3950,7 +4211,7 @@ bool find_advance_posix(int slot, void* info, char* matched_name,
         char child[1024];
         if (c.z_rel[0]) snprintf(child, sizeof(child), "%s/%s", c.z_rel, e->d_name);
         else snprintf(child, sizeof(child), "%s", e->d_name);
-        if (trt_vfs_is_z_deleted_rel(child, 1)) continue;
+        if (trt_vfs_is_z_deleted_rel(child, 1) || trt_vfs_is_mod_tombstoned(child)) continue;
       }
       struct stat st;
       char fullp[1100];
@@ -3975,9 +4236,12 @@ bool find_advance_posix(int slot, void* info, char* matched_name,
 #endif  // !_WIN32
 
 void* find_first_file(const u16* name, void* found) {
+  std::lock_guard<std::mutex> lock(g_find_mu);
   char utf8[512];
-  if (name) trt_utf16_to_utf8(name, utf8, sizeof(utf8));
-  else snprintf(utf8, sizeof(utf8), "(null)");
+  if (!name || trt_utf16_to_utf8(name, utf8, sizeof(utf8)) != 0) {
+    err_ref_for_current_thread() = 87;
+    return (void*)(uintptr_t)-1;
+  }
 
   // split "dir\pattern" (last separator); handle "Z:pat" and bare "pat" in cwd
   char dir[512] = ".", pat[260] = {};
@@ -4171,6 +4435,17 @@ void* find_first_file(const u16* name, void* found) {
   if (!is_z) {
     DIR* d = opendir(host);
     if (!d) {
+      if (strstr(dir, "windows\\fonts") || strstr(dir, "windows/fonts") ||
+          strstr(dir, "Windows\\Fonts") || strstr(dir, "Windows/Fonts")) {
+        char font_dir[1024];
+        snprintf(font_dir, sizeof(font_dir), "/usr/share/fonts");
+        d = opendir(font_dir);
+        if (d) {
+          snprintf(host, sizeof(host), "%s", font_dir);
+        }
+      }
+    }
+    if (!d) {
       char line[640];
       snprintf(line, sizeof(line), "kernel32: FindFirstFileExW('%s') -> "
                "INVALID_HANDLE_VALUE (opendir '%s' failed; lasterr=3)", utf8, host);
@@ -4184,7 +4459,30 @@ void* find_first_file(const u16* name, void* found) {
   } else {
     DIR* d_ov = ov[0] ? opendir(ov) : nullptr;
     DIR* d_ro = (ro[0] && !c.opaque_ro) ? opendir(ro) : nullptr;
-    if (!d_ov && !d_ro) {
+    c.mod_dir_count = 0;
+    c.mod_dir_index = 0;
+    for (int i = 0; i < 16; ++i) {
+      c.os_dir_mod[i] = nullptr;
+      c.host_path_mod[i][0] = 0;
+    }
+    int n_overlays = trt_vfs_mod_overlay_count();
+    for (int i = 0; i < n_overlays && c.mod_dir_count < 16; ++i) {
+      char pfx[256] = {}, target[512] = {};
+      int is_redir = 0;
+      if (trt_vfs_get_mod_overlay(i, pfx, sizeof(pfx), target, sizeof(target), &is_redir) == 0 &&
+          !is_redir && (strcmp(pfx, "z:") == 0 || strcmp(pfx, "z") == 0)) {
+        char mod_dir_path[1024];
+        if (zrel[0]) snprintf(mod_dir_path, sizeof(mod_dir_path), "%s/%s", target, zrel);
+        else snprintf(mod_dir_path, sizeof(mod_dir_path), "%s", target);
+        DIR* d_mod = opendir(mod_dir_path);
+        if (d_mod) {
+          int idx = c.mod_dir_count++;
+          c.os_dir_mod[idx] = d_mod;
+          snprintf(c.host_path_mod[idx], sizeof(c.host_path_mod[idx]), "%s", mod_dir_path);
+        }
+      }
+    }
+    if (!d_ov && !d_ro && c.mod_dir_count == 0) {
       char line[640];
       snprintf(line, sizeof(line), "kernel32: FindFirstFileExW('%s') -> "
                "INVALID_HANDLE_VALUE (opendir ov='%s' ro='%s' failed; lasterr=3)",
@@ -4195,7 +4493,7 @@ void* find_first_file(const u16* name, void* found) {
     }
     c.os_dir = d_ov;
     c.os_dir2 = d_ro;
-    c.phase = d_ov ? 0 : 1;
+    c.phase = d_ov ? 0 : (c.mod_dir_count > 0 ? 1 : 2);
     snprintf(c.host_path, sizeof(c.host_path), "%s", ov);
     snprintf(c.host_path2, sizeof(c.host_path2), "%s", ro);
   }
@@ -4502,15 +4800,44 @@ u32 TRT_STDCALL trt_GetConsoleOutputCP(void) { return 65001; }  // UTF-8
 
 int TRT_STDCALL trt_GetStringTypeW(u32 type, const u16* src, int count,
                                    u16* types) {
-  (void)type;
-  if (!src || count <= 0 || !types) return 0;
-  for (int i = 0; i < count; ++i) {
+  if (!src || !types) {
+    err_ref_for_current_thread() = 87;
+    return 0;
+  }
+  const int n = (count < 0) ? ((int)wcslen16(src) + 1) : count;
+  if (n <= 0) return 0;
+  for (int i = 0; i < n; ++i) {
     const u16 c = src[i];
     u16 t = 0;
-    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) t = 0x0001;  // C1_UPPER|LOWER approx
-    else if (c >= '0' && c <= '9') t = 0x0004;                          // C1_DIGIT
-    else if (c == ' ' || c == '\t' || c == '\r' || c == '\n') t = 0x0008;  // C1_SPACE
-    else t = 0x0100;                                                     // C1_PUNCT-ish
+    if (type == 1u /* CT_CTYPE1 */) {
+      if (c >= 'A' && c <= 'Z') {
+        t = 0x0101u;  // C1_ALPHA | C1_UPPER
+        if (c <= 'F') t |= 0x0080u;  // C1_XDIGIT
+      } else if (c >= 'a' && c <= 'z') {
+        t = 0x0102u;  // C1_ALPHA | C1_LOWER
+        if (c <= 'f') t |= 0x0080u;  // C1_XDIGIT
+      } else if (c >= '0' && c <= '9') {
+        t = 0x0084u;  // C1_DIGIT | C1_XDIGIT
+      } else if (c == ' ') {
+        t = 0x0048u;  // C1_SPACE | C1_BLANK
+      } else if (c == '\t') {
+        t = 0x0068u;  // C1_SPACE | C1_CNTRL | C1_BLANK
+      } else if (c >= 0x0Au && c <= 0x0Du) {
+        t = 0x0028u;  // C1_SPACE | C1_CNTRL
+      } else if (c < 0x20u || c == 0x7Fu) {
+        t = 0x0020u;  // C1_CNTRL
+      } else if (c < 0x80u) {
+        t = 0x0010u;  // C1_PUNCT
+      } else {
+        t = 0x0100u;  // C1_ALPHA (non-ASCII letters/CJK)
+      }
+      t |= 0x0200u;  // C1_DEFINED
+    } else if (type == 2u /* CT_CTYPE2 */) {
+      t = (c >= '0' && c <= '9') ? 0x0003u /* C2_EUROPENUMBER */
+                                 : 0x0001u /* C2_LEFTTORIGHT */;
+    } else {
+      t = 0;
+    }
     types[i] = t;
   }
   return 1;
@@ -6380,6 +6707,8 @@ extern "C" int TRT_STDCALL trt_dispatch_win32_exception(void* ep_v) {
       context && record->ExceptionCode == 0xC0000005u && record->NumberParameters >= 2;
   const u32 access = access_fault ? static_cast<u32>(record->ExceptionInformation[0]) : 0;
   const u64 address = access_fault ? record->ExceptionInformation[1] : 0;
+  if (access_fault && access <= 1 && trt_va_handle_deferred_data_fault(address, access))
+    return -1;
   if (access_fault && access == 8 && trt_va_try_promote_rx(address)) return -1;
 
   const u64 pc = context ? context->Rip : 0;
@@ -6551,6 +6880,13 @@ static u64 guest_caller2_from_fp(void* fp) {
   return 0;
 }
 
+extern "C" {
+extern const void* volatile g_trt_inflight_shader_ptr;
+extern size_t volatile g_trt_inflight_shader_len;
+extern const char* volatile g_trt_inflight_shader_kind;
+extern u32 volatile g_trt_inflight_shader_seq;
+}
+
 static LONG CALLBACK trt_win32_os_veh(PEXCEPTION_POINTERS ep) {
   if (ep && ep->ExceptionRecord &&
       ep->ExceptionRecord->ExceptionCode == 0x80000003u /*EXCEPTION_BREAKPOINT*/) {
@@ -6568,20 +6904,93 @@ static LONG CALLBACK trt_win32_os_veh(PEXCEPTION_POINTERS ep) {
         // INSTALLATION only, never VEH handling.
         const bool was_armed = g_real_exit_targets[i].armed;
         u64 caller = 0;
+        u64 arg_rcx = 0, arg_rdx = 0;
         if (ep->ContextRecord) {
           const u64 rsp = (u64)ep->ContextRecord->Rsp;
           if (rsp) caller = *(const u64*)(uintptr_t)rsp;
+          arg_rcx = ep->ContextRecord->Rcx;
+          arg_rdx = ep->ContextRecord->Rdx;
         }
         if (!was_armed) {
-          char rl[192];
-          snprintf(rl, sizeof(rl), "real-exit: RACE %s called from 0x%llx",
-                   g_real_exit_targets[i].name, (unsigned long long)caller);
+          char rl[256];
+          snprintf(rl, sizeof(rl),
+                   "real-exit: RACE %s called from 0x%llx rcx=0x%llx rdx=0x%llx",
+                   g_real_exit_targets[i].name, (unsigned long long)caller,
+                   (unsigned long long)arg_rcx, (unsigned long long)arg_rdx);
           trt_core_log(rl);
         } else {
-          char line[192];
-          snprintf(line, sizeof(line), "real-exit: %s called from 0x%llx",
-                   g_real_exit_targets[i].name, (unsigned long long)caller);
+          char line[256];
+          snprintf(line, sizeof(line),
+                   "real-exit: %s called from 0x%llx rcx=0x%llx rdx=0x%llx",
+                   g_real_exit_targets[i].name, (unsigned long long)caller,
+                   (unsigned long long)arg_rcx, (unsigned long long)arg_rdx);
           trt_core_log(line);
+        }
+        // Log in-flight D3D11 shader compilation state (if any) and unwind up to 36 frames.
+        {
+          const char* sk = g_trt_inflight_shader_kind;
+          const void* sp = g_trt_inflight_shader_ptr;
+          const size_t sl = g_trt_inflight_shader_len;
+          const u32 sseq = g_trt_inflight_shader_seq;
+          char sline[256];
+          snprintf(sline, sizeof(sline),
+                   "real-exit: inflight_shader kind=%s seq=%u ptr=%p len=%zu",
+                   sk ? sk : "NONE", sseq, sp, sl);
+          trt_core_log(sline);
+          if (sp && sl > 0 && sl <= 4 * 1024 * 1024) {
+            char dpath[512];
+            if (trt_vfs_resolve_utf16_rw(
+                    reinterpret_cast<const u16*>(u"C:\\crash_shader.dxbc"), 1,
+                    dpath, sizeof(dpath)) == 0) {
+              if (FILE* df = fopen(dpath, "wb")) {
+                fwrite(sp, 1, sl, df);
+                fclose(df);
+                char dmsg[600];
+                snprintf(dmsg, sizeof(dmsg), "real-exit: dumped %zu bytes to %s", sl, dpath);
+                trt_core_log(dmsg);
+              }
+            }
+          }
+        }
+        if (ep->ContextRecord) {
+          CONTEXT uctx = *ep->ContextRecord;
+          __try {
+            for (int f = 0; f < 36 && uctx.Rip; ++f) {
+              const uintptr_t fpc = (uintptr_t)uctx.Rip;
+              const char* mod = "unknown";
+              uintptr_t off = fpc;
+              char nbuf[260]{};
+              MEMORY_BASIC_INFORMATION mbi{};
+              if (::VirtualQuery((void*)fpc, &mbi, sizeof(mbi))) {
+                off = fpc - (uintptr_t)mbi.AllocationBase;
+                const char* gname = trt_images_name(mbi.AllocationBase);
+                if (gname) {
+                  mod = gname;
+                } else if (::GetModuleFileNameA((HMODULE)mbi.AllocationBase,
+                                                nbuf, sizeof(nbuf))) {
+                  const char* leaf = strrchr(nbuf, '\\');
+                  mod = leaf ? leaf + 1 : nbuf;
+                }
+              }
+              char fline[256];
+              snprintf(fline, sizeof(fline),
+                       "real-exit:   frame %d: %s+0x%llx (pc=0x%llx)",
+                       f, mod, (unsigned long long)off, (unsigned long long)fpc);
+              trt_core_log(fline);
+              const DWORD64 prev_rsp = uctx.Rsp;
+              DWORD64 base = 0;
+              if (auto fn = ::RtlLookupFunctionEntry(uctx.Rip, &base, nullptr)) {
+                PVOID hd = nullptr;
+                DWORD64 est = 0;
+                ::RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, uctx.Rip, fn,
+                                   &uctx, &hd, &est, nullptr);
+              } else {
+                uctx.Rip = *(const DWORD64*)(uintptr_t)uctx.Rsp;
+                uctx.Rsp += 8;
+              }
+              if (uctx.Rsp <= prev_rsp) break;
+            }
+          } __except (EXCEPTION_EXECUTE_HANDLER) {}
         }
         // Restore the original byte and re-execute the real function.
         // NOTE: at an INT3 the context RIP points past the breakpoint
@@ -8270,6 +8679,7 @@ void* TRT_STDCALL trt_FindFirstFileExW(const u16* name, u32 level, void* info,
 }
 
 int TRT_STDCALL trt_FindNextFileW(void* handle, void* info) {
+  std::lock_guard<std::mutex> lock(g_find_mu);
   const u32 v = (u32)(uintptr_t)handle;
   if ((v >> 20) != 0x888 || (v & 0xFFFFF) >= 32 || !g_find_used[v & 0xFFFFF]) {
     err_ref_for_current_thread() = 6;  // INVALID_HANDLE
@@ -8344,6 +8754,7 @@ int TRT_STDCALL trt_FindNextFileW(void* handle, void* info) {
 }
 
 int TRT_STDCALL trt_FindClose(void* handle) {
+  std::lock_guard<std::mutex> lock(g_find_mu);
   const u32 v = (u32)(uintptr_t)handle;
   if ((v >> 20) != 0x888 || (v & 0xFFFFF) >= 32 ||
       !g_find_used[v & 0xFFFFF])
@@ -8354,6 +8765,138 @@ int TRT_STDCALL trt_FindClose(void* handle) {
 
 void* TRT_STDCALL trt_FindFirstFileW(const u16* name, void* info) {
   return find_first_file(name, info);
+}
+
+}
+
+void nt_directory_cursor::reset() {
+  if (find) trt_FindClose(find);
+  find = nullptr;
+  started = false;
+  pending = false;
+}
+
+extern "C" {
+
+extern "C" int TRT_STDCALL trt_MultiByteToWideChar(u32 codepage, u32 flags,
+                                                const char* input, i32 input_length,
+                                                u16* output, i32 output_length);
+
+extern "C" u32 trt_file_query_directory(void* handle, void* buffer, u32 length,
+                                          u32 info_class, bool single,
+                                          const u16* mask, u32 mask_length,
+                                          bool restart, u32* written) {
+  constexpr u32 no_more_files = 0x80000006u;
+  constexpr u32 buffer_overflow = 0x80000005u;
+  *written = 0;
+  u32 name_offset;
+  switch (info_class) {
+    case 1: name_offset = 64; break;  // FileDirectoryInformation
+    case 2: name_offset = 68; break;  // FileFullDirectoryInformation
+    case 3: name_offset = 94; break;  // FileBothDirectoryInformation
+    case 12: name_offset = 12; break; // FileNamesInformation
+    default: return 0xC0000003u;       // STATUS_INVALID_INFO_CLASS
+  }
+  if (length < name_offset) return 0xC0000004u; // STATUS_INFO_LENGTH_MISMATCH
+  std::lock_guard<std::mutex> lock(g_files_mu);
+  auto* file = file_at_locked(handle);
+  if (!file || file->mode != 'd') return 0xC0000008u; // STATUS_INVALID_HANDLE
+  if (!file->directory) {
+    std::basic_string<u16> pattern;
+    for (u32 i = 0; i < mask_length; ++i) {
+      if (mask[i] == 0 || mask[i] == '/' || mask[i] == '\\' || mask[i] == ':')
+        return 0xC000000Du;
+    }
+    if (mask_length) pattern.assign(mask, mask_length);
+    else pattern.push_back('*');
+    auto cursor = std::make_unique<nt_directory_cursor>();
+    u16 path[512];
+    const int converted = trt_MultiByteToWideChar(65001, 0, file->vpath, -1, path, 512);
+    if (converted <= 0) return 0xC000003Au; // STATUS_OBJECT_PATH_NOT_FOUND
+    cursor->search.assign(path, converted - 1);
+    if (cursor->search.empty() || cursor->search.back() != '\\')
+      cursor->search.push_back('\\');
+    cursor->search += pattern;
+    file->directory = std::move(cursor);
+  }
+  auto& cursor = *file->directory;
+  if (restart && cursor.started) cursor.reset();
+  const bool first_query = !cursor.started;
+  u8* previous = nullptr;
+  u32 previous_offset = 0;
+  while (true) {
+    if (!cursor.started) {
+      cursor.started = true;
+      cursor.find = trt_FindFirstFileW(cursor.search.c_str(), cursor.entry);
+      if (cursor.find == (void*)(uintptr_t)-1) {
+        cursor.find = nullptr;
+        const u32 error = trt_GetLastError();
+        if (error == 2 || error == 18) return 0xC000000Fu; // STATUS_NO_SUCH_FILE
+        if (error == 4) return 0xC000011Fu; // STATUS_TOO_MANY_OPENED_FILES
+        if (error == 5) return 0xC0000022u; // STATUS_ACCESS_DENIED
+        return 0xC000003Au;
+      }
+      cursor.pending = true;
+    }
+    if (!cursor.pending && cursor.find)
+      cursor.pending = trt_FindNextFileW(cursor.find, cursor.entry) != 0;
+    if (!cursor.pending) {
+      if (cursor.find) {
+        trt_FindClose(cursor.find);
+        cursor.find = nullptr;
+      }
+      return previous ? 0 : no_more_files;
+    }
+
+    const auto get32 = [&](size_t offset) {
+      u32 value;
+      memcpy(&value, cursor.entry + offset, sizeof(value));
+      return value;
+    };
+    const auto name_length = [&](size_t offset, u32 capacity) {
+      u32 count = 0;
+      while (count < capacity &&
+             (cursor.entry[offset + count * 2] || cursor.entry[offset + count * 2 + 1]))
+        ++count;
+      return count * 2;
+    };
+    const u32 name_bytes = name_length(44, 260);
+    if (*written > UINT32_MAX - 7u) return 0;
+    const u32 offset = (*written + 7u) & ~7u;
+    const u32 record_length = name_offset + name_bytes;
+    if ((!first_query || previous) &&
+        (offset > length || record_length > length - offset))
+      return 0;
+    u8* record = (u8*)buffer + offset;
+    const u32 copied = (std::min)(name_bytes, (length - offset - name_offset) & ~1u);
+    memset((u8*)buffer + *written, 0, offset - *written + name_offset);
+    if (previous) {
+      const u32 next = offset - previous_offset;
+      memcpy(previous, &next, sizeof(next));
+    }
+    if (info_class != 12) {
+      memcpy(record + 8, cursor.entry + 4, 24); // creation, access and write times
+      memcpy(record + 32, cursor.entry + 20, 8);
+      const u32 attributes = get32(0);
+      const u64 size = attributes & 0x10u ? 0 : ((u64)get32(28) << 32) | get32(32);
+      memcpy(record + 40, &size, sizeof(size));
+      // WIN32_FIND_DATA does not contain the filesystem allocation size.
+      memcpy(record + 56, &attributes, sizeof(attributes));
+      if (info_class == 3) {
+        record[68] = (u8)name_length(564, 12);
+        memcpy(record + 70, cursor.entry + 564, record[68]);
+      }
+    }
+    const u32 length_offset = info_class == 12 ? 8u : 60u;
+    memcpy(record + length_offset, &name_bytes, sizeof(name_bytes));
+    memcpy(record + name_offset, cursor.entry + 44, copied);
+    *written = offset + name_offset + copied;
+    if (copied < name_bytes) return buffer_overflow;
+    cursor.pending = false;
+    if (single) return 0;
+    previous = record;
+    previous_offset = offset;
+  }
 }
 
 // ANSI find wrappers: the W family above is the single implementation; these
@@ -8410,6 +8953,20 @@ int TRT_STDCALL trt_GetFileAttributesExW(const u16* name, u32 level, void* info)
   (void)level;
   int is_dir = 0;
   u64 sz = 0;
+  // If an overlaid write file exists (e.g. in C:\_d_write or C:\_z_write),
+  // return its stats directly.
+  char host[1024];
+  if (trt_vfs_resolve_utf16_rw(name, 0, host, sizeof(host)) == 0 &&
+      trt_vfs_stat(host, &is_dir, &sz) == 0) {
+    u32* d = (u32*)info;
+    memset(d, 0, 36);
+    d[0] = is_dir ? 0x10u : 0x80u;
+    if (!is_dir) {
+      d[7] = (u32)(sz >> 32);
+      d[8] = (u32)(sz & 0xFFFFFFFFu);
+    }
+    return 1;
+  }
   // Disc images answer from their own records: a size query never extracts
   // the file (a 2 GB pak must not be copied to answer "how big is it?").
   if (trt_vfs_is_image_utf16(name)) {
@@ -8428,14 +8985,15 @@ int TRT_STDCALL trt_GetFileAttributesExW(const u16* name, u32 level, void* info)
     }
     return 1;
   }
-  char host[1024];
-  if (trt_vfs_resolve_utf16_rw(name, 0, host, sizeof(host)) != 0) {
-    err_ref_for_current_thread() = 2;
-    return 0;
-  }
-  if (trt_vfs_stat(host, &is_dir, &sz) != 0) {
-    err_ref_for_current_thread() = 2;  // FILE_NOT_FOUND
-    return 0;
+  const bool local_ok =
+      trt_vfs_resolve_utf16_rw(name, 0, host, sizeof(host)) == 0 &&
+      trt_vfs_stat(host, &is_dir, &sz) == 0;
+  if (!local_ok) {
+    if (!trt_vfs_remote_active() ||
+        !trt_vfs_remote_stat_utf16(name, &sz, &is_dir)) {
+      err_ref_for_current_thread() = 2;  // FILE_NOT_FOUND
+      return 0;
+    }
   }
   // WIN32_FILE_ATTRIBUTE_DATA (x64, real Win32 layout, 36 bytes):
   // attrs +0, times +4/+12/+20, size hi +28 / lo +32.
@@ -8456,6 +9014,13 @@ int TRT_STDCALL trt_SetFilePointerEx(void* h, i64 dist, i64* new_pos, u32 method
   // .252 FIX: directory handles are not FILE* -- fail (real
   // Windows: SetFilePointerEx on a directory fails).
   if (rec->mode == 'd') return 0;
+  if (rec->mode == 'R') {
+    const i64 pos = trt_vfs_remote_seek((trt_remote_file*)rec->os, dist,
+                                        method == 0 ? 0 : method == 1 ? 1 : 2);
+    if (pos < 0) return 0;
+    if (new_pos) *new_pos = pos;
+    return 1;
+  }
   FILE* os = (FILE*)rec->os;
   const int whence = method == 0 ? SEEK_SET : method == 1 ? SEEK_CUR : SEEK_END;
   if (!os_seek64(os, dist, whence)) return 0;

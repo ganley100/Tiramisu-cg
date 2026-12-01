@@ -28,6 +28,7 @@ bool trt_settings_write_watch();
 bool trt_settings_pad_vibration();
 int trt_settings_input_deadzone(void);
 int trt_settings_memory_budget_mb(void);
+int trt_settings_deferred_vmem_threshold_mb(void);
 int trt_settings_audio_buffer_ms();
 }
 
@@ -65,6 +66,8 @@ int main() {
         "trt_settings_input_deadzone is exported with C linkage");
   CHECK(&trt_settings_memory_budget_mb != nullptr,
         "trt_settings_memory_budget_mb is exported with C linkage");
+  CHECK(&trt_settings_deferred_vmem_threshold_mb != nullptr,
+        "trt_settings_deferred_vmem_threshold_mb is exported with C linkage");
   CHECK(&trt_settings_audio_buffer_ms != nullptr,
         "trt_settings_audio_buffer_ms is exported with C linkage");
 
@@ -79,6 +82,7 @@ int main() {
   s.pad_vibration = false;
   s.input_deadzone = 25;
   s.memory_budget_mb = 3072;
+  s.deferred_vmem_threshold_mb = 32;
   s.audio_buffer_ms = 30;
   longan::settings_store(s, root);
 
@@ -95,6 +99,8 @@ int main() {
         "input_deadzone=25 reaches the input bridge");
   CHECK(trt_settings_memory_budget_mb() == 3072,
         "memory_budget_mb=3072 reaches the msvcrt allocator");
+  CHECK(trt_settings_deferred_vmem_threshold_mb() == 32,
+        "deferred_vmem_threshold_mb=32 reaches the virtual memory pager");
   CHECK(trt_settings_audio_buffer_ms() == 30,
         "audio_buffer_ms=30 reaches the WASAPI bridge");
 

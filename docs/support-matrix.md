@@ -20,6 +20,74 @@
 | libzstd.dll | 54 | 54 | 0 | 0 | 0 | 0 | 100.0% |
 | SDL3.dll | 433 | 433 | 0 | 0 | 0 | 0 | 100.0% |
 | zlib1.dll | 47 | 47 | 0 | 0 | 0 | 0 | 100.0% |
+| Assembly-CSharp.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| Assembly-CSharp-firstpass.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| Mono.Security.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| mscorlib.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| Rewired_Core.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| Rewired_Windows_Lib.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| System.Core.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| System.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| System.Xml.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.AccessibilityModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.AIModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.AnimationModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.ARModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.AssetBundleModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.AudioModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.ClothModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.ClusterInputModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.ClusterRendererModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.CoreModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.CrashReportingModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.DirectorModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.GameCenterModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.GridModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.ImageConversionModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.IMGUIModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.InputModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.JSONSerializeModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.Networking.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.ParticlesLegacyModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.ParticleSystemModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.PerformanceReportingModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.Physics2DModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.PhysicsModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.ScreenCaptureModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.SharedInternalsModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.SpatialTracking.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.SpriteMaskModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.SpriteShapeModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.StandardEvents.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.StyleSheetsModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.TerrainModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.TerrainPhysicsModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.TextRenderingModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.TilemapModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.Timeline.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.UI.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.UIElementsModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.UIModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.UNETModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.UnityAnalyticsModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.UnityConnectModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.UnityWebRequestAudioModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.UnityWebRequestModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.UnityWebRequestTextureModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.UnityWebRequestWWWModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.VehiclesModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.VideoModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.VRModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.WebModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| UnityEngine.WindModule.dll | 1 | 0 | 0 | 1 | 0 | 0 | 0.0% |
+| mono.dll | 284 | 284 | 0 | 0 | 0 | 0 | 100.0% |
+| MonoPosixHelper.dll | 66 | 66 | 0 | 0 | 0 | 0 | 100.0% |
+| CSteamworks.dll | 95 | 92 | 0 | 3 | 0 | 0 | 96.8% |
+| steam_api64.dll | 9 | 9 | 0 | 0 | 0 | 0 | 100.0% |
+| Cuphead.exe | 67 | 67 | 0 | 0 | 0 | 0 | 100.0% |
+| steam_api64.dll | 9 | 9 | 0 | 0 | 0 | 0 | 100.0% |
+| UnityPlayer.dll | 495 | 493 | 0 | 2 | 0 | 9 | 99.6% |
 | baselib.dll | 129 | 129 | 0 | 0 | 0 | 0 | 100.0% |
 | dstoragecore.dll | 169 | 169 | 0 | 0 | 0 | 8 | 100.0% |
 | dstorage.dll | 85 | 85 | 0 | 0 | 0 | 0 | 100.0% |
@@ -29,10 +97,11 @@
 | UnityPlayer.dll | 558 | 558 | 0 | 0 | 0 | 1 | 100.0% |
 | GoWLauncher.exe | 77 | 77 | 0 | 0 | 0 | 0 | 100.0% |
 | openttd.exe | 356 | 356 | 0 | 0 | 0 | 0 | 100.0% |
-| binkw32.dll | 122 | 122 | 0 | 0 | 0 | 19 | 100.0% |
+| binkw32.dll | 122 | 121 | 0 | 1 | 0 | 19 | 99.2% |
 | discord_game_sdk.dll | 120 | 120 | 0 | 0 | 0 | 0 | 100.0% |
 | OrTMM.exe | 145 | 145 | 0 | 0 | 0 | 0 | 100.0% |
 | SDL2.dll | 360 | 360 | 0 | 0 | 0 | 0 | 100.0% |
+| putty.exe | 348 | 348 | 0 | 0 | 0 | 0 | 100.0% |
 | baselib.dll | 129 | 129 | 0 | 0 | 0 | 0 | 100.0% |
 | D3D12Core.dll | 237 | 237 | 0 | 0 | 0 | 8 | 100.0% |
 | GameAssembly.dll | 252 | 252 | 0 | 0 | 0 | 0 | 100.0% |
@@ -56,7 +125,7 @@
 | fmod_event_net64.dll | 272 | 272 | 0 | 0 | 0 | 0 | 100.0% |
 | fmodex64.dll | 165 | 165 | 0 | 0 | 0 | 0 | 100.0% |
 | oo2core_6_win64.dll | 66 | 66 | 0 | 0 | 0 | 0 | 100.0% |
-| sekiro.exe | 534 | 534 | 0 | 0 | 0 | 0 | 100.0% |
+| sekiro.exe | 534 | 531 | 0 | 3 | 0 | 0 | 99.4% |
 | steam_api64.dll | 9 | 9 | 0 | 0 | 0 | 0 | 100.0% |
 
 ## Totals
@@ -77,6 +146,74 @@ COVERAGE libwinpthread-1.dll: imports=79 real=79 recorded=0 named-silent=0 unres
 COVERAGE libzstd.dll: imports=54 real=54 recorded=0 named-silent=0 unresolved=0 delay=0
 COVERAGE SDL3.dll: imports=433 real=433 recorded=0 named-silent=0 unresolved=0 delay=0
 COVERAGE zlib1.dll: imports=47 real=47 recorded=0 named-silent=0 unresolved=0 delay=0
+COVERAGE Assembly-CSharp.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE Assembly-CSharp-firstpass.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE Mono.Security.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE mscorlib.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE Rewired_Core.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE Rewired_Windows_Lib.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE System.Core.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE System.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE System.Xml.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.AccessibilityModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.AIModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.AnimationModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.ARModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.AssetBundleModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.AudioModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.ClothModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.ClusterInputModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.ClusterRendererModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.CoreModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.CrashReportingModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.DirectorModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.GameCenterModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.GridModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.ImageConversionModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.IMGUIModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.InputModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.JSONSerializeModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.Networking.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.ParticlesLegacyModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.ParticleSystemModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.PerformanceReportingModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.Physics2DModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.PhysicsModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.ScreenCaptureModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.SharedInternalsModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.SpatialTracking.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.SpriteMaskModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.SpriteShapeModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.StandardEvents.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.StyleSheetsModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.TerrainModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.TerrainPhysicsModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.TextRenderingModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.TilemapModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.Timeline.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.UI.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.UIElementsModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.UIModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.UNETModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.UnityAnalyticsModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.UnityConnectModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.UnityWebRequestAudioModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.UnityWebRequestModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.UnityWebRequestTextureModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.UnityWebRequestWWWModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.VehiclesModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.VideoModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.VRModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.WebModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE UnityEngine.WindModule.dll: imports=1 real=0 recorded=0 named-silent=1 unresolved=0 delay=0
+COVERAGE mono.dll: imports=284 real=284 recorded=0 named-silent=0 unresolved=0 delay=0
+COVERAGE MonoPosixHelper.dll: imports=66 real=66 recorded=0 named-silent=0 unresolved=0 delay=0
+COVERAGE CSteamworks.dll: imports=95 real=92 recorded=0 named-silent=3 unresolved=0 delay=0
+COVERAGE steam_api64.dll: imports=9 real=9 recorded=0 named-silent=0 unresolved=0 delay=0
+COVERAGE Cuphead.exe: imports=67 real=67 recorded=0 named-silent=0 unresolved=0 delay=0
+COVERAGE steam_api64.dll: imports=9 real=9 recorded=0 named-silent=0 unresolved=0 delay=0
+COVERAGE UnityPlayer.dll: imports=495 real=493 recorded=0 named-silent=2 unresolved=0 delay=9
 COVERAGE baselib.dll: imports=129 real=129 recorded=0 named-silent=0 unresolved=0 delay=0
 COVERAGE dstoragecore.dll: imports=169 real=169 recorded=0 named-silent=0 unresolved=0 delay=8
 COVERAGE dstorage.dll: imports=85 real=85 recorded=0 named-silent=0 unresolved=0 delay=0
@@ -86,10 +223,11 @@ COVERAGE UnityCrashHandler64.exe: imports=211 real=211 recorded=0 named-silent=0
 COVERAGE UnityPlayer.dll: imports=558 real=558 recorded=0 named-silent=0 unresolved=0 delay=1
 COVERAGE GoWLauncher.exe: imports=77 real=77 recorded=0 named-silent=0 unresolved=0 delay=0
 COVERAGE openttd.exe: imports=356 real=356 recorded=0 named-silent=0 unresolved=0 delay=0
-COVERAGE binkw32.dll: imports=122 real=122 recorded=0 named-silent=0 unresolved=0 delay=19
+COVERAGE binkw32.dll: imports=122 real=121 recorded=0 named-silent=1 unresolved=0 delay=19
 COVERAGE discord_game_sdk.dll: imports=120 real=120 recorded=0 named-silent=0 unresolved=0 delay=0
 COVERAGE OrTMM.exe: imports=145 real=145 recorded=0 named-silent=0 unresolved=0 delay=0
 COVERAGE SDL2.dll: imports=360 real=360 recorded=0 named-silent=0 unresolved=0 delay=0
+COVERAGE putty.exe: imports=348 real=348 recorded=0 named-silent=0 unresolved=0 delay=0
 COVERAGE baselib.dll: imports=129 real=129 recorded=0 named-silent=0 unresolved=0 delay=0
 COVERAGE D3D12Core.dll: imports=237 real=237 recorded=0 named-silent=0 unresolved=0 delay=8
 COVERAGE GameAssembly.dll: imports=252 real=252 recorded=0 named-silent=0 unresolved=0 delay=0
@@ -113,7 +251,7 @@ COVERAGE fmod_event64.dll: imports=221 real=221 recorded=0 named-silent=0 unreso
 COVERAGE fmod_event_net64.dll: imports=272 real=272 recorded=0 named-silent=0 unresolved=0 delay=0
 COVERAGE fmodex64.dll: imports=165 real=165 recorded=0 named-silent=0 unresolved=0 delay=0
 COVERAGE oo2core_6_win64.dll: imports=66 real=66 recorded=0 named-silent=0 unresolved=0 delay=0
-COVERAGE sekiro.exe: imports=534 real=534 recorded=0 named-silent=0 unresolved=0 delay=0
+COVERAGE sekiro.exe: imports=534 real=531 recorded=0 named-silent=3 unresolved=0 delay=0
 COVERAGE steam_api64.dll: imports=9 real=9 recorded=0 named-silent=0 unresolved=0 delay=0
 ```
 

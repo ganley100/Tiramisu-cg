@@ -8,6 +8,8 @@
 #include "thunk.h"
 #include "trt.h"
 
+#include "../host/vendor/miniz_tinfl.h"
+
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -345,7 +347,6 @@ static const void* const k_status_vtbl[] = {
 static long execute_request(const ds_queue_cmd& cmd) {
   const ds_raw_request& r = cmd.req;
   const u8 comp = req_compression(r);
-  if (comp != 0) return k_e_notimpl;  // compression codecs not wired yet
 
   const u8 src_type = req_source_type(r);
   const u8 dst_type = req_dest_type(r);
@@ -387,6 +388,112 @@ static long execute_request(const ds_queue_cmd& cmd) {
     dst_ptr = (u8*)base + buf_off;
   } else {
     return k_e_notimpl;
+  }
+
+  // DirectStorage compression (GDeflate/deflate). When a non-zero compression
+  // format is requested, inflate the source bytes into the destination instead
+  // of performing a raw copy. src_size is the compressed length, and
+  // r.uncompressed_size is the expected inflated length.
+  if (comp != 0) {
+    const u32 unc_size = r.uncompressed_size ? r.uncompressed_size : (src_size ? src_size : dst_size);
+    if (unc_size > dst_size) {
+      if (mapped_res) {
+        auto** vt = *(void***)mapped_res;
+        ((res_unmap_fn)vt[9])(mapped_res, 0, nullptr);
+      }
+      return k_e_invalidarg;
+    }
+    std::vector<u8> comp_buf;
+    const void* csrc = nullptr;
+    size_t csrc_len = 0;
+    if (src_type == 0) {
+      std::string path;
+      u64 fsz = 0;
+      bool fclosed = false;
+      {
+        std::lock_guard<std::mutex> lk(file_obj->mu);
+        path = file_obj->host_path;
+        fsz = file_obj->file_size;
+        fclosed = file_obj->closed;
+      }
+      if (fclosed || file_off > fsz) {
+        if (mapped_res) {
+          auto** vt = *(void***)mapped_res;
+          ((res_unmap_fn)vt[9])(mapped_res, 0, nullptr);
+        }
+        return k_e_invalidarg;
+      }
+      const size_t avail = (size_t)(fsz - file_off);
+      const size_t want = src_size ? (size_t)src_size : avail;
+      if (want > avail) {
+        if (mapped_res) {
+          auto** vt = *(void***)mapped_res;
+          ((res_unmap_fn)vt[9])(mapped_res, 0, nullptr);
+        }
+        return k_e_invalidarg;
+      }
+      comp_buf.resize(want);
+      if (want > 0) {
+        FILE* fp = fopen(path.c_str(), "rb");
+        if (!fp) {
+          if (mapped_res) {
+            auto** vt = *(void***)mapped_res;
+            ((res_unmap_fn)vt[9])(mapped_res, 0, nullptr);
+          }
+          return k_e_file_not_found;
+        }
+#if defined(_WIN32)
+        const int sk = _fseeki64(fp, (long long)file_off, SEEK_SET);
+#else
+        const int sk = fseeko(fp, (off_t)file_off, SEEK_SET);
+#endif
+        const size_t got = (sk == 0) ? fread(comp_buf.data(), 1, want, fp) : 0;
+        fclose(fp);
+        if (sk != 0 || got != want) {
+          if (mapped_res) {
+            auto** vt = *(void***)mapped_res;
+            ((res_unmap_fn)vt[9])(mapped_res, 0, nullptr);
+          }
+          return k_e_fail;
+        }
+      }
+      csrc = comp_buf.data();
+      csrc_len = comp_buf.size();
+    } else {
+      csrc = mem_src;
+      csrc_len = src_size ? (size_t)src_size : 0;
+      if (!csrc && csrc_len > 0) {
+        if (mapped_res) {
+          auto** vt = *(void***)mapped_res;
+          ((res_unmap_fn)vt[9])(mapped_res, 0, nullptr);
+        }
+        return k_e_invalidarg;
+      }
+    }
+
+    size_t out_len = 0;
+    // Try raw deflate first, then zlib-wrapped.
+    void* out_heap = tinfl_decompress_mem_to_heap(csrc, csrc_len, &out_len, 0);
+    if (!out_heap) {
+      out_heap = tinfl_decompress_mem_to_heap(csrc, csrc_len, &out_len,
+                                             TINFL_FLAG_PARSE_ZLIB_HEADER);
+    }
+    if (!out_heap || out_len < unc_size) {
+      if (out_heap) free(out_heap);
+      if (mapped_res) {
+        auto** vt = *(void***)mapped_res;
+        ((res_unmap_fn)vt[9])(mapped_res, 0, nullptr);
+      }
+      return k_e_fail;
+    }
+    memcpy(dst_ptr, out_heap, unc_size);
+    free(out_heap);
+
+    if (mapped_res) {
+      auto** vt = *(void***)mapped_res;
+      ((res_unmap_fn)vt[9])(mapped_res, 0, nullptr);
+    }
+    return k_s_ok;
   }
 
   const u32 copy_size = src_size ? src_size : r.uncompressed_size;

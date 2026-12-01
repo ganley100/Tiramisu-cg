@@ -99,8 +99,9 @@ i32 TRT_STDCALL trt_nvmlDeviceGetHandleByIndex(u32 index, void* device) {
 // ---- atiadlxx.dll / atiadlxy.dll -------------------------------------------
 // ADL codes: ADL_OK = 0, ADL_ERR_NOT_SUPPORTED = -9 (the code engines
 // switch on to skip the AMD path).
-i32 TRT_STDCALL trt_ADL2_Main_Control_Create(void* callback, i32 use_enum) {
-  (void)callback; (void)use_enum;
+i32 TRT_STDCALL trt_ADL2_Main_Control_Create(void* callback, i32 use_enum,
+                                             void** context) {
+  (void)callback; (void)use_enum; (void)context;
   static std::atomic<char> once{0};
   if (!once.exchange(1)) {
     nvlog("atiadl: ADL2_Main_Control_Create -> ADL_ERR_NOT_SUPPORTED (-9): "
@@ -149,23 +150,27 @@ i32 TRT_STDCALL trt_ADL2_Adapter_AdapterInfo_Get(void* info, u32 size) {
 // kind (AGS is a Windows driver-extension SDK), so every entry point returns
 // the AGS not-available code and clears output pointers. Honest stub: engines
 // bail to their non-AGS path instead of guessing.
-i32 TRT_STDCALL trt_agsInit(void* ctx, void* gpuInfo, void* config) {
+// AMD AGS 5.x signature:
+//   AGSReturnCode agsInit(AGSContext** context, const AGSConfiguration* config,
+//                         AGSGPUInfo* gpuInfo)
+// Arg 2 is a READ-ONLY input config pointer — never write through it!
+i32 TRT_STDCALL trt_agsInit(void* ctx, const void* config, void* gpuInfo) {
+  (void)config; (void)gpuInfo;
   if (ctx) *(void**)ctx = nullptr;
-  if (gpuInfo) *(void**)gpuInfo = nullptr;
   static std::atomic<char> once{0};
   if (!once.exchange(1)) {
-    nvlog("amd_ags: agsInit -> AGS_FAILURE (honest stub: no AGS surface)");
+    nvlog("amd_ags: agsInit -> AGS_FAILURE (1) (honest stub: no AGS surface)");
   }
-  return -1;  // AGS_FAILURE
+  return 1;  // AGS_FAILURE
 }
 
 i32 TRT_STDCALL trt_agsDeInit(void* ctx) {
   (void)ctx;
   static std::atomic<char> once{0};
   if (!once.exchange(1)) {
-    nvlog("amd_ags: agsDeInit -> AGS_FAILURE (honest stub)");
+    nvlog("amd_ags: agsDeInit -> AGS_FAILURE (1) (honest stub)");
   }
-  return -1;
+  return 1;
 }
 
 i32 TRT_STDCALL trt_agsSetDisplayMode(void* ctx, i32 displayIndex, i32 width,
@@ -174,9 +179,9 @@ i32 TRT_STDCALL trt_agsSetDisplayMode(void* ctx, i32 displayIndex, i32 width,
   (void)refreshRate; (void)flags;
   static std::atomic<char> once{0};
   if (!once.exchange(1)) {
-    nvlog("amd_ags: agsSetDisplayMode -> AGS_FAILURE (honest stub)");
+    nvlog("amd_ags: agsSetDisplayMode -> AGS_FAILURE (1) (honest stub)");
   }
-  return -1;
+  return 1;
 }
 
 // ---- registration ----------------------------------------------------------

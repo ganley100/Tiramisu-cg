@@ -255,6 +255,8 @@ bool write_profile_json(const std::string& base_dir,
   fprintf(pf, "  \"steam_appid_synthesized\": false,\n");
   fprintf(pf, "  \"has_steam\": %s,\n", p->has_steam ? "true" : "false");
   fprintf(pf, "  \"universal_flags\": %u,\n", p->universal_flags);
+  fprintf(pf, "  \"default_input_mode\": \"%s\",\n",
+          json_escape(p->default_input_mode.empty() ? "auto" : p->default_input_mode).c_str());
   fprintf(pf, "  \"screen\": { \"width\": %d, \"height\": %d, \"fullscreen\": %s },\n",
           p->screen_width, p->screen_height, p->fullscreen ? "true" : "false");
   fprintf(pf, "  \"payload_complete\": %s,\n", p->payload_complete ? "true" : "false");
@@ -558,6 +560,7 @@ struct pe_signatures {
   bool defold = false;
   bool cocos = false;
   bool love2d = false;
+  bool adobe_air = false;
 };
 
 bool contains_bytes(const u8* d, size_t total, const char* needle) {
@@ -594,6 +597,7 @@ bool scan_signatures(const std::string& path, pe_signatures* out) {
   static const char* const kDefold[] = {"dmengine", "defold", "game.projectc"};
   static const char* const kCocos[] = {"cocos2d", "libcocos"};
   static const char* const kLove[] = {"love2d", "game.love", "lua51.dll"};
+  static const char* const kAir[] = {"Adobe AIR", "Adobe Systems Incorporated", "Flash.ocx", "FlashPlayer"};
 
   scan_file file(path);
   if (!file.size()) return false;
@@ -626,6 +630,7 @@ bool scan_signatures(const std::string& path, pe_signatures* out) {
       out->defold = out->defold || any(kDefold);
       out->cocos = out->cocos || any(kCocos);
       out->love2d = out->love2d || any(kLove);
+      out->adobe_air = out->adobe_air || any(kAir);
     }
     return true;
   };
@@ -843,6 +848,7 @@ const char* trt_engine_type_name(trt_engine_type t) {
     case TRT_ENGINE_CUSTOM_NATIVE: return "Custom Native C/C++";
     case TRT_ENGINE_MANAGED_DOTNET: return "Managed (.NET / Mono Host)";
     case TRT_ENGINE_UNIVERSAL: return "Universal (One Engine For Everything)";
+    case TRT_ENGINE_ADOBE_AIR: return "Adobe AIR / Flash Captive Runtime";
     default: return "Unknown Engine";
 }
 
@@ -959,6 +965,14 @@ static bool select_guest_executable(const std::string& base_dir,
     if (stem_low == g_low) cand.score += 300;
     if (stem_low == g_low + "-win64-shipping") cand.score += 350;
     if (stem_low.find(g_low) != std::string::npos) cand.score += 150;
+    if (stem_low == "gmod" && (cand.rel_path.find("bin/win64") != std::string::npos ||
+                               cand.rel_path.find("bin\\win64") != std::string::npos)) {
+      cand.score += 200;
+    }
+    if (stem_low == "factorio" && (cand.rel_path.find("bin/x64") != std::string::npos ||
+                                   cand.rel_path.find("bin\\x64") != std::string::npos)) {
+      cand.score += 200;
+    }
 
     // Prefer root or 1-level deep binaries
     if (cand.depth == 0) cand.score += 80;
@@ -1112,6 +1126,22 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
     return false;
   };
 
+  // 3b. Read executable name, stem, and Steam identity early so title profiles
+  // can guide classification, graphics backends, and command line synthesis.
+  const size_t exe_sl2 = chosen.rel_path.find_last_of("/\\");
+  std::string exe_fn = (exe_sl2 == std::string::npos)
+                           ? chosen.rel_path
+                           : chosen.rel_path.substr(exe_sl2 + 1);
+  std::string stem = exe_fn;
+  if (ends_with_ci(stem, ".exe")) stem = stem.substr(0, stem.size() - 4);
+  const std::string stem_lower = lower_str(stem);
+
+  const bool has_steam_api = mod_is("steam_api64.dll") || mod_is("steam_api.dll") ||
+                             file_suffix("steam_api64.dll") || file_suffix("steam_api.dll");
+  out_profile->has_steam = has_steam_api;
+  out_profile->steam_appid = trt_steam_read_appid(base_dir.c_str());
+  const uint32_t aid = out_profile->steam_appid;
+
   // 4. Engine classification - imports first, disk contents second.
   const bool is_managed = out_profile->is_managed;
   // Universal mode: no engine evidence + no is_managed -> TRT_ENGINE_UNIVERSAL.
@@ -1144,11 +1174,27 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
   const bool is_fna = imp_fna || imp_monogame || imp_xna || disk_fna ||
                       (have_sig && sig.xna);
 
-  // Unreal: monolithic shipping exe, .pak containers, or explicit UE modules.
+  // Other engines also use .pak archives. Look for Unreal's asset layout.
+  const bool unreal_pak_layout = std::any_of(all_files.begin(), all_files.end(),
+      [](const std::string& file) {
+        if (file.size() < 4 || lower_str(file.substr(file.size() - 4)) != ".pak")
+          return false;
+        std::string relative = "/" + lower_str(file);
+        std::replace(relative.begin(), relative.end(), '\\', '/');
+        return relative.find("/content/paks/") != std::string::npos;
+      });
+  const bool is_adobe_air =
+      mod_is("adobe air.dll") || mod_is("flash.ocx") ||
+      file_suffix("adobe air.dll") || file_suffix("adobe air") ||
+      aid == 668210 || aid == 322110 ||
+      stem_lower == "sfpa" || stem_lower == "20xx" ||
+      (have_sig && sig.adobe_air);
+
   const bool is_unreal =
       mod_prefix("ue4game") || mod_prefix("ue5game") || mod_prefix("unrealengine") ||
       file_suffix("-win64-shipping.exe") || file_suffix("-win32-shipping.exe") ||
-      file_suffix(".pak") || file_suffix(".utoc") || file_suffix(".ucas") ||
+      unreal_pak_layout || file_suffix(".utoc") || file_suffix(".ucas") ||
+      aid == 3949040 ||
       (have_sig && sig.unreal);
   // Godot: .pck container, a godot runtime module, or the engine's own strings.
   const bool is_godot = mod_prefix("godot") || file_suffix(".pck") ||
@@ -1159,13 +1205,20 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
   // Source: VPK containers, the tier0/vstdlib pair, or the engine's banner.
   const bool is_source = mod_is("tier0.dll") || mod_is("vstdlib.dll") ||
                          file_suffix(".vpk") || file_suffix("engine.dll") ||
+                         aid == 70 || aid == 220 || aid == 400 || aid == 4000 ||
+                         stem_lower == "hl" || stem_lower == "hl2" || stem_lower == "gmod" ||
                          (have_sig && sig.source);
 
   const bool is_cry = mod_prefix("crysystem") || mod_prefix("cryrender") ||
                       file_suffix("crysystem.dll") || (have_sig && sig.cryengine);
   const bool is_re = (have_sig && sig.re_engine) || file_suffix("re_chunk_000.pak");
   const bool is_id = (have_sig && sig.idtech);
-  const bool is_decima = (have_sig && sig.decima);
+  const bool is_decima = (have_sig && sig.decima) || aid == 2215430 || stem_lower == "ghostoftsushima";
+  const bool is_console_port =
+      aid == 2215430 || aid == 1817070 ||
+      stem_lower == "ghostoftsushima" || stem_lower == "spider-man" ||
+      file_suffix("pspcsdk.dll") || file_suffix("pspc_sdk.dll") ||
+      mod_is("pspcsdk.dll");
   const bool is_defold = (have_sig && sig.defold) || file_suffix("game.projectc");
   const bool is_cocos = (have_sig && sig.cocos) || mod_prefix("cocos2d") || file_suffix("cocos2d.dll");
   const bool is_love = (have_sig && sig.love2d) || file_suffix("game.love");
@@ -1190,7 +1243,9 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
     out_profile->engine_type = TRT_ENGINE_GAMEMAKER;
   } else if (is_source) {
     out_profile->engine_type = TRT_ENGINE_SOURCE;
-  } else if (is_cry || is_re || is_id || is_decima || is_defold || is_cocos || is_love) {
+  } else if (is_adobe_air) {
+    out_profile->engine_type = TRT_ENGINE_ADOBE_AIR;
+  } else if (is_cry || is_re || is_id || is_decima || is_console_port || is_defold || is_cocos || is_love) {
     out_profile->engine_type = TRT_ENGINE_CUSTOM_NATIVE;
   } else if (is_managed) {
     // Managed with no engine evidence — already covered above, but keep a
@@ -1243,6 +1298,15 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
     else if (imp_vk) out_profile->preferred_gfx = TRT_GFX_VULKAN;
     else if (imp_d9) out_profile->preferred_gfx = TRT_GFX_D3D9;
     else if (imp_gl) out_profile->preferred_gfx = TRT_GFX_OPENGL;
+  } else if (out_profile->engine_type == TRT_ENGINE_SOURCE) {
+    out_profile->preferred_gfx = TRT_GFX_D3D9;
+  } else if (aid == 4121170 || lower_str(game_name).find("scratch creek") != std::string::npos) {
+    out_profile->preferred_gfx = TRT_GFX_D3D12;
+  } else if (aid == 2215430 || aid == 1817070 ||
+             stem_lower == "ghostoftsushima" || stem_lower == "spider-man") {
+    out_profile->preferred_gfx = TRT_GFX_D3D12;
+  } else if (out_profile->engine_type == TRT_ENGINE_ADOBE_AIR) {
+    out_profile->preferred_gfx = imp_d9 ? TRT_GFX_D3D9 : TRT_GFX_D3D11;
   } else if (out_profile->engine_type == TRT_ENGINE_GODOT && imp_vk) {
     out_profile->preferred_gfx = TRT_GFX_VULKAN;
   } else if (prefer_d3d11 && imp_d11) {
@@ -1273,7 +1337,10 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
   const bool imp_xaudio = mod_prefix("xaudio2") || mod_is("xaudio2.dll");
   const bool imp_openal = mod_is("openal32.dll");
 
-  if (imp_fmod) out_profile->preferred_audio = TRT_AUDIO_FMOD;
+  if (out_profile->engine_type == TRT_ENGINE_SOURCE ||
+      out_profile->engine_type == TRT_ENGINE_ADOBE_AIR) {
+    out_profile->preferred_audio = TRT_AUDIO_WASAPI;
+  } else if (imp_fmod) out_profile->preferred_audio = TRT_AUDIO_FMOD;
   else if (imp_wwise) out_profile->preferred_audio = TRT_AUDIO_WWISE;
   else if (imp_xaudio) out_profile->preferred_audio = TRT_AUDIO_XAUDIO2;
   else if (imp_openal) out_profile->preferred_audio = TRT_AUDIO_OPENAL;
@@ -1297,9 +1364,12 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
   switch (out_profile->engine_type) {
     case TRT_ENGINE_UNITY_IL2CPP:
     case TRT_ENGINE_UNITY_MONO:
-      if (!out_profile->graphics_from_delay_imports &&
-          out_profile->preferred_gfx == TRT_GFX_D3D11)
-        out_profile->cmdline_args.push_back("-force-d3d11");
+      if (!out_profile->graphics_from_delay_imports) {
+        if (out_profile->preferred_gfx == TRT_GFX_D3D12)
+          out_profile->cmdline_args.push_back("-force-d3d12");
+        else if (out_profile->preferred_gfx == TRT_GFX_D3D11)
+          out_profile->cmdline_args.push_back("-force-d3d11");
+      }
       out_profile->cmdline_args.push_back("-screen-width");
       out_profile->cmdline_args.push_back(sw);
       out_profile->cmdline_args.push_back("-screen-height");
@@ -1323,15 +1393,67 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
         out_profile->cmdline_args.push_back("-dx11");
       }
       break;
+    case TRT_ENGINE_SOURCE: {
+      out_profile->default_input_mode = "pad2kbm";
+      if (aid == 70 || stem_lower == "hl") {
+        out_profile->cmdline_args.push_back("-game");
+        out_profile->cmdline_args.push_back("valve");
+        out_profile->cmdline_args.push_back("-soft");
+        out_profile->cmdline_args.push_back("-condebug");
+        out_profile->cmdline_args.push_back("-novid");
+        out_profile->cmdline_args.push_back("-w");
+        out_profile->cmdline_args.push_back(sw);
+        out_profile->cmdline_args.push_back("-h");
+        out_profile->cmdline_args.push_back(sh);
+      } else if (aid == 220 || (stem_lower == "hl2" && dir_exists(path_join(base_dir, "hl2")))) {
+        out_profile->cmdline_args.push_back("-game");
+        out_profile->cmdline_args.push_back("hl2");
+        out_profile->cmdline_args.push_back("-condebug");
+        out_profile->cmdline_args.push_back("-novid");
+      } else if (aid == 400 || (stem_lower == "hl2" && dir_exists(path_join(base_dir, "portal")))) {
+        out_profile->cmdline_args.push_back("-game");
+        out_profile->cmdline_args.push_back("portal");
+        out_profile->cmdline_args.push_back("-condebug");
+        out_profile->cmdline_args.push_back("-novid");
+      } else if (aid == 4000 || stem_lower == "gmod") {
+        out_profile->cmdline_args.push_back("-condebug");
+        out_profile->cmdline_args.push_back("--single-process");
+        out_profile->cmdline_args.push_back("--no-sandbox");
+      } else {
+        static const char* const kSourceMods[] = {
+            "cstrike", "tf", "left4dead", "left4dead2", "portal2", "dod", "dods", "bms", "hl1"
+        };
+        std::string found_mod;
+        for (const char* m : kSourceMods) {
+          if (dir_exists(path_join(base_dir, m))) {
+            found_mod = m;
+            break;
+          }
+        }
+        if (!found_mod.empty()) {
+          out_profile->cmdline_args.push_back("-game");
+          out_profile->cmdline_args.push_back(found_mod);
+        }
+        out_profile->cmdline_args.push_back("-condebug");
+        out_profile->cmdline_args.push_back("-novid");
+      }
+      break;
+    }
+    case TRT_ENGINE_ADOBE_AIR:
+      out_profile->default_input_mode = "controller";
+      break;
+    case TRT_ENGINE_CUSTOM_NATIVE:
+    case TRT_ENGINE_UNIVERSAL: {
+      if (is_console_port) {
+        out_profile->cmdline_args.push_back("-nolauncher");
+      }
+      break;
+    }
     default:
       break;
-
-  // 8. Steam: a real steam_api import (or the DLL on disk) needs steam_appid.txt.
   }
-  const bool has_steam_api = mod_is("steam_api64.dll") || mod_is("steam_api.dll") ||
-                             file_suffix("steam_api64.dll") || file_suffix("steam_api.dll");
-  out_profile->has_steam = has_steam_api;
-  out_profile->steam_appid = trt_steam_read_appid(base_dir.c_str());
+
+  // 8. Configuration environment
   // TRT_SYNTH_DRY_RUN permits classification without writing a profile.
   const bool dry_run = getenv("TRT_SYNTH_DRY_RUN") != nullptr;
 
@@ -1340,12 +1462,6 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
   //     payload still classifies as Unity/UE and then dies in its own loader
   //     ("Failed to load mono"), so every missing piece is named now.
   {
-    const size_t exe_sl2 = chosen.rel_path.find_last_of("/\\");
-    std::string exe_fn = (exe_sl2 == std::string::npos)
-                             ? chosen.rel_path
-                             : chosen.rel_path.substr(exe_sl2 + 1);
-    std::string stem = exe_fn;
-    if (ends_with_ci(stem, ".exe")) stem = stem.substr(0, stem.size() - 4);
     const size_t parent_end = chosen.full_path.find_last_of("/\\");
     const std::string exe_dir = parent_end == std::string::npos
                                     ? base_dir : chosen.full_path.substr(0, parent_end);
@@ -1400,6 +1516,11 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
       if (!file_suffix(".xnb") && find_dir(list_child_dirs(base_dir), "Content").empty()) {
         add_missing("Content/ (*.xnb assets)");
       }
+    } else if (out_profile->engine_type == TRT_ENGINE_ADOBE_AIR) {
+      if (!file_suffix(".swf") && !file_suffix("adobe air.dll") &&
+          !file_suffix("adobe air") && find_dir(list_child_dirs(base_dir), "Adobe AIR").empty()) {
+        add_missing("Adobe AIR captive runtime or .swf application assets");
+      }
     } else if (out_profile->engine_type == TRT_ENGINE_GODOT &&
                !file_suffix(".pck")) {
       trt_core_log("synthesizer: godot payload assumed embedded in the exe "
@@ -1449,6 +1570,20 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
   }
   if (has_steam_api) add_shim("steam_api64.dll", "bridge_steam");
   if (is_managed) add_shim("mscoree.dll", "mono_host");
+  if (out_profile->engine_type == TRT_ENGINE_SOURCE ||
+      out_profile->engine_type == TRT_ENGINE_ADOBE_AIR) {
+    add_shim("dsound.dll", "bridge_dsound");
+  }
+  if (out_profile->engine_type == TRT_ENGINE_ADOBE_AIR) {
+    add_shim("winmm.dll", "bridge_winmm");
+  }
+  if (mod_is("tbs.dll") ||
+      aid == 2215430 || aid == 1817070 ||
+      stem_lower == "ghostoftsushima" || stem_lower == "spider-man" ||
+      file_suffix("pspcsdk.dll") || file_suffix("pspc_sdk.dll") ||
+      mod_is("pspcsdk.dll")) {
+    add_shim("tbs.dll", "bridge_sys_extras");
+  }
 
   // 10. Persist .tiramisu/profile.json (valid JSON: every string escaped) and
   //     .tiramisu/shims.txt. The preflight rewrites the same file with its
@@ -1641,6 +1776,27 @@ extern "C" int trt_engine_write_user_settings(const trt_engine_profile* prof,
     }
     if (out_path && out_path_cap) snprintf(out_path, out_path_cap, "%s", file.c_str());
     ++wrote;
+
+    // Ensure XInput.ForceControllerStateUpdate=1 is set in Engine.ini so
+    // Unreal polls gamepads continuously without requiring a WM_DEVICECHANGE
+    // notification broadcast (which the sandbox container does not dispatch).
+    const std::string engine_ini = path_join(dir, "Engine.ini");
+    bool has_xinput_force = false;
+    if (FILE* fe_read = fopen(engine_ini.c_str(), "rb")) {
+      char ebuf[2048];
+      size_t er = fread(ebuf, 1, sizeof(ebuf) - 1, fe_read);
+      fclose(fe_read);
+      ebuf[er] = '\0';
+      if (strstr(ebuf, "ForceControllerStateUpdate") != nullptr) {
+        has_xinput_force = true;
+      }
+    }
+    if (!has_xinput_force) {
+      if (FILE* fe_app = fopen(engine_ini.c_str(), "a+")) {
+        fprintf(fe_app, "\n[SystemSettings]\nXInput.ForceControllerStateUpdate=1\n");
+        fclose(fe_app);
+      }
+    }
   }
   if (wrote) {
     char line[600];

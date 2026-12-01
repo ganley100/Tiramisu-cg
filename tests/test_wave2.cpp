@@ -1525,9 +1525,9 @@ void test_wave2g_proton_compat() {
   if (nt_qdir) {
     struct { u64 status; u64 info; } iosb{99, 99};
     u8 buf[32]{};
-    CHECK(nt_qdir((void*)1, nullptr, nullptr, nullptr, &iosb, buf, sizeof(buf), 3, 0, nullptr, 0) == 0x80000006u &&
-              iosb.status == 0x80000006ULL && iosb.info == 0ULL,
-          "NtQueryDirectoryFile sets STATUS_NO_MORE_FILES cleanly");
+    CHECK(nt_qdir((void*)1, nullptr, nullptr, nullptr, &iosb, buf, sizeof(buf), 3, 0, nullptr, 0) == 0xC0000004u &&
+              iosb.status == 0xC0000004ULL && iosb.info == 0ULL,
+          "NtQueryDirectoryFile rejects an undersized fixed header");
   }
 
   auto qfp_a = (int (TRT_STDCALL*)(void*, u32, char*, u32*))

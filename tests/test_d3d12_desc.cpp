@@ -613,6 +613,13 @@ int main() {
   CHECK(hr == 0 && pso != nullptr,
         "CreateGraphicsPipelineState (legacy 656B desc) -> S_OK");
 
+  void* pso_dup = nullptr;
+  hr = ((psogfx_fn)dvt[10])(dev, &gpsd, nullptr, &pso_dup);
+  CHECK(hr == 0 && pso_dup == pso,
+        "CreateGraphicsPipelineState deduplicates identical desc");
+  using release_fn = u32(TRT_GUEST_ABI*)(void*);
+  if (pso_dup) ((release_fn)vtbl_of(pso_dup)[2])(pso_dup);
+
   gpsd_pod gpsd_bad = gpsd;
   gpsd_bad.vs.p = nullptr;
   gpsd_bad.vs.len = 0;  // unpaired/missing VS

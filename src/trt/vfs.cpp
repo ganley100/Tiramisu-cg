@@ -144,6 +144,20 @@ int g_image_count = 0;
 char g_iso_cache_root[512] = "";
 std::mutex g_iso_materialize_mu;
 
+// Mod overlays & redirects:
+// - is_redirect == 0: loose-file shadow overlay (files in overlay override base game files on z:)
+// - is_redirect == 1: subtree redirect (e.g. z:\Mods -> host_target)
+struct vfs_overlay {
+  char guest_prefix[256];
+  char host_target[512];
+  int is_redirect;
+  int enabled;
+};
+constexpr int MAX_MOD_OVERLAYS = 16;
+vfs_overlay g_mod_overlays[MAX_MOD_OVERLAYS];
+int g_mod_overlay_count = 0;
+char g_mod_profile[128] = "";
+
 // guest current-working-directory drive and full normalized directory
 char g_cwd_drive[8] = "z:";
 char g_cwd_guest[512] = "";
@@ -598,6 +612,96 @@ static void join_norm(char* out, size_t cap, const char* base, const char* sub,
     if (*q == '\\') *q = '/';
 }
 
+static bool is_mod_tombstoned_locked(const char* rel_lower) {
+  if (!rel_lower || !rel_lower[0]) return false;
+  for (int i = 0; i < g_mod_overlay_count; ++i) {
+    if (!g_mod_overlays[i].enabled || g_mod_overlays[i].is_redirect) continue;
+    char test_path[1024];
+    snprintf(test_path, sizeof(test_path), "%s/%s.shim-removed",
+             g_mod_overlays[i].host_target, rel_lower);
+    for (char* q = test_path; *q; ++q) if (*q == '\\') *q = '/';
+    int is_dir = 0;
+    if (trt_vfs_stat(test_path, &is_dir, nullptr) == 0) return true;
+
+    char anc[1024];
+    snprintf(anc, sizeof(anc), "%s", rel_lower);
+    for (;;) {
+      char* slash = strrchr(anc, '/');
+      if (!slash) break;
+      *slash = 0;
+      if (!anc[0]) break;
+      snprintf(test_path, sizeof(test_path), "%s/%s.shim-removed",
+               g_mod_overlays[i].host_target, anc);
+      for (char* q = test_path; *q; ++q) if (*q == '\\') *q = '/';
+      if (trt_vfs_stat(test_path, &is_dir, nullptr) == 0) return true;
+    }
+  }
+  return false;
+}
+
+#if defined(_WIN32)
+static const char* k_system_fonts_root = "C:/Windows/Fonts";
+#else
+static const char* k_system_fonts_root = "/usr/share/fonts";
+#endif
+
+static bool find_system_font(const char* name, char* host_out, size_t host_cap) {
+  if (!name || !name[0]) {
+    snprintf(host_out, host_cap, "%s", k_system_fonts_root);
+    return true;
+  }
+  char candidate[1024];
+  join_norm(candidate, sizeof(candidate), k_system_fonts_root, "", name);
+  int is_dir = 0;
+  if (trt_vfs_stat(candidate, &is_dir, nullptr) == 0 && !is_dir) {
+    snprintf(host_out, host_cap, "%s", candidate);
+    return true;
+  }
+#if !defined(_WIN32)
+  static const char* const k_font_subdirs[] = {
+    "truetype", "truetype/dejavu", "truetype/liberation", "truetype/msttcorefonts",
+    "truetype/ubuntu", "truetype/noto", "truetype/freefont", "opentype", "TTF", "OTF"
+  };
+  for (const char* sub : k_font_subdirs) {
+    char sub_path[1024];
+    snprintf(sub_path, sizeof(sub_path), "%s/%s/%s", k_system_fonts_root, sub, name);
+    if (trt_vfs_stat(sub_path, &is_dir, nullptr) == 0 && !is_dir) {
+      snprintf(host_out, host_cap, "%s", sub_path);
+      return true;
+    }
+  }
+  DIR* d = opendir("/usr/share/fonts/truetype");
+  if (d) {
+    dirent* e;
+    while ((e = readdir(d)) != nullptr) {
+      if (e->d_type == DT_DIR && e->d_name[0] != '.') {
+        char fam_dir[1024];
+        snprintf(fam_dir, sizeof(fam_dir), "/usr/share/fonts/truetype/%s", e->d_name);
+        DIR* sd = opendir(fam_dir);
+        if (sd) {
+          dirent* se;
+          while ((se = readdir(sd)) != nullptr) {
+            if (strcasecmp(se->d_name, name) == 0) {
+              snprintf(host_out, host_cap, "%s/%s", fam_dir, se->d_name);
+              closedir(sd);
+              closedir(d);
+              return true;
+            }
+          }
+          closedir(sd);
+        }
+      } else if (strcasecmp(e->d_name, name) == 0) {
+        snprintf(host_out, host_cap, "/usr/share/fonts/truetype/%s", e->d_name);
+        closedir(d);
+        return true;
+      }
+    }
+    closedir(d);
+  }
+#endif
+  return false;
+}
+
 // ---- disc images -----------------------------------------------------------
 // A mounted image is a read-only drive. Guest paths under it are served from
 // the image: stat/enumerate answer from the ISO records (real sizes, real
@@ -785,6 +889,47 @@ int trt_vfs_resolve_utf16_rw(const u16* guest_path, int for_write, char* out,
     vfs_unlock();
     return -1;
   }
+
+  // 1. Check Subtree Redirects (e.g. z:\Mods -> /path/to/mods/shimloader/mod)
+  char guest_norm[1024];
+  snprintf(guest_norm, sizeof(guest_norm), "%s/%s", drv, rest);
+  for (char* q = guest_norm; *q; ++q) *q = lower_of(*q);
+  size_t gn_len = strlen(guest_norm);
+  while (gn_len > 2 && guest_norm[gn_len - 1] == '/') guest_norm[--gn_len] = 0;
+
+  int best_match_idx = -1;
+  size_t best_match_len = 0;
+  for (int i = 0; i < g_mod_overlay_count; ++i) {
+    if (!g_mod_overlays[i].enabled || !g_mod_overlays[i].is_redirect) continue;
+    const char* pfx = g_mod_overlays[i].guest_prefix;
+    size_t plen = strlen(pfx);
+    if ((strcmp(guest_norm, pfx) == 0 ||
+         (strncmp(guest_norm, pfx, plen) == 0 && (guest_norm[plen] == '/' || guest_norm[plen] == '\0'))) &&
+        plen > best_match_len) {
+      best_match_idx = i;
+      best_match_len = plen;
+    }
+  }
+
+  if (best_match_idx >= 0) {
+    const vfs_overlay& ov = g_mod_overlays[best_match_idx];
+    const char* sub = "";
+    if (gn_len > best_match_len) {
+      const char* pfx_rel = strchr(ov.guest_prefix, '/');
+      size_t skip_chars = pfx_rel ? strlen(pfx_rel + 1) : 0;
+      if (strlen(rest) > skip_chars) {
+        sub = rest + skip_chars;
+        while (*sub == '/' || *sub == '\\') ++sub;
+      }
+    }
+    join_norm(out, out_cap, ov.host_target, "", sub);
+    vfs_unlock();
+    if (!for_write) {
+      trt_vfs_resolve_case_insensitive(out, out_cap);
+    }
+    return 0;
+  }
+
   // A mounted disc image answers every path itself: materialize (extract once)
   // and hand the host cache path to the caller. Writes are refused upstream.
   if (image_find_locked(drv) != nullptr) {
@@ -797,35 +942,96 @@ int trt_vfs_resolve_utf16_rw(const u16* guest_path, int for_write, char* out,
     vfs_unlock();
     return -1;
   }
-  if (strcmp(drv, "z:") == 0) {
+  if (strcmp(drv, "c:") == 0) {
+    char rel_lower[1024];
+    to_lower_rel(rest, rel_lower, sizeof(rel_lower));
+    const bool is_fonts = (strncmp(rel_lower, "windows/fonts", 13) == 0 &&
+                           (rel_lower[13] == '/' || rel_lower[13] == '\0')) ||
+                          strcmp(rel_lower, "windows/fonts") == 0;
+    join_norm(out, out_cap, m->target, "", rest);
+    if (for_write) {
+      vfs_unlock();
+      return 0;
+    }
+    int dir_check = 0;
+    if (trt_vfs_stat(out, &dir_check, nullptr) == 0) {
+      vfs_unlock();
+      trt_vfs_resolve_case_insensitive(out, out_cap);
+      return 0;
+    }
+    if (is_fonts) {
+      const char* font_sub = "";
+      if (strlen(rest) > 13 && rest[13] == '/') font_sub = rest + 14;
+      char font_host[1024];
+      if (find_system_font(font_sub, font_host, sizeof(font_host))) {
+        vfs_unlock();
+        snprintf(out, out_cap, "%s", font_host);
+        return 0;
+      }
+    }
+    vfs_unlock();
+    trt_vfs_resolve_case_insensitive(out, out_cap);
+    return 0;
+  }
+  if (strcmp(drv, "z:") == 0 || strcmp(drv, "d:") == 0) {
     const vfs_mount* cm = find_mount("c:");
     if (cm) {
       ensure_whiteouts_loaded_locked(cm->target);
-      char ov[1024], zpath[1024], rel_lower[1024];
+      char ov[1024], base_path[1024], rel_lower[1024];
       to_lower_rel(rest, rel_lower, sizeof(rel_lower));
-      join_norm(ov, sizeof(ov), cm->target, "/_z_write", rest);
+      const char* sub = (strcmp(drv, "d:") == 0) ? "/_d_write" : "/_z_write";
+      join_norm(ov, sizeof(ov), cm->target, sub, rest);
       if (for_write) {
         vfs_unlock();
         snprintf(out, out_cap, "%s", ov);
         return 0;
       }
-      join_norm(zpath, sizeof(zpath), m->target, "", rest);
+
+      // Check tombstone (.shim-removed)
+      const bool tombstoned = is_mod_tombstoned_locked(rel_lower);
       int ov_dir = 0;
       const bool ov_exists = (trt_vfs_stat(ov, &ov_dir, nullptr) == 0);
-      const bool whited_out = is_rel_whited_out_locked(rel_lower, ov_exists);
-      vfs_unlock();
-      if (whited_out) {
-        // Point at absent ov path (or cleaned ov) so stat/open returns ENOENT
+      const bool whited_out = (strcmp(drv, "z:") == 0) ? is_rel_whited_out_locked(rel_lower, ov_exists) : false;
+
+      if (tombstoned && !ov_exists) {
+        vfs_unlock();
         snprintf(out, out_cap, "%s", ov);
         return 0;
       }
+      if (whited_out) {
+        // Point at absent ov path (or cleaned ov) so stat/open returns ENOENT
+        vfs_unlock();
+        snprintf(out, out_cap, "%s", ov);
+        return 0;
+      }
+      join_norm(base_path, sizeof(base_path), m->target, "", rest);
       if (ov_exists) {
-        if (!ov_dir || (*rest != '\0' && trt_vfs_stat(zpath, nullptr, nullptr) != 0)) {
+        if (!ov_dir || (*rest != '\0' && trt_vfs_stat(base_path, nullptr, nullptr) != 0)) {
+          vfs_unlock();
           snprintf(out, out_cap, "%s", ov);
           return 0;
         }
       }
-      snprintf(out, out_cap, "%s", zpath);
+
+      // Check loose-file mod overlays (newest mount wins)
+      for (int i = g_mod_overlay_count - 1; i >= 0; --i) {
+        if (!g_mod_overlays[i].enabled || g_mod_overlays[i].is_redirect) continue;
+        if (strcmp(g_mod_overlays[i].guest_prefix, "z:") != 0 &&
+            strcmp(g_mod_overlays[i].guest_prefix, drv) != 0)
+          continue;
+        char mod_cand[1024];
+        join_norm(mod_cand, sizeof(mod_cand), g_mod_overlays[i].host_target, "", rest);
+        int mod_dir = 0;
+        if (trt_vfs_stat(mod_cand, &mod_dir, nullptr) == 0) {
+          vfs_unlock();
+          snprintf(out, out_cap, "%s", mod_cand);
+          trt_vfs_resolve_case_insensitive(out, out_cap);
+          return 0;
+        }
+      }
+
+      vfs_unlock();
+      snprintf(out, out_cap, "%s", base_path);
       trt_vfs_resolve_case_insensitive(out, out_cap);
       return 0;
     }
@@ -988,6 +1194,22 @@ int trt_vfs_resolve_z_pair_utf16(const u16* guest_path, char* ov_out,
     vfs_unlock();
     return -1;
   }
+  // Subtree redirects are not z-overlay pairs
+  char guest_norm[1024];
+  snprintf(guest_norm, sizeof(guest_norm), "%s/%s", drv, rest);
+  for (char* q = guest_norm; *q; ++q) *q = lower_of(*q);
+  size_t gn_len = strlen(guest_norm);
+  while (gn_len > 2 && guest_norm[gn_len - 1] == '/') guest_norm[--gn_len] = 0;
+  for (int i = 0; i < g_mod_overlay_count; ++i) {
+    if (!g_mod_overlays[i].enabled || !g_mod_overlays[i].is_redirect) continue;
+    const char* pfx = g_mod_overlays[i].guest_prefix;
+    size_t plen = strlen(pfx);
+    if (strcmp(guest_norm, pfx) == 0 ||
+        (strncmp(guest_norm, pfx, plen) == 0 && (guest_norm[plen] == '/' || guest_norm[plen] == '\0'))) {
+      vfs_unlock();
+      return -1;
+    }
+  }
   const vfs_mount* zm = find_mount("z:");
   const vfs_mount* cm = find_mount("c:");
   if (!zm) {
@@ -1011,6 +1233,10 @@ int trt_vfs_is_z_deleted_rel(const char* z_rel, int is_child) {
   to_lower_rel(z_rel, rel, sizeof(rel));
   if (!rel[0]) return 0;
   vfs_lock();
+  if (is_mod_tombstoned_locked(rel)) {
+    vfs_unlock();
+    return 1;
+  }
   const vfs_mount* cm = find_mount("c:");
   if (cm) ensure_whiteouts_loaded_locked(cm->target);
   bool del = vec_has(&g_z_deleted, rel);
@@ -1255,6 +1481,124 @@ int trt_vfs_remove_dir_utf16(const u16* guest_path, u32* win_err_out) {
 // Returns 0 on hit, -1 no mount.
 int trt_vfs_resolve_utf16(const u16* guest_path, char* out, size_t out_cap) {
   return trt_vfs_resolve_utf16_rw(guest_path, 0, out, out_cap);
+}
+
+int trt_vfs_mount_mod_overlay(const char* guest_prefix, const char* host_overlay_dir, int is_redirect) {
+  if (!guest_prefix || !host_overlay_dir || !*host_overlay_dir) return -1;
+  char norm_prefix[256] = {};
+  size_t pi = 0;
+  for (; guest_prefix[pi] && pi + 1 < sizeof(norm_prefix); ++pi) {
+    char c = guest_prefix[pi];
+    norm_prefix[pi] = (c == '\\') ? '/' : lower_of(c);
+  }
+  while (pi > 0 && norm_prefix[pi - 1] == '/' && norm_prefix[pi - 2] != ':')
+    norm_prefix[--pi] = 0;
+  norm_prefix[pi] = 0;
+
+  vfs_lock();
+  int slot = -1;
+  for (int i = 0; i < g_mod_overlay_count; ++i) {
+    if (strcmp(g_mod_overlays[i].guest_prefix, norm_prefix) == 0 &&
+        g_mod_overlays[i].is_redirect == is_redirect) {
+      slot = i;
+      break;
+    }
+  }
+  if (slot < 0) {
+    if (g_mod_overlay_count >= MAX_MOD_OVERLAYS) {
+      vfs_unlock();
+      return -1;
+    }
+    slot = g_mod_overlay_count++;
+  }
+  vfs_overlay& ov = g_mod_overlays[slot];
+  memset(&ov, 0, sizeof(ov));
+  snprintf(ov.guest_prefix, sizeof(ov.guest_prefix), "%s", norm_prefix);
+  snprintf(ov.host_target, sizeof(ov.host_target), "%s", host_overlay_dir);
+  for (char* q = ov.host_target; *q; ++q) if (*q == '\\') *q = '/';
+  size_t hlen = strlen(ov.host_target);
+  while (hlen > 1 && ov.host_target[hlen - 1] == '/')
+    ov.host_target[--hlen] = 0;
+  ov.is_redirect = is_redirect;
+  ov.enabled = 1;
+  vfs_unlock();
+  return 0;
+}
+
+void trt_vfs_unmount_mod_overlay(const char* guest_prefix) {
+  if (!guest_prefix) return;
+  char norm_prefix[256] = {};
+  size_t pi = 0;
+  for (; guest_prefix[pi] && pi + 1 < sizeof(norm_prefix); ++pi) {
+    char c = guest_prefix[pi];
+    norm_prefix[pi] = (c == '\\') ? '/' : lower_of(c);
+  }
+  while (pi > 0 && norm_prefix[pi - 1] == '/' && norm_prefix[pi - 2] != ':')
+    norm_prefix[--pi] = 0;
+  norm_prefix[pi] = 0;
+
+  vfs_lock();
+  for (int i = 0; i < g_mod_overlay_count; ++i) {
+    if (strcmp(g_mod_overlays[i].guest_prefix, norm_prefix) == 0) {
+      for (int j = i; j + 1 < g_mod_overlay_count; ++j)
+        g_mod_overlays[j] = g_mod_overlays[j + 1];
+      --g_mod_overlay_count;
+      --i;
+    }
+  }
+  vfs_unlock();
+}
+
+void trt_vfs_clear_mod_overlays(void) {
+  vfs_lock();
+  g_mod_overlay_count = 0;
+  g_mod_profile[0] = 0;
+  vfs_unlock();
+}
+
+void trt_vfs_set_mod_profile(const char* profile_name) {
+  vfs_lock();
+  if (profile_name) snprintf(g_mod_profile, sizeof(g_mod_profile), "%s", profile_name);
+  else g_mod_profile[0] = 0;
+  vfs_unlock();
+}
+
+const char* trt_vfs_get_mod_profile(void) {
+  return g_mod_profile;
+}
+
+int trt_vfs_mod_overlay_count(void) {
+  vfs_lock();
+  int count = g_mod_overlay_count;
+  vfs_unlock();
+  return count;
+}
+
+int trt_vfs_get_mod_overlay(int index, char* prefix_out, size_t prefix_cap,
+                            char* host_out, size_t host_cap, int* is_redirect_out) {
+  vfs_lock();
+  if (index < 0 || index >= g_mod_overlay_count) {
+    vfs_unlock();
+    return -1;
+  }
+  if (prefix_out && prefix_cap)
+    snprintf(prefix_out, prefix_cap, "%s", g_mod_overlays[index].guest_prefix);
+  if (host_out && host_cap)
+    snprintf(host_out, host_cap, "%s", g_mod_overlays[index].host_target);
+  if (is_redirect_out)
+    *is_redirect_out = g_mod_overlays[index].is_redirect;
+  vfs_unlock();
+  return 0;
+}
+
+int trt_vfs_is_mod_tombstoned(const char* z_rel) {
+  if (!z_rel || !z_rel[0]) return 0;
+  char rel_lower[1024];
+  to_lower_rel(z_rel, rel_lower, sizeof(rel_lower));
+  vfs_lock();
+  bool t = is_mod_tombstoned_locked(rel_lower);
+  vfs_unlock();
+  return t ? 1 : 0;
 }
 
 } // extern "C"

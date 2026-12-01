@@ -138,7 +138,7 @@ int main() {
 
   // ---- MS ADPCM ----------------------------------------------------------
   // Mono 8-byte block: predictor 0, delta 16, s1=1000, s2=900, nibbles 7 then 8.
-  //   sample0 = 1000, sample1 = 900
+  //   sample0 = 900, sample1 = 1000
   //   nibble 7: 1000 + 7*16  = 1112  (delta 16 -> 38)
   //   nibble 8: 1112 - 8*38  = 808
   {
@@ -155,9 +155,25 @@ int main() {
                                    &used_in, &used_out);
     CHECK(rc == 0 && used_out == 8, "MS ADPCM decodes a whole block");
     const i16* s = (const i16*)out;
-    CHECK(s[0] == 1000 && s[1] == 900, "MS ADPCM seed samples are preserved");
+    CHECK(s[0] == 900 && s[1] == 1000, "MS ADPCM emits seed samples in playback order");
     CHECK(s[2] == 1112, "MS ADPCM positive nibble matches the adaptation math");
     CHECK(s[3] == 808, "MS ADPCM negative nibble matches the adaptation math");
+  }
+
+  {
+    wfx_buf src = make_wfx(TRT_ACM_TAG_MS_ADPCM, 2, 22050, 16, 4, 4);
+    wfx_buf dst = make_wfx(TRT_ACM_TAG_PCM, 2, 22050, 4, 16);
+    trt_acm_fmt sf, df;
+    trt_acm_parse(src.b, &sf);
+    trt_acm_parse(dst.b, &df);
+    const u8 block[] = {0,2, 16,0,16,0, 0xe8,3,0x0c,0xfe,
+                        0x84,3,0x3e,0xfe, 0x12,0x00};
+    const i16 expected[] = {900,-450, 1000,-500, 1016,32, 1016,0};
+    i16 out[8] = {};
+    u32 used = 0;
+    CHECK(trt_acm_convert(sf, df, block, sizeof(block), out, sizeof(out), nullptr, &used) == 0 &&
+              used == sizeof(out) && memcmp(out, expected, sizeof(out)) == 0,
+          "stereo MS ADPCM uses one predictor index per channel");
   }
 
   // ---- G.711 -------------------------------------------------------------

@@ -47,6 +47,11 @@ int TRT_STDCALL trt_WideCharToMultiByte(u32 cp, u32 flags, const u16* src,
 
 FILE* trt_file_os(void* h);
 const char* trt_file_vpath(void* h);
+int trt_file_copy_vpath(void* h, char* path, size_t capacity);
+u32 TRT_STDCALL trt_GetFileAttributesW(const u16* path);
+u32 trt_file_query_directory(void* handle, void* buffer, u32 length,
+                              u32 info_class, bool single, const u16* mask,
+                              u32 mask_length, bool restart, u32* written);
 int TRT_STDCALL trt_CloseHandle(void* h);
 int TRT_STDCALL trt_VerifyVersionInfoW(void* vi, u32 type_mask, u64 cond_mask);
 
@@ -138,9 +143,11 @@ struct io_status_block {
 
 u32 TRT_GUEST_ABI nt_NtQueryInformationFile(void* h, void* iosb_ptr,
                                             void* info, u32 len, u32 cls) {
+  extern int trt_file_is_regular_open(void* h);
   FILE* os = trt_file_os(h);
+  const bool is_open = os || trt_file_is_regular_open(h);
   io_status_block* iosb = (io_status_block*)iosb_ptr;
-  if (!os) {
+  if (!is_open) {
     if (iosb) { iosb->status = k_status_invalid_handle; iosb->info = 0; }
     return k_status_invalid_handle;
   }
@@ -150,10 +157,9 @@ u32 TRT_GUEST_ABI nt_NtQueryInformationFile(void* h, void* iosb_ptr,
   }
   if (cls == 5 /* FileStandardInformation */) {
     if (len < 24) return k_status_invalid_parameter;
-    const long pos = ftell(os);
-    fseek(os, 0, SEEK_END);
-    const i64 sz = (i64)ftell(os);
-    fseek(os, pos, SEEK_SET);
+    u64 u_sz = 0;
+    if (!trt_file_stat_size(h, &u_sz)) return k_status_invalid_handle;
+    const i64 sz = (i64)u_sz;
     struct file_std_info {
       i64 alloc_size;
       i64 eof;
@@ -441,64 +447,62 @@ u32 TRT_GUEST_ABI nt_NtCreateFile(void** file_handle, u32 desired_access,
   if (!us || !us->buffer || us->length < 2) {
     return k_status_invalid_parameter;
   }
-  // UNICODE_STRING Length is in BYTES and the buffer is not necessarily
-  // null-terminated: copy + terminate into a local narrow buffer.
-  const u32 chars = us->length / 2u;
-  char name[520];
-  if (chars >= sizeof(name)) {
-    iosb->status = k_status_object_name_invalid;
-    return k_status_object_name_invalid;
+  const auto fail = [&](u32 status) {
+    iosb->status = status;
+    return status;
+  };
+  if (us->length & 1u) return fail(k_status_object_name_invalid);
+  const u16* name = us->buffer;
+  u32 chars = us->length / 2u;
+  if (chars >= 4 && name[0] == '\\' && name[1] == '?' && name[2] == '?' && name[3] == '\\') {
+    name += 4;
+    chars -= 4;
   }
-  for (u32 i = 0; i < chars; ++i) name[i] = (char)(u8)us->buffer[i];
-  name[chars] = 0;
-  // NT-style prefix: \??\ (RtlDosPathNameToNtPathName form) -> strip it.
-  if (name[0] == '\\' && name[1] == '?' && name[2] == '?' && name[3] == '\\') {
-    u32 o = 0;
-    for (u32 i = 4; name[i]; ++i) name[o++] = name[i];
-    name[o] = 0;
-  }
-  // RootDirectory-relative open: prepend the directory handle's VFS path.
-  if (oa->root_directory && name[0] != '\\' &&
-      !(name[0] && name[1] == ':')) {
-    const char* base = trt_file_vpath(oa->root_directory);
-    if (!base) {
-      iosb->status = k_status_invalid_handle;
-      return k_status_invalid_handle;
-    }
-    char full[520];
-    snprintf(full, sizeof(full), "%s\\%s", base, name);
-    for (u32 i = 0; ; ++i) {
-      name[i] = full[i];
-      if (!full[i]) break;
-    }
-  }
-  if (create_options & 0x1u /*FILE_DIRECTORY_FILE*/) {
-    // Directory handles are not part of the VFS file surface: fail visibly.
-    char line[128];
-    snprintf(line, sizeof(line),
-             "ntdll: NtCreateFile(%s) FILE_DIRECTORY_FILE -> "
-             "STATUS_NOT_IMPLEMENTED",
-             name);
-    trt_core_log(line);
-    iosb->status = k_status_not_implemented;
-    return k_status_not_implemented;
-  }
-  const u32 k32_disp = nt_disp_to_k32(create_disposition);
-  if (k32_disp == 0) return k_status_invalid_parameter;
-  // DesiredAccess: FILE_APPEND_DATA (0x4) alone must still open for write.
-  u32 access = desired_access;
-  if (access & 0x4u) access |= 0x2u;  // FILE_WRITE_DATA
+  if (!chars) return fail(k_status_object_name_invalid);
   u16 wname[520];
-  u32 wi = 0;
-  for (; name[wi]; ++wi) wname[wi] = (u16)(u8)name[wi];
-  wname[wi] = 0;
+  u32 prefix = 0;
+  if (oa->root_directory && name[0] != '\\' && name[0] != '/' &&
+      !(chars >= 2 && name[1] == ':')) {
+    char base[512];
+    if (!trt_file_copy_vpath(oa->root_directory, base, sizeof(base)))
+      return fail(k_status_invalid_handle);
+    const int converted = trt_MultiByteToWideChar(65001, 0, base, -1, wname, 519);
+    if (converted <= 1) return fail(k_status_object_name_invalid);
+    prefix = converted - 1;
+    if (wname[prefix - 1] != '\\') wname[prefix++] = '\\';
+  }
+  if (prefix + chars >= sizeof(wname) / sizeof(wname[0]))
+    return fail(k_status_object_name_invalid);
+  for (u32 i = 0; i < chars; ++i) {
+    if (!name[i]) return fail(k_status_object_name_invalid);
+    wname[prefix + i] = name[i];
+  }
+  wname[prefix + chars] = 0;
+
+  const u32 k32_disp = nt_disp_to_k32(create_disposition);
+  if (!k32_disp) return fail(k_status_invalid_parameter);
+  if ((create_options & 0x41u) == 0x41u) return fail(k_status_invalid_parameter);
+  if (create_options & 0x41u) {
+    const u32 attributes = trt_GetFileAttributesW(wname);
+    if (create_options & 0x1u) {
+      if (create_disposition != 1) return fail(k_status_not_implemented);
+      if (attributes == UINT32_MAX) return fail(k_status_object_name_not_found);
+      if (!(attributes & 0x10u)) return fail(0xC0000103u); // STATUS_NOT_A_DIRECTORY
+      file_attributes |= 0x02000000u; // FILE_FLAG_BACKUP_SEMANTICS
+    } else if (attributes != UINT32_MAX && (attributes & 0x10u)) {
+      return fail(0xC00000BAu); // STATUS_FILE_IS_A_DIRECTORY
+    }
+  }
+  // FILE_APPEND_DATA alone must still open for write.
+  u32 access = desired_access;
+  if (access & 0x4u) access |= 0x2u;
   void* h = trt_CreateFileW(wname, access, share_access, nullptr, k32_disp,
                             file_attributes, nullptr);
   if (!h || h == (void*)(uintptr_t)-1) {
     const u32 st = dos_to_ntstatus(trt_GetLastError());
     char line[160];
-    snprintf(line, sizeof(line), "ntdll: NtCreateFile(%s disp=%u) -> 0x%08X",
-             name, create_disposition, st);
+    snprintf(line, sizeof(line), "ntdll: NtCreateFile(disp=%u) -> 0x%08X",
+             create_disposition, st);
     trt_core_log(line);
     iosb->status = st;
     return st;
@@ -507,6 +511,12 @@ u32 TRT_GUEST_ABI nt_NtCreateFile(void** file_handle, u32 desired_access,
   iosb->status = k_status_ok;
   iosb->info = nt_disp_opened_info(k32_disp);
   return k_status_ok;
+}
+
+u32 TRT_GUEST_ABI nt_NtOpenFile(void** handle, u32 access, void* attributes,
+                                void* iosb, u32 share, u32 options) {
+  return nt_NtCreateFile(handle, access, attributes, iosb, nullptr, 0, share,
+                         1, options, nullptr, 0);
 }
 
 u32 TRT_GUEST_ABI nt_NtReadFile(void* h, void* ev, void* apc, void* apc_ctx,
@@ -521,8 +531,31 @@ u32 TRT_GUEST_ABI nt_NtReadFile(void* h, void* ev, void* apc, void* apc_ctx,
   }
   FILE* os = trt_file_os(h);
   if (!os) {
-    if (iosb) { iosb->status = k_status_invalid_handle; iosb->info = 0; }
-    return k_status_invalid_handle;
+    extern int trt_file_is_regular_open(void* h);
+    if (!trt_file_is_regular_open(h)) {
+      if (iosb) { iosb->status = k_status_invalid_handle; iosb->info = 0; }
+      return k_status_invalid_handle;
+    }
+    if (!buf && len) {
+      if (iosb) { iosb->status = k_status_invalid_parameter; iosb->info = 0; }
+      return k_status_invalid_parameter;
+    }
+    if (len == 0) {
+      if (iosb) { iosb->status = k_status_ok; iosb->info = 0; }
+      return k_status_ok;
+    }
+    size_t got = 0;
+    const u64 off = (byte_offset && *byte_offset >= 0) ? (u64)*byte_offset : 0;
+    if (!trt_file_pread(h, off, buf, len, &got)) {
+      if (iosb) { iosb->status = k_status_invalid_handle; iosb->info = 0; }
+      return k_status_invalid_handle;
+    }
+    if (got == 0) {
+      if (iosb) { iosb->status = k_status_end_of_file; iosb->info = 0; }
+      return k_status_end_of_file;
+    }
+    if (iosb) { iosb->status = k_status_ok; iosb->info = (u64)got; }
+    return k_status_ok;
   }
   if (!buf && len) {
     if (iosb) { iosb->status = k_status_invalid_parameter; iosb->info = 0; }
@@ -1099,25 +1132,48 @@ static u32 TRT_GUEST_ABI nt_NtQueryDirectoryFile(
     void* file_handle, void* event, void* apc_routine, void* apc_ctx,
     void* io_status, void* file_info, u32 length, u32 info_class,
     u8 return_single, const void* file_name, u8 restart_scan) {
-  (void)apc_routine; (void)apc_ctx; (void)info_class;
-  (void)return_single; (void)file_name; (void)restart_scan;
-  if (!file_handle || !io_status || !file_info || length == 0) {
+  (void)apc_ctx;
+  auto* iosb = (io_status_block*)io_status;
+  if (!iosb) return k_status_invalid_parameter;
+  iosb->info = 0;
+  if (!file_handle || !file_info || !length) {
+    iosb->status = k_status_invalid_parameter;
     return k_status_invalid_parameter;
   }
-  *(u64*)((u8*)io_status + 0) = 0x80000006ULL;  // STATUS_NO_MORE_FILES
-  *(u64*)((u8*)io_status + 8) = 0ULL;
+  if (apc_routine) {
+    iosb->status = k_status_not_implemented;
+    return k_status_not_implemented;
+  }
+  const auto* mask = (const nt_unicode_str*)file_name;
+  if (mask && ((mask->length & 1u) || mask->length > 510u ||
+               (mask->length && !mask->buffer))) {
+    iosb->status = k_status_invalid_parameter;
+    return k_status_invalid_parameter;
+  }
+  u32 bytes = 0;
+  const u32 status = trt_file_query_directory(
+      file_handle, file_info, length, info_class, return_single != 0,
+      mask ? mask->buffer : nullptr, mask ? mask->length / 2u : 0,
+      restart_scan != 0, &bytes);
+  iosb->status = status;
+  iosb->info = bytes;
   if (event) trt_SetEvent((u64)(uintptr_t)event);
-  return 0x80000006u;
+  return status;
 }
 
 static u32 TRT_GUEST_ABI nt_NtQueryDirectoryFileEx(
     void* file_handle, void* event, void* apc_routine, void* apc_ctx,
     void* io_status, void* file_info, u32 length, u32 info_class,
     u32 query_flags, const void* file_name) {
-  (void)query_flags;
+  if (query_flags & ~3u) {
+    if (auto* iosb = (io_status_block*)io_status)
+      *iosb = {k_status_not_implemented, 0};
+    return k_status_not_implemented;
+  }
   return nt_NtQueryDirectoryFile(file_handle, event, apc_routine, apc_ctx,
-                                  io_status, file_info, length, info_class,
-                                  0, file_name, 0);
+                                io_status, file_info, length, info_class,
+                                (query_flags & 2u) != 0, file_name,
+                                (query_flags & 1u) != 0);
 }
 
 } // namespace
@@ -1174,6 +1230,8 @@ int trt_bridge_register_ntdll(void) {
       {"ZwQueryDirectoryFileEx", (void*)&nt_NtQueryDirectoryFileEx},
       {"NtWriteFile", (void*)&nt_NtWriteFile},
       {"NtCreateFile", (void*)&nt_NtCreateFile},
+      {"NtOpenFile", (void*)&nt_NtOpenFile},
+      {"ZwOpenFile", (void*)&nt_NtOpenFile},
       {"NtReadFile", (void*)&nt_NtReadFile},
       {"NtCreateEvent", (void*)&nt_NtCreateEvent},
       {"NtSetEvent", (void*)&nt_NtSetEvent},

@@ -68,6 +68,9 @@ static uint32_t lookup_ptr_mask(x86_context* ctx, const char* module,
 #endif
 
 // Call an already-resolved 64-bit bridge function with 32-bit arguments.
+static unsigned lookup_wide_mask(const char* module, const char* symbol);
+
+// Call an already-resolved 64-bit bridge function with 32-bit arguments.
 static uint32_t x86_call_fn(x86_context* ctx, void* fn, const char* module,
                             const char* symbol, uint32_t* args, int nargs) {
 
@@ -84,25 +87,58 @@ static uint32_t x86_call_fn(x86_context* ctx, void* fn, const char* module,
                  module, symbol, nargs, args[0], nargs > 1 ? args[1] : 0u, mask);
         ctx->log(t);
     }
-    uint64_t a[16];
-    for (int i = 0; i < 16; i++) {
-        uint32_t v = (i < nargs) ? args[i] : 0;
-        if (i < nargs && (mask & (1u << i)) && ctx->mem.base && v) {
-            // A COM proxy stands for a host object (D3DX9 helpers take the
-            // device); any other guest VA -> host pointer into the 4GB window.
-            if (void* host_obj = x86_com_unwrap(ctx, v))
-                a[i] = (uint64_t)(uintptr_t)host_obj;
-            else
-                a[i] = (uint64_t)(uintptr_t)(ctx->mem.base + v);
-        } else {
-            a[i] = (uint64_t)v;
+    uint64_t a[16] = {0};
+    // A 64-bit parameter arrives as two guest stack slots (low dword then high
+    // dword) and has to be re-joined into one host argument; everything after
+    // it shifts down by a slot.  Only entries the table marks wide take this
+    // path, so an ordinary call still widens slot-for-slot.
+    const unsigned wide = lookup_wide_mask(module, symbol);
+    int ncall = nargs;
+    if (wide) {
+        int slot = 0, p = 0;
+        while (slot < nargs && p < 16) {
+            if (wide & (1u << p)) {
+                uint32_t lo = args[slot];
+                uint32_t hi = (slot + 1 < nargs) ? args[slot + 1] : 0;
+                a[p++] = (uint64_t)lo | ((uint64_t)hi << 32);
+                slot += 2;
+            } else {
+                uint32_t v = args[slot];
+                if ((mask & (1u << slot)) && ctx->mem.base && v) {
+                    // A COM proxy stands for a host object (D3DX9 helpers take
+                    // the device); any other guest VA -> host pointer.
+                    if (void* host_obj = x86_com_unwrap(ctx, v))
+                        a[p] = (uint64_t)(uintptr_t)host_obj;
+                    else
+                        a[p] = (uint64_t)(uintptr_t)(ctx->mem.base + v);
+                } else {
+                    a[p] = (uint64_t)v;
+                }
+                ++p;
+                ++slot;
+            }
+        }
+        ncall = p;
+    } else {
+        for (int i = 0; i < 16; i++) {
+            uint32_t v = (i < nargs) ? args[i] : 0;
+            if (i < nargs && (mask & (1u << i)) && ctx->mem.base && v) {
+                // A COM proxy stands for a host object (D3DX9 helpers take the
+                // device); any other guest VA -> host pointer into the 4GB window.
+                if (void* host_obj = x86_com_unwrap(ctx, v))
+                    a[i] = (uint64_t)(uintptr_t)host_obj;
+                else
+                    a[i] = (uint64_t)(uintptr_t)(ctx->mem.base + v);
+            } else {
+                a[i] = (uint64_t)v;
+            }
         }
     }
 
     typedef uint64_t (TRT_BRIDGE_ABI *generic_fn)(...);
     generic_fn gfn = (generic_fn)fn;
     uint64_t r = 0;
-    switch (nargs) {
+    switch (ncall) {
         case 0: r = gfn(); break;
         case 1: r = gfn(a[0]); break;
         case 2: r = gfn(a[0], a[1]); break;
@@ -122,7 +158,7 @@ static uint32_t x86_call_fn(x86_context* ctx, void* fn, const char* module,
         case 16: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]); break;
         default: {
             char buf[256];
-            snprintf(buf, sizeof(buf), "x86_bridge: too many args (%d) for %s!%s", nargs, module, symbol);
+            snprintf(buf, sizeof(buf), "x86_bridge: too many args (%d) for %s!%s", ncall, module, symbol);
             if (ctx->log) ctx->log(buf);
             return 0;
         }
@@ -158,9 +194,128 @@ uint32_t x86_call_bridge(x86_context* ctx, const char* module, const char* symbo
 }
 
 
+// ---- Generated ABI table -------------------------------------------------
+// tools/gen_abi_entries.py reads Wine's DLL specs (calling convention + exact
+// parameter list for every export) and Tiramisu's own bridge prototypes for
+// the extensions those specs do not list, then writes gen/gen_abi_arity.inc.
+// The hand table below predates it and still wins where it has an entry.
+// `cdecl` is a calling-convention keyword under MSVC, so the flag is is_cdecl.
+// `wide` is a bitmask over parameters: bit i set means parameter i arrives as
+// two guest stack slots (an int64/double, or an 8-byte struct by value) and
+// gets merged before the bridge sees it.
+struct gen_abi_ent {
+    const char* mod;
+    const char* sym;
+    int n;
+    unsigned is_cdecl;
+    unsigned wide;
+};
+static const gen_abi_ent k_gen_abi[] = {
+#define ABI_ENTRY(m, s, n) { m, s, n, 0, 0 },
+#define ABI_CDECL(m, s, n) { m, s, n, 1, 0 },
+#define ABI_WIDE(m, s, n, w) { m, s, n, 0, w },
+#include "gen/gen_abi_arity.inc"
+#undef ABI_ENTRY
+#undef ABI_CDECL
+#undef ABI_WIDE
+};
+
+// Forwarder modules: the sibling DLL exports the same symbols with the same
+// conventions, so the generated table (and therefore one ABI answer) covers
+// both. Mirrors the hand table's alias list further down.
+static const char* abi_module_alias(const char* mod) {
+    static const struct { const char* from; const char* to; } k_alias[] = {
+        {"kernelbase", "kernel32"}, {"winmmbase", "winmm"},
+        {"wsock32", "ws2_32"}, {"dstoragecore", "dstorage"},
+        {"sechost", "advapi32"}, {"d3d12core", "d3d12"},
+        {"shfolder", "shell32"}, {"dbgcore", "dbghelp"},
+        {"sspicli", "secur32"},
+    };
+    for (const auto& a : k_alias)
+        if (strcasecmp(a.from, mod) == 0) return a.to;
+    if (strncasecmp(mod, "api-ms-win-core-registry", 25) == 0) return "advapi32";
+    if (strncasecmp(mod, "api-ms-win-core-version", 24) == 0) return "version";
+    return mod;
+}
+
+// Case-insensitive on the module, exact on the symbol, with the generated
+// file sorted by the same key. Returns the argument count, or -1 when the
+// symbol is not in the generated table; *cdecl_out reports the convention.
+static int lookup_generated_abi(const char* module, const char* symbol,
+                                int* cdecl_out, unsigned* wide_out = nullptr) {
+    if (!module || !symbol) return -1;
+    char mod[64];
+    size_t n = strcspn(module, ".");
+    if (n == 0 || n >= sizeof(mod)) return -1;
+    memcpy(mod, module, n);
+    mod[n] = 0;
+    for (size_t i = 0; i <= n; ++i)
+        if (mod[i] >= 'A' && mod[i] <= 'Z') mod[i] = (char)(mod[i] - 'A' + 'a');
+    const char* canon = abi_module_alias(mod);
+    if (canon != mod) {
+        n = strlen(canon);
+        if (n >= sizeof(mod)) return -1;
+        memcpy(mod, canon, n + 1);
+    }
+    int lo = 0, hi = (int)(sizeof(k_gen_abi) / sizeof(k_gen_abi[0])) - 1;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        int c = strcasecmp(k_gen_abi[mid].mod, mod);
+        if (c == 0) c = strcmp(k_gen_abi[mid].sym, symbol);
+        if (c == 0) {
+            if (cdecl_out) *cdecl_out = (int)k_gen_abi[mid].is_cdecl;
+            if (wide_out) *wide_out = k_gen_abi[mid].wide;
+            return k_gen_abi[mid].n;
+        }
+        if (c < 0) lo = mid + 1; else hi = mid - 1;
+    }
+    return -1;
+}
+
+// Wide mask for a call, memoised on the table's own string pointers: the trap
+// path runs per guest API call, and re-searching the table each time would be
+// a needless cost on hot imports like GetTickCount.
+static unsigned lookup_wide_mask(const char* module, const char* symbol) {
+    if (!module || !symbol) return 0;
+    static const char* c_mod[8];
+    static const char* c_sym[8];
+    static unsigned c_wide[8];
+    size_t slot = ((uintptr_t)module ^ ((uintptr_t)symbol >> 3)) & 7;
+    if (c_mod[slot] == module && c_sym[slot] == symbol) return c_wide[slot];
+    unsigned wide = 0;
+    int n = lookup_generated_abi(module, symbol, nullptr, &wide);
+    if (n < 0) wide = 0;
+    c_mod[slot] = module;
+    c_sym[slot] = symbol;
+    c_wide[slot] = wide;
+    return wide;
+}
+
+// Modules whose entire export surface is __cdecl: the caller cleans the
+// stack, so no pop is needed and no per-symbol entry can be mis-guessed.
+// Steamworks' S_API exports carry no __stdcall, and msvcrt is the C runtime.
+static int module_is_cdecl(const char* module) {
+    return mod_eq(module, "steam_api") || mod_eq(module, "steam_api64") ||
+           mod_eq(module, "msvcrt") || mod_eq(module, "msvcr70") ||
+           mod_eq(module, "msvcr71") || mod_eq(module, "msvcr80") ||
+           mod_eq(module, "msvcr90") || mod_eq(module, "msvcr100") ||
+           mod_eq(module, "msvcr110") || mod_eq(module, "msvcr120") ||
+           mod_eq(module, "vcruntime140") || mod_eq(module, "ucrtbase");
+}
+
 // ---- Argument count database for common Windows APIs ----
 // Maps "module!symbol" -> number of arguments (for __stdcall)
 static int lookup_arg_count(const char* module, const char* symbol) {
+    const char* module_in = module;  // before the alias rewrites below
+    if (symbol) {
+        const char* at = strrchr(symbol, '@');
+        if (at && at > symbol && at[1] >= '0' && at[1] <= '9') {
+            int bytes = atoi(at + 1);
+            if (bytes >= 0 && (bytes % 4) == 0) {
+                return bytes / 4;
+            }
+        }
+    }
     // winmmbase.dll is the api-set that backs winmm. Same functions, same
     // calling conventions, so every arity answer must apply to both names -
     // otherwise a PE32 title importing winmmbase gets the 4-argument guess.
@@ -215,6 +370,13 @@ static int lookup_arg_count(const char* module, const char* symbol) {
     if (module && (strcasecmp(module, "galaxy64") == 0 || strcasecmp(module, "galaxy64.dll") == 0 ||
                    strcasecmp(module, "galaxy") == 0 || strcasecmp(module, "galaxy.dll") == 0))
         module = "galaxy";
+    if (module && (strcasecmp(module, "mss32") == 0 || strcasecmp(module, "mss32.dll") == 0 ||
+                   strcasecmp(module, "miles") == 0 || strcasecmp(module, "miles.dll") == 0))
+        module = "mss32";
+    if (module && (strcasecmp(module, "mfplat") == 0 || strcasecmp(module, "mfplat.dll") == 0 ||
+                   strcasecmp(module, "mf") == 0 || strcasecmp(module, "mf.dll") == 0 ||
+                   strcasecmp(module, "mfreadwrite") == 0 || strcasecmp(module, "mfreadwrite.dll") == 0))
+        module = "mf";
 
     // ---- General table (module, symbol, stdcall arg count) ----
     struct arg_ent { const char* mod; const char* sym; int n; };
@@ -394,7 +556,8 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"user32","DispatchMessageA",1},{"user32","DispatchMessageW",1},
         {"user32","DefWindowProcA",4},{"user32","DefWindowProcW",4},
         {"user32","PostQuitMessage",1},{"user32","PostMessageA",4},
-        {"user32","PostMessageW",4},{"user32","SendMessageA",4},
+        {"user32","PostMessageW",4},{"user32","MsgWaitForMultipleObjects",5},
+        {"user32","MsgWaitForMultipleObjectsEx",5},{"user32","SendMessageA",4},
         {"user32","SendMessageW",4},{"user32","LoadIconA",2},
         {"user32","LoadIconW",2},{"user32","LoadCursorA",2},
         {"user32","LoadCursorW",2},{"user32","GetDC",1},
@@ -583,12 +746,12 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"msvcrt","__CxxFrameHandler3",4},
         // d3d / dxgi
         {"d3d9","Direct3DCreate9",1},{"d3d9","Direct3DCreate9Ex",2},
-        {"d3d11","D3D11CreateDevice",7},{"d3d11","D3D11CreateDeviceAndSwapChain",12},
-        {"d3d12","D3D12CreateDevice",3},{"dxgi","CreateDXGIFactory",1},
-        {"dxgi","CreateDXGIFactory1",1},{"dxgi","CreateDXGIFactory2",3},
+        {"d3d11","D3D11CreateDevice",10},{"d3d11","D3D11CreateDeviceAndSwapChain",12},
+        {"d3d12","D3D12CreateDevice",3},{"dxgi","CreateDXGIFactory",2},
+        {"dxgi","CreateDXGIFactory1",2},{"dxgi","CreateDXGIFactory2",3},
         {"d3dcompiler_47","D3DCompile",10},{"d3dcompiler_47","D3DCompileFromFile",7},
         // input / audio
-        {"dinput8","DirectInput8Create",4},{"xinput1_3","XInputGetState",2},
+        {"dinput8","DirectInput8Create",5},{"xinput1_3","XInputGetState",2},
         {"xinput1_4","XInputGetState",2},{"dsound","DirectSoundCreate",3},
         {"dsound","DirectSoundCreate8",3},{"xaudio2_9","XAudio2Create",3},
         {"opengl32","wglGetProcAddress",1},{"opengl32","wglCreateContext",1},
@@ -748,6 +911,10 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"steam_api","SteamGameServer_GetHSteamUser",0},
         {"steam_api","SteamGameServer_GetSteamID",0},
         {"steam_api","SteamGameServer_InitSafe",0},
+        {"steam_api","SteamGameServer_Init",0},
+        {"steam_api","SteamGameServerClient",0},
+        {"steam_api","g_pSteamClientGameServer",0},
+        {"steam_api","_g_pSteamClientGameServer",0},
         {"steam_api","SteamGameServer_RunCallbacks",0},
         {"steam_api","SteamGameServer_Shutdown",0},
         {"steam_api","Steam_GetHSteamUserCurrent",0},
@@ -768,6 +935,10 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"steam_api64","SteamGameServer_GetHSteamUser",0},
         {"steam_api64","SteamGameServer_GetSteamID",0},
         {"steam_api64","SteamGameServer_InitSafe",0},
+        {"steam_api64","SteamGameServer_Init",0},
+        {"steam_api64","SteamGameServerClient",0},
+        {"steam_api64","g_pSteamClientGameServer",0},
+        {"steam_api64","_g_pSteamClientGameServer",0},
         {"steam_api64","SteamGameServer_RunCallbacks",0},
         {"steam_api64","SteamGameServer_Shutdown",0},
         {"steam_api64","Steam_GetHSteamUserCurrent",0},
@@ -838,7 +1009,9 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"imm32","ImmGetContext",1},
         {"imm32","ImmGetProperty",2},
         {"imm32","ImmSetCandidateWindow",2},
-        {"usp10","ScriptGetLogicalWidths",6},
+        {"imm32","ImmSetCompositionFontA",2},{"imm32","ImmSetCompositionFontW",2},
+        {"imm32","ImmGetCompositionFontA",2},{"imm32","ImmGetCompositionFontW",2},
+        {"usp10","ScriptGetLogicalWidths",7},
         {"usp10","ScriptFreeCache",1},
         {"usp10","ScriptItemize",7},
         {"usp10","ScriptLayout",4},
@@ -1033,6 +1206,7 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         // BotWRecomp / Unity IL2CPP / Cuphead discovered gaps
         {"kernel32","QueryFullProcessImageNameW",4},
         {"kernel32","QueryFullProcessImageNameA",4},
+        {"ntdll","NtOpenFile",6},{"ntdll","ZwOpenFile",6},
         {"ntdll","NtQueryDirectoryFile",11},
         {"ntdll","ZwQueryDirectoryFile",11},
         {"ntdll","NtQueryDirectoryFileEx",10},
@@ -1044,6 +1218,8 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"iphlpapi","GetIpAddrTable",3},
         {"shell32","ShellExecuteExA",1},
         {"shfolder","ShellExecuteExA",1},
+        {"shfolder","ShellExecuteA",6},
+        {"shfolder","ShellExecuteW",6},
         {"wsock32","#55",2},
         {"wsock32","#56",2},
         {"wsock32","getservbyname",2},
@@ -1103,7 +1279,7 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"gdi32","GetPaletteEntries",4},
         {"gdi32","SetPaletteEntries",4},
         {"gdi32","SetMapMode",2},
-        {"gdi32","AddFontResourceExW",4},
+        {"gdi32","AddFontResourceExW",3},
         {"gdi32","SwapBuffers",1},
         {"gdi32","GetOutlineTextMetricsW",3},
         {"gdi32","GetGlyphOutlineW",7},
@@ -1306,7 +1482,18 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"bink","BinkSetSoundOnOff",2},{"bink","BinkSetSoundTrack",2},
         {"bink","BinkSetVideoOnOff",2},{"bink","BinkSetVolume",3},
         {"bink","BinkShouldSkip",1},{"bink","BinkWait",1},
+        {"bink","BinkBufferClose",1},{"bink","BinkBufferLock",1},
+        {"bink","BinkBufferOpen",4},{"bink","BinkBufferUnlock",1},
+        {"bink","BinkControlBackgroundIO",2},{"bink","BinkCopyToBufferRect",11},
+        {"bink","BinkDoFrameAsyncMulti",2},{"bink","BinkDoFrameAsyncWait",2},
+        {"bink","BinkGetFrameBuffersInfo",2},{"bink","BinkOpenDirectSound",2},
+        {"bink","BinkOpenWithOptions",3},{"bink","BinkOpenXAudio2",2},
+        {"bink","BinkRequestStopAsyncThread",1},{"bink","BinkSetFrameRate",2},
+        {"bink","BinkSetIOSize",1},{"bink","BinkSetMemory",2},
+        {"bink","BinkSetSoundSystem",2},{"bink","BinkSetSpeakerVolumes",5},
+        {"bink","BinkStartAsyncThread",2},{"bink","BinkWaitStopAsyncThread",1},
         // wwise (AkSoundEngine / AkSoundEngineP / AkMemoryMgr / AkStreamMgr / AkMusicEngine)
+        {"wwise","AK_SoundEngine_SetGameObjectOutputBusVolume",3},
         {"wwise","AK_MemoryMgr_Init",1},{"wwise","AK_MemoryMgr_Term",0},
         {"wwise","AK_MemoryMgr_Malloc",1},{"wwise","AK_MemoryMgr_Free",1},
         {"wwise","AK_StreamMgr_Create",1},{"wwise","AK_StreamMgr_Destroy",0},
@@ -1384,6 +1571,36 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"galaxy","?Utils@api@galaxy@@YAPEAVIUtils@12@XZ",0},
         {"galaxy","?Apps@api@galaxy@@YAPEAVIApps@12@XZ",0},
         {"galaxy","?Storage@api@galaxy@@YAPEAVIStorage@12@XZ",0},
+        // TPM Base Services (tbs.dll)
+        {"tbs","Tbsi_Context_Create",2},
+        {"tbs","Tbsip_Context_Close",1},
+        {"tbs","Tbsi_GetDeviceInfo",2},
+        {"tbs","Tbsi_Get_TCG_Log",3},
+        // mss32 (Miles Sound System)
+        {"mss32","AIL_startup",0},{"mss32","AIL_shutdown",0},
+        {"mss32","AIL_open_digital_driver",4},{"mss32","AIL_close_digital_driver",1},
+        {"mss32","AIL_allocate_sample_handle",1},{"mss32","AIL_free_sample_handle",1},
+        {"mss32","AIL_load_sample_buffer",4},{"mss32","AIL_set_sample_file",3},
+        {"mss32","AIL_set_sample_volume",2},{"mss32","AIL_set_sample_pan",2},
+        {"mss32","AIL_set_sample_volume_pan",3},{"mss32","AIL_set_sample_loop_count",2},
+        {"mss32","AIL_start_sample",1},{"mss32","AIL_stop_sample",1},
+        {"mss32","AIL_end_sample",1},{"mss32","AIL_sample_status",1},
+        {"mss32","AIL_service",0},{"mss32","AIL_open_stream",3},
+        {"mss32","AIL_close_stream",1},{"mss32","AIL_start_stream",1},
+        {"mss32","AIL_pause_stream",2},{"mss32","AIL_stop_stream",1},
+        {"mss32","AIL_set_stream_volume",2},{"mss32","AIL_set_stream_volume_pan",3},
+        {"mss32","AIL_set_stream_loop_count",2},{"mss32","AIL_stream_status",1},
+        {"mss32","AIL_last_error",0},{"mss32","AIL_3D_provider_open",2},
+        {"mss32","AIL_3D_provider_close",1},{"mss32","AIL_digital_latency",1},
+        {"mss32","AIL_init_sample",2},{"mss32","AIL_resume_sample",1},
+        {"mss32","AIL_register_EOB_callback",2},{"mss32","AIL_sample_buffer_available",1},
+        {"mss32","AIL_sample_buffer_info",6},{"mss32","AIL_sample_user_data",2},
+        {"mss32","AIL_set_sample_user_data",3},{"mss32","AIL_set_sample_buffer_count",2},
+        {"mss32","AIL_set_sample_channel_levels",5},{"mss32","AIL_set_sample_playback_rate",2},
+        {"mss32","AIL_minimum_sample_buffer_size",3},{"mss32","AIL_mem_alloc_lock_info",3},
+        {"mss32","AIL_mem_free_lock",1},
+        // mf / mfplat
+        {"mf","MFCreateFile",5},{"mf","MFCreateSourceResolver",1},
     };
     for (size_t i = 0; i < sizeof(k_args) / sizeof(k_args[0]); i++) {
         if (mod_eq(module, k_args[i].mod) && sym_eq(symbol, k_args[i].sym))
@@ -1491,6 +1708,8 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         if (strcmp(symbol, "DefWindowProcA") == 0) return 4;
         if (strcmp(symbol, "DefWindowProcW") == 0) return 4;
         if (strcmp(symbol, "PostQuitMessage") == 0) return 1;
+        if (strcmp(symbol, "MsgWaitForMultipleObjects") == 0) return 5;
+        if (strcmp(symbol, "MsgWaitForMultipleObjectsEx") == 0) return 5;
         if (strcmp(symbol, "LoadIconA") == 0) return 2;
         if (strcmp(symbol, "LoadIconW") == 0) return 2;
         if (strcmp(symbol, "LoadCursorA") == 0) return 2;
@@ -1539,7 +1758,7 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         if (strcmp(symbol, "GetCharWidthW") == 0) return 4;
         if (strcmp(symbol, "GetCharABCWidthsFloatA") == 0) return 4;
         if (strcmp(symbol, "GetCharABCWidthsFloatW") == 0) return 4;
-        if (strcmp(symbol, "GetCharacterPlacementW") == 0) return 5;
+        if (strcmp(symbol, "GetCharacterPlacementW") == 0) return 6;
         if (strcmp(symbol, "TranslateCharsetInfo") == 0) return 3;
         if (strcmp(symbol, "IntersectClipRect") == 0) return 5;
         if (strcmp(symbol, "ExcludeClipRect") == 0) return 5;
@@ -1589,10 +1808,23 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         if (strcmp(symbol, "Oodle_SetErrorHandler") == 0) return 1;
     }
 
-    // Registry apiset aliases (registered from bridge_reg.cpp k_advapi32_fns)
+    // Registry apiset aliases (registered from bridge_reg.cpp k_advapi32_fns).
+    // Only answer when advapi32 knows the symbol; otherwise fall through to the
+    // generated table, which also folds the apiset onto advapi32.
     if (strncasecmp(module, "api-ms-win-core-registry-", 25) == 0) {
-        return lookup_arg_count("advapi32", symbol);
+        int n = lookup_arg_count("advapi32", symbol);
+        if (n >= 0) return n;
     }
+
+    // Generated table (Wine specs + bridge prototypes) answers every export
+    // the hand table above does not name. The hand table wins where it has an
+    // entry so a deliberate correction there is authoritative. The alias
+    // rewrites above may have folded the module onto a sibling (mfplat -> mf,
+    // winmmbase -> winmm), so try the import's own name too.
+    int gen = lookup_generated_abi(module, symbol, nullptr);
+    if (gen < 0 && module_in != module)
+        gen = lookup_generated_abi(module_in, symbol, nullptr);
+    if (gen >= 0) return gen;
 
     // Default: unknown, return -1 to indicate "use default"
     return -1;
@@ -1697,8 +1929,13 @@ static int x86_sdk_arg_slots_exact(const char* symbol) {
 }
 
 static int lookup_cdecl(const char* module, const char* symbol) {
+    int gen_cdecl = 0;
+    if (lookup_generated_abi(module, symbol, &gen_cdecl) >= 0 && gen_cdecl) return 1;
+    // C runtime DLLs (msvcrt, msvcr*, msvcp*, ucrtbase, api-ms-win-crt-*):
+    // everything is cdecl except _CxxThrowException.
     if (is_crt_module(module))
         return !(symbol && strcmp(symbol, "_CxxThrowException") == 0);
+    if (module_is_cdecl(module)) return 1;
     if (mod_eq(module, "msvcrt") && (sym_eq(symbol, "_telli64") ||
         sym_eq(symbol, "_ultoa") || sym_eq(symbol, "strspn"))) return 1;
     static const char* k_cdecl[] = {
@@ -1940,10 +2177,118 @@ int TRT_GUEST_ABI trt_RegCreateKeyExW(u64 hkey, const u16* subkey, u32 reserved,
                                      u32 options, u32 sam, void** out, u32* disposition);
 }
 
+static bool x86_nt_span(x86_context* ctx, u32 address, u32 count) {
+    return address != 0 && count != 0 && uint64_t(address) + count <= 0x100000000ull &&
+           x86_span_mapped(ctx, address, count);
+}
+
+struct x86_nt_wide {
+    u16 length, maximum;
+    const u16* buffer;
+};
+
+static bool x86_nt_read_wide(x86_context* ctx, u32 address, x86_nt_wide* dest) {
+    if (!x86_nt_span(ctx, address, 8)) return false;
+    dest->length = x86_mem_read16(ctx, address);
+    dest->maximum = x86_mem_read16(ctx, address + 2);
+    const u32 text = x86_mem_read32(ctx, address + 4);
+    dest->buffer = nullptr;
+    if (!dest->length) return true;
+    if (!x86_nt_span(ctx, text, dest->length)) return false;
+    dest->buffer = reinterpret_cast<const u16*>(ctx->mem.base + text);
+    return true;
+}
+
+static int x86_nt_file32(x86_context* ctx, const char* module, const char* symbol,
+                         const u32* args, u32* out) {
+    if (!mod_eq(module, "ntdll")) return 0;
+    const bool query = sym_eq(symbol, "NtQueryDirectoryFile") ||
+                       sym_eq(symbol, "ZwQueryDirectoryFile");
+    const bool query_ex = sym_eq(symbol, "NtQueryDirectoryFileEx") ||
+                          sym_eq(symbol, "ZwQueryDirectoryFileEx");
+    const bool open = sym_eq(symbol, "NtOpenFile") || sym_eq(symbol, "ZwOpenFile");
+    if (!query && !query_ex && !open && !sym_eq(symbol, "NtCreateFile")) return 0;
+    constexpr u32 invalid = 0xC000000Du;
+    const u32 iosb_address = args[(query || query_ex) ? 4 : 3];
+    if (!x86_nt_span(ctx, iosb_address, 8)) { *out = invalid; return 1; }
+    struct { u64 status, information; } iosb{invalid, 0};
+    const auto finish = [&] {
+        x86_mem_write32(ctx, iosb_address, static_cast<u32>(iosb.status));
+        x86_mem_write32(ctx, iosb_address + 4, static_cast<u32>(iosb.information));
+        *out = static_cast<u32>(iosb.status);
+        return 1;
+    };
+    auto* target = trt_resolve_export("ntdll.dll", symbol, 0);
+    if (!target) { iosb.status = 0xC0000002u; return finish(); }
+    auto handle = [](u32 value) { return reinterpret_cast<void*>(uintptr_t(value)); };
+    if (query || query_ex) {
+        x86_nt_wide mask{};
+        if (!x86_nt_span(ctx, args[5], args[6]) ||
+            (args[9] && !x86_nt_read_wide(ctx, args[9], &mask))) return finish();
+        auto* buffer = ctx->mem.base + args[5];
+        if (query_ex) {
+            using fn = u32 (TRT_GUEST_ABI *)(void*, void*, void*, void*, void*, void*,
+                                              u32, u32, u32, const void*);
+            iosb.status = reinterpret_cast<fn>(target)(
+                handle(args[0]), handle(args[1]), handle(args[2]), nullptr, &iosb, buffer,
+                args[6], args[7], args[8], args[9] ? &mask : nullptr);
+        } else {
+            using fn = u32 (TRT_GUEST_ABI *)(void*, void*, void*, void*, void*, void*,
+                                              u32, u32, u8, const void*, u8);
+            iosb.status = reinterpret_cast<fn>(target)(
+                handle(args[0]), handle(args[1]), handle(args[2]), nullptr, &iosb, buffer,
+                args[6], args[7], static_cast<u8>(args[8]), args[9] ? &mask : nullptr,
+                static_cast<u8>(args[10]));
+        }
+        return finish();
+    }
+
+    if (!x86_nt_span(ctx, args[0], 4) || !x86_nt_span(ctx, args[2], 24) ||
+        x86_mem_read32(ctx, args[2]) < 24) return finish();
+    x86_mem_write32(ctx, args[0], 0);
+    x86_nt_wide path{};
+    if (!x86_nt_read_wide(ctx, x86_mem_read32(ctx, args[2] + 8), &path))
+        return finish();
+    struct attributes {
+        u32 length;
+        void* root;
+        x86_nt_wide* path;
+        u32 flags;
+        void* security;
+        void* qos;
+    } attributes{sizeof(struct attributes), handle(x86_mem_read32(ctx, args[2] + 4)),
+                 &path, x86_mem_read32(ctx, args[2] + 12), nullptr, nullptr};
+    void* result = nullptr;
+    if (open) {
+        using fn = u32 (TRT_GUEST_ABI *)(void**, u32, void*, void*, u32, u32);
+        iosb.status = reinterpret_cast<fn>(target)(
+            &result, args[1], &attributes, &iosb, args[4], args[5]);
+    } else {
+        const i64* allocation = nullptr;
+        void* ea = nullptr;
+        if (args[4]) {
+            if (!x86_nt_span(ctx, args[4], sizeof(i64))) return finish();
+            allocation = reinterpret_cast<const i64*>(ctx->mem.base + args[4]);
+        }
+        if (args[10]) {
+            if (!x86_nt_span(ctx, args[9], args[10])) return finish();
+            ea = ctx->mem.base + args[9];
+        }
+        using fn = u32 (TRT_GUEST_ABI *)(void**, u32, void*, void*, const i64*,
+                                          u32, u32, u32, u32, void*, u32);
+        iosb.status = reinterpret_cast<fn>(target)(
+            &result, args[1], &attributes, &iosb, allocation, args[5], args[6],
+            args[7], args[8], ea, args[10]);
+    }
+    x86_mem_write32(ctx, args[0], static_cast<u32>(uintptr_t(result)));
+    return finish();
+}
+
 static int x86_pe32_runtime(x86_context* ctx, const char* module,
                             const char* symbol, const uint32_t* args,
                             uint32_t* out) {
     if (!ctx->mem.base) return 0;  // 64-bit guest: the classic bridges apply
+    if (x86_nt_file32(ctx, module, symbol, args, out)) return 1;
 
     // Registry keys a 32-bit game opens: the HKEY comes back through a 4-byte
     // guest slot (the 64-bit bridge wrote 8 bytes to an untranslated address:

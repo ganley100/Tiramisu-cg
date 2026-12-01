@@ -2479,3 +2479,93 @@ void trt_d3d9_set_hooks(const d3d9_hooks* hooks) {
 const d3d9_hooks* trt_d3d9_hooks_get(void) { return &g_hooks; }
 
 }  // extern "C"
+
+size_t trt_d3d9_generate_ffp_vs(u32 fvf, char* out, size_t cap) {
+  // Minimal synthetic HLSL vertex shader for the fixed-function pipeline.
+  // Covers common FVF position/color/texcoord layouts. This is a scaffold
+  // for pre-shader D3D9 titles; full texture-stage emulation is future work.
+  const bool has_pos = (fvf & 0x0000FFFFu) != 0u;
+  const bool has_color = (fvf & 0x00000040u) != 0u; // D3DFVF_DIFFUSE
+  const bool has_tex = (fvf & 0x00000100u) != 0u;    // D3DFVF_TEX1
+  char buf[1024];
+  int n = snprintf(buf, sizeof(buf),
+    "struct VS_IN { float4 pos : POSITION; %s%s%s };\n"
+    "struct VS_OUT { float4 pos : SV_POSITION; %s%s };\n"
+    "VS_OUT main(VS_IN i) {\n"
+    "  VS_OUT o;\n"
+    "  o.pos = i.pos;\n"
+    "  %s\n"
+    "  %s\n"
+    "  return o;\n"
+    "}\n",
+    has_color ? "float4 color : COLOR0; " : "",
+    has_tex ? "float2 tex : TEXCOORD0; " : "",
+    "",
+    has_color ? "float4 color : COLOR0; " : "",
+    has_tex ? "float2 tex : TEXCOORD0; " : "",
+    has_color ? "o.color = i.color;" : "",
+    has_tex ? "o.tex = i.tex;" : "");
+  if (n < 0) n = 0;
+  if ((size_t)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
+  size_t to_copy = (size_t)n;
+  if (to_copy + 1 > cap) to_copy = cap ? cap - 1 : 0;
+  if (out && cap) {
+    memcpy(out, buf, to_copy);
+    out[to_copy] = '\0';
+  }
+  return (size_t)n;
+}
+
+size_t trt_d3d9_generate_ffp_ps(u32 tex_stage_mask, char* out, size_t cap) {
+  // Minimal synthetic HLSL pixel shader for the fixed-function texture pipeline.
+  // Stage 0 modulates diffuse color by texture 0 when present.
+  char buf[1024];
+  int n = 0;
+  if (tex_stage_mask & 1u) {
+    n = snprintf(buf, sizeof(buf),
+      "Texture2D t0 : register(t0);\n"
+      "SamplerState s0 : register(s0);\n"
+      "float4 main(float4 color : COLOR0, float2 tex : TEXCOORD0) : SV_TARGET {\n"
+      "  return color * t0.Sample(s0, tex);\n"
+      "}\n");
+  } else {
+    n = snprintf(buf, sizeof(buf),
+      "float4 main(float4 color : COLOR0) : SV_TARGET {\n"
+      "  return color;\n"
+      "}\n");
+  }
+  if (n < 0) n = 0;
+  if ((size_t)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
+  size_t to_copy = (size_t)n;
+  if (to_copy + 1 > cap) to_copy = cap ? cap - 1 : 0;
+  if (out && cap) {
+    memcpy(out, buf, to_copy);
+    out[to_copy] = '\0';
+  }
+  return (size_t)n;
+}
+
+size_t trt_d3d9_generate_ffp_vs_lit(u32 fvf, char* out, size_t cap) {
+  // Synthetic HLSL vertex shader with a single directional light (FFP lighting).
+  (void)fvf;
+  const char* src =
+    "struct VS_IN { float4 pos : POSITION; float3 nrm : NORMAL; float4 col : COLOR0; float2 tex : TEXCOORD0; };\n"
+    "struct VS_OUT { float4 pos : SV_POSITION; float4 col : COLOR0; float2 tex : TEXCOORD0; };\n"
+    "cbuffer cb0 : register(b0) { float4x4 wvp; float3 lightDir; float3 lightCol; float3 amb; };\n"
+    "VS_OUT main(VS_IN i) {\n"
+    "  VS_OUT o;\n"
+    "  o.pos = mul(i.pos, wvp);\n"
+    "  float ndl = saturate(dot(normalize(i.nrm), normalize(lightDir)));\n"
+    "  o.col = float4(i.col.rgb * (amb + lightCol * ndl), i.col.a);\n"
+    "  o.tex = i.tex;\n"
+    "  return o;\n"
+    "}\n";
+  size_t len = strlen(src);
+  size_t to_copy = len;
+  if (to_copy + 1 > cap) to_copy = cap ? cap - 1 : 0;
+  if (out && cap) {
+    memcpy(out, src, to_copy);
+    out[to_copy] = '\0';
+  }
+  return len;
+}

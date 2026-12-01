@@ -2335,6 +2335,36 @@ i32 TRT_GUEST_ABI dxc_CreateAdapterFactory(const void* riid, void** ppv) {
 
 u8 TRT_GUEST_ABI dxm_XMVerifyCPUSupport(void) { return 1u; }
 
+// ---- 26. tbs.dll — TPM Base Services ---------------------------------------
+// Platform SDKs (e.g. PsPcSdk.dll) statically import TBS entry points.
+// Returning TBS_E_TPM_NOT_FOUND (0x80284001) is the honest answer for
+// environments without TPM hardware, and writing out-parameters prevents
+// callers from reading uninitialized stack buffers.
+constexpr u32 TBS_E_TPM_NOT_FOUND_ = 0x80284001u;
+
+static u32 TRT_GUEST_ABI tbs_Tbsi_Context_Create(void* pContextParams, void** phContext) {
+  (void)pContextParams;
+  if (phContext) *phContext = nullptr;
+  return TBS_E_TPM_NOT_FOUND_;
+}
+
+static u32 TRT_GUEST_ABI tbs_Tbsip_Context_Close(void* hContext) {
+  (void)hContext;
+  return TBS_E_TPM_NOT_FOUND_;
+}
+
+static u32 TRT_GUEST_ABI tbs_Tbsi_GetDeviceInfo(u32 Size, void* Info) {
+  if (Info && Size) memset(Info, 0, Size);
+  return TBS_E_TPM_NOT_FOUND_;
+}
+
+static u32 TRT_GUEST_ABI tbs_Tbsi_Get_TCG_Log(void* hContext, u8* pOutputBuf, u32* pOutputBufLen) {
+  (void)hContext;
+  (void)pOutputBuf;
+  if (pOutputBufLen) *pOutputBufLen = 0;
+  return TBS_E_TPM_NOT_FOUND_;
+}
+
 }  // namespace
 
 extern "C" int trt_bridge_register_sys_extras(void) {
@@ -2812,5 +2842,14 @@ extern "C" int trt_bridge_register_sys_extras(void) {
   };
   trt_module_register("directxmath.dll", TRT_ROUTE_BUILTIN, k_directxmath,
                       (int)(sizeof(k_directxmath) / sizeof(k_directxmath[0])));
+
+  static const trt_named_fn k_tbs[] = {
+      {"Tbsi_Context_Create", (void*)&tbs_Tbsi_Context_Create},
+      {"Tbsip_Context_Close", (void*)&tbs_Tbsip_Context_Close},
+      {"Tbsi_GetDeviceInfo", (void*)&tbs_Tbsi_GetDeviceInfo},
+      {"Tbsi_Get_TCG_Log", (void*)&tbs_Tbsi_Get_TCG_Log},
+  };
+  trt_module_register("tbs.dll", TRT_ROUTE_BUILTIN, k_tbs,
+                      (int)(sizeof(k_tbs) / sizeof(k_tbs[0])));
   return 0;
 }

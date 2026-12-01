@@ -6,3 +6,4 @@ EXPORTS
     SHGetMalloc
     ShellExecuteExW
     ShellExecuteW
+    ShellExecuteA

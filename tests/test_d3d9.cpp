@@ -17,6 +17,9 @@ int trt_bridge_register_kernel32(void);
 int trt_bridge_register_user32(void);
 int trt_bridge_register_d3d9(void);
 u32 trt_d3d9_last_draw(void);
+size_t trt_d3d9_generate_ffp_vs(u32 fvf, char* out, size_t cap);
+size_t trt_d3d9_generate_ffp_ps(u32 tex_stage_mask, char* out, size_t cap);
+size_t trt_d3d9_generate_ffp_vs_lit(u32 fvf, char* out, size_t cap);
 }
 
 namespace {
@@ -313,6 +316,20 @@ int main(int argc, char** argv) {
   CHECK(g_decl_set == 1, "hook: vertex declaration bound");
   CHECK(g_rt_set == 2, "hook: render target set + restored");
   CHECK(g_scissor_set >= 1, "hook: scissor rect reached the host");
+
+  // FFP synthetic HLSL generator scaffold
+  char ffpbuf[256] = {};
+  size_t ffplen = trt_d3d9_generate_ffp_vs(0x42, ffpbuf, sizeof(ffpbuf));
+  CHECK(ffplen > 0 && strstr(ffpbuf, "POSITION") != nullptr,
+        "FFP synthetic VS generated with POSITION");
+  char ffpps[256] = {};
+  size_t ffppsl = trt_d3d9_generate_ffp_ps(1, ffpps, sizeof(ffpps));
+  CHECK(ffppsl > 0 && strstr(ffpps, "SV_TARGET") != nullptr,
+        "FFP synthetic PS generated with SV_TARGET");
+  char ffplit[512] = {};
+  size_t ffplitl = trt_d3d9_generate_ffp_vs_lit(0x42, ffplit, sizeof(ffplit));
+  CHECK(ffplitl > 0 && strstr(ffplit, "lightDir") != nullptr,
+        "FFP lit VS generated with lighting");
 
   // Wave 2B MojoShader cbuffer reflection & packing check (vs_2_0 using c2)
   {

@@ -7,3 +7,5 @@ EXPORTS
     ImmGetCompositionStringW
     ImmNotifyIME
     ImmGetConversionStatus
+    ImmSetCompositionFontA
+    ImmGetCompositionFontA

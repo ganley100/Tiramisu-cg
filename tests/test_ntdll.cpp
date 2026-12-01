@@ -6,6 +6,7 @@
 // finally calls RaiseFailFastException — honored via the boot exit trap
 // (longjmp back here), the same fatal path ExitProcess uses.
 #include "../src/trt/trt.h"
+#include "../src/trt/x86_cpu.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +21,7 @@ extern "C" {
 int trt_bridge_register_kernel32(void);
 int trt_bridge_register_ntdll(void);
 int trt_bridge_register_xinput(void);
+u32 x86_dispatch_import(x86_context*, int, const char*, const char*, int*, int*);
 }
 
 namespace {
@@ -160,6 +162,121 @@ int main(int argc, char** argv) {
     if (!pf) { printf("cannot write probe file\n"); return 2; }
     for (u32 i = 0; i < 32; ++i) fputc((int)(0x40u + i), pf);
     fclose(pf);
+  }
+
+  {
+    const std::string asset_dir = std::string(drive_c) + "/assets";
+    CHECK(mkdir(asset_dir.c_str(), 0700) == 0, "create directory fixture");
+    for (const char* name : {"Level1.pak", "Level2.PAK", "notes.txt"}) {
+      if (FILE* file = fopen((asset_dir + "/" + name).c_str(), "wb")) {
+        fwrite("asset", 1, 5, file);
+        fclose(file);
+      }
+    }
+
+    struct unicode { u16 length, max; const char16_t* text; };
+    struct attributes { u32 length; void* root; unicode* path; u32 flags; void* sd; void* qos; };
+    struct io_status { u64 status, info; };
+    using open_fn = u32 (TRT_GUEST_ABI *)(void**, u32, void*, void*, u32, u32);
+    using query_fn = u32 (TRT_GUEST_ABI *)(void*, void*, void*, void*, void*,
+                                            void*, u32, u32, u8, const void*, u8);
+    using query_ex_fn = u32 (TRT_GUEST_ABI *)(void*, void*, void*, void*, void*,
+                                               void*, u32, u32, u32, const void*);
+    using close_fn = u32 (TRT_GUEST_ABI *)(void*);
+    const auto open = (open_fn)trt_resolve_module(nullptr, "ntdll.dll", "NtOpenFile", 0);
+    const auto query = (query_fn)trt_resolve_module(nullptr, "ntdll.dll", "NtQueryDirectoryFile", 0);
+    const auto query_ex = (query_ex_fn)trt_resolve_module(nullptr, "ntdll.dll", "NtQueryDirectoryFileEx", 0);
+    const auto close = (close_fn)trt_resolve_module(nullptr, "ntdll.dll", "NtClose", 0);
+    CHECK(open && query && query_ex && close, "NT directory entry points resolve");
+    if (open && query && query_ex && close) {
+      unicode path{18, 20, u"C:\\assets"};
+      attributes oa{sizeof(attributes), nullptr, &path, 0, nullptr, nullptr};
+      io_status ios{};
+      void* handle = nullptr;
+      CHECK(open(&handle, 1, &oa, &ios, 7, 1) == 0 && handle && ios.status == 0,
+            "NtOpenFile opens a mounted directory");
+      if (handle) {
+        unicode filter{10, 12, u"*.pak"};
+        unicode ignored{18, 20, u"notes.txt"};
+        alignas(u64) u8 buf[224]{};
+        const auto read32 = [&](size_t offset) {
+          u32 value;
+          memcpy(&value, buf + offset, sizeof(value));
+          return value;
+        };
+        const auto read64 = [&](size_t offset) {
+          u64 value;
+          memcpy(&value, buf + offset, sizeof(value));
+          return value;
+        };
+        const auto call = [&](u32 length, u32 cls, u8 single, const unicode* mask, u8 restart) {
+          return query(handle, nullptr, nullptr, nullptr, &ios, buf, length, cls,
+                       single, mask, restart);
+        };
+        CHECK(call(19, 12, 0, &filter, 0) == 0x80000005u &&
+                  ios.info == 18 && read32(8) == 20,
+              "short buffer reports partial UTF-16 filename and full filename length");
+        CHECK(call(sizeof(buf), 12, 0, &ignored, 0) == 0 && ios.info == 64 &&
+                  read32(0) == 32 && read32(32) == 0 &&
+                  read32(8) == 20 && read32(40) == 20,
+              "directory query resumes with the first wildcard and packs two linked names");
+        const std::u16string first((const char16_t*)(buf + 12), 10);
+        const std::u16string second((const char16_t*)(buf + 44), 10);
+        CHECK((first == u"Level1.pak" && second == u"Level2.PAK") ||
+                  (first == u"Level2.PAK" && second == u"Level1.pak"),
+              "directory results contain the two real mixed-case asset names");
+        CHECK(call(sizeof(buf), 12, 0, nullptr, 0) == 0x80000006u && !ios.info,
+              "directory exhaustion reports STATUS_NO_MORE_FILES");
+        CHECK(query_ex(handle, nullptr, nullptr, nullptr, &ios, buf, sizeof(buf),
+                       3, 3, nullptr) == 0 && read32(0) == 0 &&
+                  read32(60) == 20 && read64(40) == 5 && ios.info == 114,
+              "Ex restart and single-entry flags return file size and a full name");
+        CHECK(close(handle) == 0, "NtClose releases the directory cursor");
+        CHECK(call(sizeof(buf), 12, 0, nullptr, 0) == 0xC0000008u,
+              "closed directory handle reports STATUS_INVALID_HANDLE");
+      }
+    }
+    if (close) {
+      x86_context cpu{};
+      x86_cpu_init(&cpu);
+      constexpr u32 guest = 0x00030000;
+      x86_mem_commit(&cpu, guest, 4096);
+      cpu.regs.esp = guest;
+      const auto call32 = [&](const char* symbol, std::initializer_list<u32> args) {
+        u32 index = 1;
+        for (const u32 arg : args) x86_mem_write32(&cpu, guest + 4 * index++, arg);
+        int nargs = 0, cdecl_call = 0;
+        return x86_dispatch_import(&cpu, -1, "ntdll", symbol, &nargs, &cdecl_call);
+      };
+      const auto write = [&](u32 offset, u32 value) {
+        x86_mem_write32(&cpu, guest + offset, value);
+      };
+      const auto read = [&](u32 offset) { return x86_mem_read32(&cpu, guest + offset); };
+      write(88, 0x11223344);
+      write(96, 24);
+      write(104, guest + 128);
+      write(128, (20u << 16) | 18);
+      write(132, guest + 144);
+      memcpy(cpu.mem.base + guest + 144, u"C:\\assets", 20);
+      const auto open_status = call32("NtOpenFile", {guest + 76, 1, guest + 96, guest + 80, 7, 1});
+      CHECK(open_status == 0 && read(76) && read(80) == 0 && read(88) == 0x11223344,
+            "PE32 NtOpenFile returns a 32-bit handle and an eight-byte status block");
+      if (open_status == 0 && read(76)) {
+        write(168, (12u << 16) | 10);
+        write(172, guest + 176);
+        memcpy(cpu.mem.base + guest + 176, u"*.pak", 12);
+        CHECK(call32("NtQueryDirectoryFileEx", {read(76), 0, 0, 0, guest + 80,
+                  guest + 192, 64, 12, 2, guest + 168}) == 0 &&
+                  read(80) == 0 && read(84) == 32 && read(88) == 0x11223344 &&
+                  read(200) == 20,
+              "PE32 NtQueryDirectoryFileEx returns a real filename without touching adjacent guest memory");
+        close((void*)(uintptr_t)read(76));
+      }
+      x86_mem_free(&cpu);
+    }
+    for (const char* name : {"Level1.pak", "Level2.PAK", "notes.txt"})
+      unlink((asset_dir + "/" + name).c_str());
+    rmdir(asset_dir.c_str());
   }
 
   size_t size = 0;

@@ -37,6 +37,7 @@
 #include "../trt/bridge_res.h"
 #include "../trt/bridge_nvapi.h"
 #include "../trt/iso.h"
+#include "../trt/vfs_remote.h"
 #include "../trt/input.h"
 #include "../trt/images.h"
 #include "../trt/pe.h"
@@ -486,7 +487,7 @@ XINPUT_GAMEPAD keyboard_as_controller() {
 }
 
 void poll_host_gamepads(XINPUT_STATE* pad0_out, bool* pad0_ok_out,
-                        bool starting_guest = false) {
+                        bool starting_guest = false, bool* activity_out = nullptr) {
   XINPUT_STATE states[4]{};
   bool available[4]{};
   int first = -1;
@@ -496,6 +497,18 @@ void poll_host_gamepads(XINPUT_STATE* pad0_out, bool* pad0_ok_out,
   }
   if (pad0_out) *pad0_out = first >= 0 ? states[first] : XINPUT_STATE{};
   if (pad0_ok_out) *pad0_ok_out = first >= 0;
+  if (activity_out) {
+    static u32 previous[4]{};
+    *activity_out = false;
+    for (DWORD idx = 0; idx < 4; ++idx) {
+      const auto& pad = states[idx].Gamepad;
+      const u32 active = available[idx] ? longan::gamepad_activity_mask(
+          pad.wButtons, pad.sThumbLX, pad.sThumbLY, pad.sThumbRX, pad.sThumbRY,
+          pad.bLeftTrigger, pad.bRightTrigger) : 0;
+      *activity_out |= longan::new_gamepad_activity(previous[idx], active);
+      previous[idx] = active;
+    }
+  }
 
   // The launcher uses the first available physical controller. The guest
   // retains Windows slot numbers and has one translation route at a time.
@@ -1237,6 +1250,7 @@ void host_exit_trap(int code) {
 }
 
 static void describe_fault_pc(uintptr_t pc, char* out, size_t cap) {
+  const char* domain = "HOST";
   const char* module = "unknown";
   uintptr_t offset = pc;
   char native_name[MAX_PATH]{};
@@ -1245,17 +1259,27 @@ static void describe_fault_pc(uintptr_t pc, char* out, size_t cap) {
     offset = pc - reinterpret_cast<uintptr_t>(memory.AllocationBase);
     const char* guest = trt_images_name(memory.AllocationBase);
     if (guest) {
+      domain = "GUEST";
       module = guest;
+    } else if (GetModuleFileNameA(static_cast<HMODULE>(memory.AllocationBase),
+                                  native_name, sizeof(native_name))) {
+      domain = "HOST";
+      const char* leaf = strrchr(native_name, '\\');
+      module = leaf ? leaf + 1 : native_name;
     } else {
-      if (GetModuleFileNameA(static_cast<HMODULE>(memory.AllocationBase),
-                             native_name, sizeof(native_name))) {
-        const char* leaf = strrchr(native_name, '\\');
-        module = leaf ? leaf + 1 : native_name;
+      const DWORD prot = memory.Protect & 0xFF;
+      if (prot == PAGE_EXECUTE || prot == PAGE_EXECUTE_READ ||
+          prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY) {
+        domain = "JIT";
+        module = "dynamic_jit";
+      } else {
+        domain = "HOST";
+        module = "anon_mem";
       }
     }
   }
 
-  snprintf(out, cap, "%s+0x%llx (pc=%p)", module,
+  snprintf(out, cap, "[%s] %s+0x%llx (pc=%p)", domain, module,
            static_cast<unsigned long long>(offset), reinterpret_cast<void*>(pc));
 }
 
@@ -1862,6 +1886,8 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
                  &uwp_log,       &uwp_register_unwind, &uwp_unregister_unwind};
   trt_set_vmem_hooks(&uwp_reserve, &uwp_commit, &uwp_decommit);
   trt_va_enable_deferred_data(1);
+  const int def_thresh = longan::trt_settings_deferred_vmem_threshold_mb();
+  trt_va_set_deferred_threshold((def_thresh > 0 ? (size_t)def_thresh : 16ULL) * 1024 * 1024);
   trt_bridge_boot(&be);
   trt_bridge_register_kernel32();
   trt_bridge_register_nvapi();  // nvapi/nvml/atiadl honest not-supported stubs
@@ -1925,7 +1951,10 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
       longan::log_line("profile: RACCOIN save directory could not be created");
   }
   trt_vfs_mount("c:", drive_c.c_str());
+  static const u16 k_def_hive_path[] = {'c', ':', '\\', 'r', 'e', 'g', 'i', 's', 't', 'r', 'y', '.', 'h', 'i', 'v', 'e', 0};
+  trt_registry_set_hive_path(k_def_hive_path);
   trt_vfs_mount("z:", game_dir.c_str());
+  trt_vfs_remote_init(game_dir.c_str());
   // Clear the prior launch's disc before resolving this title's dependencies.
   trt_vfs_unmount_image("d:");
   // A game can ship its own defaults. The writable profile for this source
@@ -1960,6 +1989,84 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
                  need.c_str());
       }
       longan::log_line(pline);
+    }
+
+    // Mod overlay arming: loose-file overrides and mod loader subtree redirects
+    trt_vfs_clear_mod_overlays();
+    if (longan::trt_settings_mods_enabled()) {
+      std::string mprofile = longan::trt_settings_mod_profile();
+      std::string mpath = longan::trt_settings_mod_path();
+      if (mprofile.empty()) {
+        const std::string pfiles[] = {
+          titles_dir + "\\mod_profile.txt",
+          g_local_state + "\\mod_profile.txt"
+        };
+        for (const auto& pf : pfiles) {
+          FILE* fp = fopen(pf.c_str(), "rb");
+          if (fp) {
+            char pbuf[256] = {};
+            if (fgets(pbuf, sizeof(pbuf), fp)) {
+              size_t plen = strlen(pbuf);
+              while (plen > 0 && (pbuf[plen-1] == '\r' || pbuf[plen-1] == '\n' || pbuf[plen-1] == ' '))
+                pbuf[--plen] = 0;
+              mprofile = pbuf;
+            }
+            fclose(fp);
+            if (!mprofile.empty()) break;
+          }
+        }
+      }
+
+      std::string candidate_dir;
+      int is_dir = 0;
+      if (!mpath.empty() && trt_vfs_stat(mpath.c_str(), &is_dir, nullptr) == 0 && is_dir) {
+        candidate_dir = mpath;
+      } else {
+        const std::string p_name = mprofile.empty() ? "default" : mprofile;
+        const std::string checks[] = {
+          titles_dir + "\\mods\\" + p_name,
+          titles_dir + "\\mods",
+          game_dir + "\\mods\\" + p_name,
+          game_dir + "\\mods",
+          g_local_state + "\\mods\\" + name + "\\" + p_name,
+          g_local_state + "\\mods\\" + p_name
+        };
+        for (const auto& c : checks) {
+          if (trt_vfs_stat(c.c_str(), &is_dir, nullptr) == 0 && is_dir) {
+            candidate_dir = c;
+            break;
+          }
+        }
+      }
+
+      if (!candidate_dir.empty()) {
+        trt_vfs_set_mod_profile(mprofile.empty() ? "default" : mprofile.c_str());
+        trt_vfs_mount_mod_overlay("z:", candidate_dir.c_str(), 0);
+
+        std::string sub_mods = candidate_dir + "/Mods";
+        if (trt_vfs_stat(sub_mods.c_str(), &is_dir, nullptr) != 0)
+          sub_mods = candidate_dir + "/shimloader/mod";
+        if (trt_vfs_stat(sub_mods.c_str(), &is_dir, nullptr) == 0 && is_dir) {
+          trt_vfs_mount_mod_overlay("z:\\Mods", sub_mods.c_str(), 1);
+        }
+
+        std::string sub_paks = candidate_dir + "/LogicMods";
+        if (trt_vfs_stat(sub_paks.c_str(), &is_dir, nullptr) != 0)
+          sub_paks = candidate_dir + "/shimloader/pak";
+        if (trt_vfs_stat(sub_paks.c_str(), &is_dir, nullptr) == 0 && is_dir) {
+          trt_vfs_mount_mod_overlay("z:\\LogicMods", sub_paks.c_str(), 1);
+        }
+
+        std::string sub_bepinex = candidate_dir + "/BepInEx";
+        if (trt_vfs_stat(sub_bepinex.c_str(), &is_dir, nullptr) == 0 && is_dir) {
+          trt_vfs_mount_mod_overlay("z:\\BepInEx", sub_bepinex.c_str(), 1);
+        }
+
+        char mline[600];
+        snprintf(mline, sizeof(mline), "profile: mod overlay armed (profile='%s', dir='%s')",
+                 trt_vfs_get_mod_profile(), candidate_dir.c_str());
+        longan::log_line(mline);
+      }
     }
   }
   // A game that ships on a disc image: mount it as D: (read-only, lazily
@@ -2905,7 +3012,6 @@ struct tiramisu_host
                              static_cast<int>(sc.height / 2));
 
     m_kd = window.KeyDown([](CoreWindow const&, KeyEventArgs const& a) {
-      g_controller_active.store(false);
       if (g_native_input.keyboard_active() && g_guest_running.load()) return;
       static bool logged = false;
       if (!logged) {
@@ -2913,6 +3019,7 @@ struct tiramisu_host
         longan::log_line("input: physical keyboard event received");
       }
       const auto s = a.KeyStatus();
+      if (!s.WasKeyDown) g_controller_active.store(false);
       const u16 vk = disambiguate_modifier_vk((u16)a.VirtualKey(),
                                               (u16)s.ScanCode,
                                               s.IsExtendedKey);
@@ -3027,9 +3134,11 @@ struct tiramisu_host
       const bool focused = a.WindowActivationState() != CoreWindowActivationState::Deactivated;
       longan::log_line(focused ? "input: CoreWindow activated" : "input: CoreWindow deactivated");
       g_input_focused = focused;
-      if (!focused) {
-        trt_input_release_all();
+      if (focused) {
+        g_native_input.resume();
+      } else {
         g_native_input.suspend();
+        trt_input_release_all();
       }
       if (g_guest_running.load()) {
         trt_msg_post(0x001Cu /*WM_ACTIVATEAPP*/, focused ? 1 : 0, 0);
@@ -3687,7 +3796,7 @@ struct tiramisu_host
             }
           }
           const u16 vk = disambiguate_modifier_vk(raw_vk, scan, ext);
-          g_controller_active.store(false);
+          if (!status.WasKeyDown) g_controller_active.store(false);
           g_interceptor_kbd_active.store(true);
           g_native_input.notify_interceptor_key(vk);
           g_native_input.notify_interceptor_key(raw_vk);
@@ -3723,7 +3832,6 @@ struct tiramisu_host
             }
           }
           const u16 vk = disambiguate_modifier_vk(raw_vk, scan, ext);
-          g_controller_active.store(false);
           g_interceptor_kbd_active.store(true);
           g_native_input.notify_interceptor_key(vk);
           g_native_input.notify_interceptor_key(raw_vk);
@@ -3831,7 +3939,8 @@ struct tiramisu_host
       // ---- controller & keyboard launcher navigation ----
       XINPUT_STATE xs{};
       bool pad_ok = false;
-      poll_host_gamepads(&xs, &pad_ok);
+      bool pad_activity = false;
+      poll_host_gamepads(&xs, &pad_ok, false, &pad_activity);
       {
         static bool d_up = false, d_dn = false, d_lt = false, d_rt = false,
                     a_btn = false, b_btn = false, x_btn = false, y_btn = false,
@@ -3854,7 +3963,15 @@ struct tiramisu_host
         // Adaptive Controller vs KBM detection + CoreWindow::PointerPosition + Win32 GetCursorPos fallback:
         const ULONGLONG now_input_ms = GetTickCount64();
         if (g_input_focused) {
-          if (g_native_input.mouse_active_recent(300)) record_physical_pointer(now_input_ms);
+          static ULONGLONG last_native_mouse = 0, last_native_key = 0;
+          const auto native_mouse = g_native_input.last_mouse_activity();
+          const auto native_key = g_native_input.last_keyboard_activity();
+          if (native_mouse && native_mouse != last_native_mouse)
+            record_physical_pointer(now_input_ms);
+          if (native_key && native_key != last_native_key)
+            g_controller_active.store(false);
+          last_native_mouse = native_mouse;
+          last_native_key = native_key;
           const bool relative_active = relative_pointer_active(now_input_ms);
           const bool native_buttons = g_native_input.mouse_active_recent(300);
           bool core_pointer_recent = longan::pointer_event_recent(
@@ -3955,34 +4072,8 @@ struct tiramisu_host
           g_host_mouse_present.store(true);
           longan::log_line("input: mouse connected -> hardware pointer active");
         }
-        if (g_native_input.mouse_active_recent(300) || g_native_input.keyboard_active() ||
-            (!pad_ok && (g_native_input.mouse_connected() ||
-                         g_native_input.keyboard_connected()))) {
-          g_controller_active.store(false);
-        }
-        // Any keyboard launcher key switches to KBM mode
-        if (launcher_key(0x09) || launcher_key(0x0D) || launcher_key(0x1B) ||
-            launcher_key(0x20) || launcher_key(0x25) || launcher_key(0x26) ||
-            launcher_key(0x27) || launcher_key(0x28) || launcher_key('W') ||
-            launcher_key('A') || launcher_key('S') || launcher_key('D')) {
-          g_controller_active.store(false);
-        }
-        // Real gamepad input switches back to Controller mode (high stick
-        // threshold of 20000 prevents stick drift from hiding the mouse cursor)
-        if (pad_ok) {
-          const bool pad_input =
-              (b != 0) ||
-              std::abs((int)xs.Gamepad.sThumbLX) > 20000 ||
-              std::abs((int)xs.Gamepad.sThumbLY) > 20000 ||
-              std::abs((int)xs.Gamepad.sThumbRX) > 20000 ||
-              std::abs((int)xs.Gamepad.sThumbRY) > 20000 ||
-              xs.Gamepad.bLeftTrigger > 80 ||
-              xs.Gamepad.bRightTrigger > 80;
-          if (pad_input) g_controller_active.store(true);
-        } else {
-          // If no controller is connected at all, default to KBM + visible cursor!
-          g_controller_active.store(false);
-        }
+        if (!pad_ok) g_controller_active.store(false);
+        else if (pad_activity) g_controller_active.store(true);
         longan::ui_set_input_mode(g_controller_active.load(), pad_ok);
         {
           int pmx = -1000, pmy = -1000;
@@ -5253,6 +5344,11 @@ static LONG WINAPI startup_veh_filter(EXCEPTION_POINTERS* ep) {
     ::SetLastError(prior_error);
     if (resumed) return EXCEPTION_CONTINUE_EXECUTION;
   }
+  if (code == 0x80000001 /* STATUS_GUARD_PAGE_VIOLATION */) {
+    // PAGE_GUARD: raise once, strip the guard bit, continue execution.
+    trt_core_log("veh: STATUS_GUARD_PAGE_VIOLATION -> continuing (guard page hit)");
+    return EXCEPTION_CONTINUE_EXECUTION;
+  }
   if (code == 0x406D1388 /* SetThreadName */ ||
       code == 0x000006BA /* RPC_S_SERVER_UNAVAILABLE */ ||
       code == 0x000006BE /* RPC_S_CALL_FAILED */ ||
@@ -5284,9 +5380,18 @@ static LONG WINAPI startup_veh_filter(EXCEPTION_POINTERS* ep) {
              (unsigned long)code, ep->ExceptionRecord->ExceptionAddress);
   }
 
+  // Cap per-session startup crash log entries so an exception storm cannot
+  // fill LocalState or stall the process on synchronous fopen/fflush.
+  static std::atomic<unsigned> veh_log_count{0};
+  const unsigned logged_n = veh_log_count.fetch_add(1, std::memory_order_relaxed);
+  if (logged_n >= 64) {
+    recording.clear(std::memory_order_release);
+    return EXCEPTION_CONTINUE_SEARCH;
+  }
+
   std::string crash_path = g_local_state.empty() ? "tiramisu_startup_crash.log"
                                                  : (g_local_state + "\\tiramisu_startup_crash.log");
-  FILE* fp = fopen(crash_path.c_str(), "a");
+  FILE* fp = fopen(crash_path.c_str(), logged_n == 0 ? "w" : "a");
   if (fp) {
     fputs(buf, fp);
     if (ep->ContextRecord) {
@@ -5303,17 +5408,17 @@ static LONG WINAPI startup_veh_filter(EXCEPTION_POINTERS* ep) {
       if (::GetCurrentThreadId() == g_guest_tid) {
         void* const active_tls = reinterpret_cast<void*>(__readgsqword(0x58));
         void* const guest_tls = trt_guest_tls_array();
-        fprintf(fp, "  TLS: active=%p guest=%p\n", active_tls, guest_tls);
+        fprintf(fp, "  TLS: active=%p guest=%p proc_heap=%p\n",
+                active_tls, guest_tls, ::GetProcessHeap());
       }
 
-      DWORD64 frames[12]{};
-      const int count = capture_fault_stack(ep->ContextRecord, frames, 12);
+      DWORD64 frames[20]{};
+      const int count = capture_fault_stack(ep->ContextRecord, frames, 20);
       for (int i = 0; i < count; ++i) {
         const auto pc = static_cast<uintptr_t>(frames[i]);
-        MEMORY_BASIC_INFORMATION page{};
-        ::VirtualQuery(reinterpret_cast<void*>(pc), &page, sizeof(page));
-        fprintf(fp, "  FRAME %d: pc=%p allocation=%p\n", i,
-                reinterpret_cast<void*>(pc), page.AllocationBase);
+        char where[256]{};
+        describe_fault_pc(pc, where, sizeof(where));
+        fprintf(fp, "  FRAME %d: %s\n", i, where);
       }
 
       if (ep->ExceptionRecord->NumberParameters >= 2) {
@@ -5352,6 +5457,42 @@ static LONG WINAPI startup_veh_filter(EXCEPTION_POINTERS* ep) {
     }
     fflush(fp);
     fclose(fp);
+  }
+  if (!g_local_state.empty()) {
+    longan::crash_report_input rep;
+    char why[352];
+    char top_where[256] = "unknown";
+    if (ep->ExceptionRecord) {
+      describe_fault_pc(reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress),
+                        top_where, sizeof(top_where));
+    }
+    snprintf(why, sizeof(why), "startup veh fault: 0x%08lx at %s",
+             (unsigned long)code, top_where);
+    rep.reason = why;
+    if (ep->ContextRecord) {
+      const CONTEXT& c = *ep->ContextRecord;
+      char d[512];
+      snprintf(d, sizeof(d),
+               "rip=%llx rsp=%llx rbp=%llx rax=%llx\n"
+               "rbx=%llx rcx=%llx rdx=%llx rsi=%llx\n"
+               "rdi=%llx r8=%llx r9=%llx r10=%llx\n"
+               "r11=%llx r12=%llx r13=%llx r14=%llx r15=%llx",
+               (unsigned long long)c.Rip, (unsigned long long)c.Rsp,
+               (unsigned long long)c.Rbp, (unsigned long long)c.Rax,
+               (unsigned long long)c.Rbx, (unsigned long long)c.Rcx,
+               (unsigned long long)c.Rdx, (unsigned long long)c.Rsi,
+               (unsigned long long)c.Rdi, (unsigned long long)c.R8,
+               (unsigned long long)c.R9, (unsigned long long)c.R10,
+               (unsigned long long)c.R11, (unsigned long long)c.R12,
+               (unsigned long long)c.R13, (unsigned long long)c.R14,
+               (unsigned long long)c.R15);
+      rep.detail = d;
+    }
+    rep.settings_ini = longan::settings_get().to_ini();
+    char tail[8192] = {};
+    longan::log_get_recent(tail, sizeof(tail));
+    rep.log_tail = tail;
+    longan::crash_report_write(g_local_state, rep);
   }
   longan::log_line(buf);
   recording.clear(std::memory_order_release);
@@ -5460,6 +5601,25 @@ int __stdcall wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
           {
             char lc[256];
             snprintf(lc, sizeof(lc), "lifecycle: resumed - inputs re-polled game=%s",
+                     g_running_game_name.empty() ? "(none)" : g_running_game_name.c_str());
+            longan::log_line(lc);
+          }
+        });
+    winrt::Windows::ApplicationModel::Core::CoreApplication::EnteredBackground(
+        [](auto&&, auto&&) {
+          trt_input_release_all();
+          {
+            char lc[256];
+            snprintf(lc, sizeof(lc), "lifecycle: entered background - inputs released game=%s",
+                     g_running_game_name.empty() ? "(none)" : g_running_game_name.c_str());
+            longan::log_line(lc);
+          }
+        });
+    winrt::Windows::ApplicationModel::Core::CoreApplication::LeavingBackground(
+        [](auto&&, auto&&) {
+          {
+            char lc[256];
+            snprintf(lc, sizeof(lc), "lifecycle: leaving background game=%s",
                      g_running_game_name.empty() ? "(none)" : g_running_game_name.c_str());
             longan::log_line(lc);
           }

@@ -264,6 +264,8 @@ int run_small_budget_probe() {
     CHECK(trt_mem_budget_committed() == c_before &&
               trt_mem_budget_reserved() == va_before,
           "release discharges both commit and VA");
+    CHECK(trt_mem_budget_va_bytes() >= 1048576ULL * MB,
+          "default VA budget is at least 1 TB (accommodates 64GB pointer compression cages)");
   }
 
   // --- mapped views join the same ledger ---

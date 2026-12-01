@@ -105,12 +105,12 @@ std::vector<mapped_view> g_views;
 // registry touch (map / flush / unmap), so stamp order == recency order.
 u64 g_map_clock = 0;
 
-// Ceiling: 64 live views by default, TRT_MAX_MAPS overrides (parsed once,
-// clamped 8..4096). Streaming games that leak views hit this valve instead of
-// eating the console's whole memory budget.
+// Ceiling: 256 live views by default, TRT_MAX_MAPS overrides (parsed once,
+// clamped 8..4096). Streaming games that open many asset archives hit this
+// ceiling only under severe leakage instead of thrashing the LRU cache.
 unsigned view_ceiling() {
   static const unsigned ceiling = [] {
-    unsigned v = 64;
+    unsigned v = 256;
     const char* s = std::getenv("TRT_MAX_MAPS");
     if (s && s[0]) {
       char* end = nullptr;

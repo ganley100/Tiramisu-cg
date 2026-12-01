@@ -526,8 +526,40 @@ void* TRT_GUEST_ABI trt_CreateEllipticRgn(int x1, int y1, int x2, int y2) {
   return trt_CreateRectRgn(x1, y1, x2, y2);
 }
 int TRT_GUEST_ABI trt_CombineRgn(void* hrgnDst, void* hrgnSrc1, void* hrgnSrc2, int iMode) {
-  (void)hrgnDst; (void)hrgnSrc1; (void)hrgnSrc2; (void)iMode;
-  return 2;  // SIMPLEREGION
+  gdi_obj* dst = obj_by_handle((u32)(uintptr_t)hrgnDst);
+  gdi_obj* s1 = obj_by_handle((u32)(uintptr_t)hrgnSrc1);
+  gdi_obj* s2 = obj_by_handle((u32)(uintptr_t)hrgnSrc2);
+  if (!dst || dst->type != TRT_GDI_OBJ_REGION || !s1 || s1->type != TRT_GDI_OBJ_REGION) {
+    log_line("gdi32: CombineRgn(bad handle) -> ERROR");
+    return 0;
+  }
+  if (iMode == 5) { // RGN_COPY
+    dst->rg_l = s1->rg_l; dst->rg_t = s1->rg_t;
+    dst->rg_r = s1->rg_r; dst->rg_b = s1->rg_b;
+  } else if (iMode == 1) { // RGN_AND
+    if (!s2 || s2->type != TRT_GDI_OBJ_REGION) return 0;
+    dst->rg_l = (s1->rg_l > s2->rg_l) ? s1->rg_l : s2->rg_l;
+    dst->rg_t = (s1->rg_t > s2->rg_t) ? s1->rg_t : s2->rg_t;
+    dst->rg_r = (s1->rg_r < s2->rg_r) ? s1->rg_r : s2->rg_r;
+    dst->rg_b = (s1->rg_b < s2->rg_b) ? s1->rg_b : s2->rg_b;
+  } else if (iMode == 2) { // RGN_OR
+    if (!s2 || s2->type != TRT_GDI_OBJ_REGION) return 0;
+    dst->rg_l = (s1->rg_l < s2->rg_l) ? s1->rg_l : s2->rg_l;
+    dst->rg_t = (s1->rg_t < s2->rg_t) ? s1->rg_t : s2->rg_t;
+    dst->rg_r = (s1->rg_r > s2->rg_r) ? s1->rg_r : s2->rg_r;
+    dst->rg_b = (s1->rg_b > s2->rg_b) ? s1->rg_b : s2->rg_b;
+  } else if (iMode == 4) { // RGN_DIFF (s1 - s2)
+    if (!s2 || s2->type != TRT_GDI_OBJ_REGION) return 0;
+    if (s2->rg_l <= s1->rg_l && s2->rg_t <= s1->rg_t &&
+        s2->rg_r >= s1->rg_r && s2->rg_b >= s1->rg_b) {
+      dst->rg_l = dst->rg_t = dst->rg_r = dst->rg_b = 0;
+    } else {
+      dst->rg_l = s1->rg_l; dst->rg_t = s1->rg_t;
+      dst->rg_r = s1->rg_r; dst->rg_b = s1->rg_b;
+    }
+  }
+  if (dst->rg_r <= dst->rg_l || dst->rg_b <= dst->rg_t) return 1; // NULLREGION
+  return 2; // SIMPLEREGION
 }
 int TRT_GUEST_ABI trt_OffsetRgn(void* hrgn, int x, int y) {
   gdi_obj* o = obj_by_handle((u32)(uintptr_t)hrgn);
@@ -540,12 +572,30 @@ int TRT_GUEST_ABI trt_OffsetRgn(void* hrgn, int x, int y) {
   return 2;
 }
 int TRT_GUEST_ABI trt_PtInRegion(void* hrgn, int x, int y) {
-  (void)hrgn; (void)x; (void)y;
-  return 1;
+  gdi_obj* o = obj_by_handle((u32)(uintptr_t)hrgn);
+  if (!o || o->type != TRT_GDI_OBJ_REGION) {
+    log_line("gdi32: PtInRegion(bad handle) -> 0");
+    return 0;
+  }
+  if (o->rg_r <= o->rg_l || o->rg_b <= o->rg_t) return 0;
+  return (x >= o->rg_l && x < o->rg_r && y >= o->rg_t && y < o->rg_b) ? 1 : 0;
 }
 int TRT_GUEST_ABI trt_RectInRegion(void* hrgn, const void* lprect) {
-  (void)hrgn; (void)lprect;
-  return 1;
+  if (!lprect) return 0;
+  gdi_obj* o = obj_by_handle((u32)(uintptr_t)hrgn);
+  if (!o || o->type != TRT_GDI_OBJ_REGION) {
+    log_line("gdi32: RectInRegion(bad handle) -> 0");
+    return 0;
+  }
+  if (o->rg_r <= o->rg_l || o->rg_b <= o->rg_t) return 0;
+  const i32* r = (const i32*)lprect;
+  i32 rl = r[0], rt = r[1], rr = r[2], rb = r[3];
+  if (rr <= rl || rb <= rt) return 0;
+  i32 il = (rl > o->rg_l) ? rl : o->rg_l;
+  i32 it = (rt > o->rg_t) ? rt : o->rg_t;
+  i32 ir = (rr < o->rg_r) ? rr : o->rg_r;
+  i32 ib = (rb < o->rg_b) ? rb : o->rg_b;
+  return (ir > il && ib > it) ? 1 : 0;
 }
 int TRT_GUEST_ABI trt_GetRgnBox(void* hrgn, void* lprc) {
   gdi_obj* o = obj_by_handle((u32)(uintptr_t)hrgn);
@@ -1409,7 +1459,41 @@ void* TRT_GUEST_ABI trt_GetCurrentObject(void* hdc, u32 type) {
 }
 
 int TRT_GUEST_ABI trt_GetObjectW(void* handle, int cap, void* out) {
-  gdi_obj* o = obj_by_handle((u32)(uintptr_t)handle);
+  const u32 h = (u32)(uintptr_t)handle;
+  // Handle stock font objects (OEM_FIXED_FONT=10, ANSI_FIXED_FONT=11, ANSI_VAR_FONT=12,
+  // SYSTEM_FONT=13, DEVICE_DEFAULT_FONT=14, SYSTEM_FIXED_FONT=16, DEFAULT_GUI_FONT=17)
+  if ((h >= 0x80000019u && h <= 0x8000001Eu) || h == 0x80000020u || h == 0x80000021u) {
+    constexpr int k_logfontw_bytes = 92;
+    if (!out) return k_logfontw_bytes;
+    if (cap < k_logfontw_bytes) return 0;
+    u8* d = (u8*)out;
+    memset(d, 0, k_logfontw_bytes);
+    *(i32*)(d + 0) = -12;  // lfHeight
+    *(i32*)(d + 4) = 0;    // lfWidth
+    *(i32*)(d + 16) = 400; // lfWeight (FW_NORMAL)
+    d[23] = 1;             // lfCharSet (DEFAULT_CHARSET)
+    d[26] = 5;             // lfQuality (CLEARTYPE_QUALITY)
+    const wchar_t* face = L"Segoe UI";
+    u16* dst_face = (u16*)(d + 28);
+    for (int i = 0; face[i] && i < 31; ++i) dst_face[i] = (u16)face[i];
+    return k_logfontw_bytes;
+  }
+  // Handle stock brush objects (WHITE_BRUSH..BLACK_BRUSH, NULL_BRUSH, DC_BRUSH)
+  if ((h >= 0x80000010u && h <= 0x80000014u) || h == 0x80000005u || h == 0x80000022u) {
+    struct win64_logbrush {
+      u32 lbStyle;
+      u32 lbColor;
+      u64 lbHatch;
+    };
+    if (!out) return (int)sizeof(win64_logbrush);
+    if (cap < (int)sizeof(win64_logbrush)) return 0;
+    win64_logbrush* b = (win64_logbrush*)out;
+    b->lbStyle = (h == 0x80000005u) ? 1 : 0;  // BS_HOLLOW / BS_SOLID
+    b->lbColor = obj_color(handle, 0);
+    b->lbHatch = 0;
+    return (int)sizeof(win64_logbrush);
+  }
+  gdi_obj* o = obj_by_handle(h);
   if (!o) return 0;
   if (o->type == TRT_GDI_OBJ_BITMAP) {
     // Win64 BITMAP struct is 32 bytes: bmType(4), bmWidth(4), bmHeight(4),
@@ -1445,7 +1529,26 @@ int TRT_GUEST_ABI trt_GetObjectW(void* handle, int cap, void* out) {
 // part, lfFaceName[32] as bytes). Putty queries its font this way and a
 // fail-visible 0 makes it fall back to bogus metrics.
 int TRT_GUEST_ABI trt_GetObjectA(void* handle, int cap, void* out) {
-  gdi_obj* o = obj_by_handle((u32)(uintptr_t)handle);
+  const u32 h = (u32)(uintptr_t)handle;
+  if ((h >= 0x80000019u && h <= 0x8000001Eu) || h == 0x80000020u || h == 0x80000021u) {
+    constexpr int k_logfonta_bytes = 60;
+    if (!out) return k_logfonta_bytes;
+    if (cap < k_logfonta_bytes) return 0;
+    u8* d = (u8*)out;
+    memset(d, 0, k_logfonta_bytes);
+    *(i32*)(d + 0) = -12;  // lfHeight
+    *(i32*)(d + 4) = 0;    // lfWidth
+    *(i32*)(d + 16) = 400; // lfWeight
+    d[23] = 1;             // lfCharSet
+    d[26] = 5;             // lfQuality
+    const char* face = "Segoe UI";
+    for (int i = 0; face[i] && i < 31; ++i) d[28 + i] = (u8)face[i];
+    return k_logfonta_bytes;
+  }
+  if ((h >= 0x80000010u && h <= 0x80000014u) || h == 0x80000005u || h == 0x80000022u) {
+    return trt_GetObjectW(handle, cap, out);
+  }
+  gdi_obj* o = obj_by_handle(h);
   if (o && o->type == TRT_GDI_OBJ_BITMAP) return trt_GetObjectW(handle, cap, out);
   if (o && o->type == TRT_GDI_OBJ_FONT) {
     constexpr int k_logfonta_bytes = 60;

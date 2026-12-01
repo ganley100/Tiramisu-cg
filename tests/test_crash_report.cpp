@@ -124,6 +124,15 @@ int main() {
   CHECK(body.find("---- log tail ----") != std::string::npos, "log section present");
   CHECK(body.find("guest entry") != std::string::npos, "log tail carried");
 
+  longan::crash_report_input sensitive_in;
+  sensitive_in.reason = "test privacy scrub";
+  sensitive_in.log_tail = "path: C:\\Users\\Administrator\\Games\\app.exe\nauth: token=secret12345 active\n";
+  const std::string sens_path = longan::crash_report_write(local_state, sensitive_in, 5);
+  const std::string sens_body = slurp(sens_path);
+  CHECK(sens_body.find("<path>\\app.exe") != std::string::npos, "path sanitized to <path>\\app.exe");
+  CHECK(sens_body.find("Administrator") == std::string::npos, "user directory not leaked");
+  CHECK(sens_body.find("secret12345") == std::string::npos, "credential token not leaked");
+
   longan::crash_report_input bare;
   bare.reason = "guest fault: 0x80000003 at unknown";
   const std::string bare_path = longan::crash_report_write(local_state, bare, 2);

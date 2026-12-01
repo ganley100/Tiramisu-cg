@@ -2722,6 +2722,11 @@ u32 TRT_STDCALL trt_ExitThread(u32 code) {
              current_tid(), code);
     trt_core_log(ml);
   }
+  // Restore the OS-owned TEB->ThreadLocalStoragePointer before ::ExitThread:
+  // ::ExitThread bypasses trt_call_guest_img's SEH __finally, so leaving our
+  // calloc'd guest TLS array in gs:[0x58] makes ntdll!LdrShutdownThread try
+  // to RtlFreeHeap(guest_tls) -> 0xC0000005 + recursive GetLastError fault!
+  trt_restore_native_tls();
   ExitThread(code);
 #else
   {
@@ -5231,8 +5236,8 @@ int TRT_STDCALL trt_GetQueuedCompletionStatusEx(u64 port, void* entries,
 
 int TRT_STDCALL trt_GetOverlappedResultEx(void* h, void* ovl, u32* bytes,
                                           u32 ms, int alertable) {
-  extern void* trt_file_os(void* h);
-  if (!trt_file_os(h) || !ovl) {
+  extern int trt_file_is_regular_open(void* h);
+  if (!trt_file_is_regular_open(h) || !ovl) {
     trt_SetLastError(6);
     return 0;
   }
@@ -5486,6 +5491,7 @@ void WINAPI win_fiber_entry(LPVOID raw) {
   if (gf && gf->start) {
     win_call_guest_seh(gf->start, (u64)(uintptr_t)gf->param);
   }
+  trt_restore_native_tls();
   ::ExitThread(0);
 }
 #else
@@ -5607,6 +5613,7 @@ void TRT_STDCALL trt_DeleteFiber(void* fiber_ptr) {
     delete gf;
     init_host_fiber_procs();
     if (g_hf_procs.Del && osf) g_hf_procs.Del(osf);
+    trt_restore_native_tls();
     ::ExitThread(0);
 #else
     free(gf->stack);

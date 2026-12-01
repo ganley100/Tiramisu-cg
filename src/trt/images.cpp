@@ -566,7 +566,9 @@ const char* trt_images_synth_name(void* handle) {
 static bool is_forced_builtin_module(const char* name) {
   const char* base = base_name(name);
   return ieq(base, "steam_api64.dll") ||
-         ieq(base, "steam_api.dll");
+         ieq(base, "steam_api.dll") ||
+         ieq(base, "amd_ags_x64.dll") ||
+         ieq(base, "amd_ags_x86.dll");
 }
 
 // Try to load a DLL the game ships with us (from the game's directory).
@@ -936,6 +938,47 @@ u64 trt_call_guest(void* fn, u64 a, u64 b, u64 c, u64 d) {
   return r;
 }
 
+#if defined(_WIN32)
+namespace {
+thread_local void** g_saved_native_tls = nullptr;
+}  // namespace
+
+void trt_restore_native_tls(void) {
+  if (!g_saved_native_tls) return;
+  auto* const teb_tls_slot = reinterpret_cast<void** volatile*>(
+      __readgsqword(0x30) + 0x58);
+  *teb_tls_slot = g_saved_native_tls;
+  g_saved_native_tls = nullptr;
+}
+
+extern "C" void** trt_enter_native_tls(void) {
+  void** const native = g_saved_native_tls;
+  if (!native) return nullptr;
+  auto* const teb_tls_slot = reinterpret_cast<void** volatile*>(
+      __readgsqword(0x30) + 0x58);
+  void** const cur = *teb_tls_slot;
+  if (!cur || cur == native) return nullptr;
+  *teb_tls_slot = native;
+  return cur;
+}
+
+extern "C" void trt_leave_native_tls(void** saved_guest) {
+  if (!saved_guest) return;
+  auto* const teb_tls_slot = reinterpret_cast<void** volatile*>(
+      __readgsqword(0x30) + 0x58);
+  void** const cur_native = *teb_tls_slot;
+  if (cur_native && cur_native != saved_guest) {
+    g_saved_native_tls = cur_native;
+    trt_guest_tls_bind_host_slots(cur_native, saved_guest);
+  }
+  *teb_tls_slot = saved_guest;
+}
+#else
+void trt_restore_native_tls(void) {}
+extern "C" void** trt_enter_native_tls(void) { return nullptr; }
+extern "C" void trt_leave_native_tls(void** saved_guest) { (void)saved_guest; }
+#endif
+
 u64 trt_call_guest_img(void* fn, trt_image* img, u64 a, u64 b, u64 c, u64 d) {
   if (!fn) return 0;
 #if defined(_WIN32)
@@ -944,18 +987,17 @@ u64 trt_call_guest_img(void* fn, trt_image* img, u64 a, u64 b, u64 c, u64 d) {
   // array with native static TLS pointers preserved in the reserved prefix.
   (void)img;
   void** guest_tls = trt_guest_tls_array();
-  static thread_local void** native_tls = nullptr;
   // NT_TIB.Self points at the actual TEB, even while its TLS vector is
   // temporarily replaced. Use SEH cleanup since a guest can fault or exit
   // through the host's nonlocal exit trap.
   auto* const teb_tls_slot = reinterpret_cast<void** volatile*>(
       __readgsqword(0x30) + 0x58);
   void** const saved = *teb_tls_slot;
-  const bool outer = native_tls == nullptr;
-  if (outer) native_tls = saved;
+  const bool outer = g_saved_native_tls == nullptr;
+  if (outer) g_saved_native_tls = saved;
   const bool swapped = guest_tls && saved != guest_tls;
   if (swapped) {
-    trt_guest_tls_bind_host_slots(native_tls, guest_tls);
+    trt_guest_tls_bind_host_slots(g_saved_native_tls, guest_tls);
     *teb_tls_slot = guest_tls;
   }
   using guest_fn = u64 (*)(u64, u64, u64, u64);
@@ -963,7 +1005,7 @@ u64 trt_call_guest_img(void* fn, trt_image* img, u64 a, u64 b, u64 c, u64 d) {
     return reinterpret_cast<guest_fn>(fn)(a, b, c, d);
   } __finally {
     if (swapped) *teb_tls_slot = saved;
-    if (outer) native_tls = nullptr;
+    if (outer) g_saved_native_tls = nullptr;
   }
 #else
   // Linux test harness: the host is SysV, the guest is Win64. Marshal

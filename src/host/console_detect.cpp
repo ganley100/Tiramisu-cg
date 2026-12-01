@@ -14,6 +14,7 @@
 #include <fstream>
 #include <mutex>
 #include <sstream>
+#include <string_view>
 
 #if defined(__x86_64__) || defined(_M_X64)
 #ifdef _WIN32
@@ -113,12 +114,17 @@ uint64_t get_total_physical_ram_bytes() {
 #endif
 }
 
-std::string lower_strip(const std::string& s) {
+std::string normalized_model(const char* model) {
   std::string res;
-  for (char c : s) {
-    if (std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-' || c == ' ') {
-      res += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  bool word_break = false;
+  for (const unsigned char c : std::string(model)) {
+    if (!std::isalnum(c)) {
+      word_break = !res.empty();
+      continue;
     }
+    if (word_break) res += ' ';
+    word_break = false;
+    res += static_cast<char>(std::tolower(c));
   }
   return res;
 }
@@ -167,24 +173,32 @@ std::string lower_strip(const std::string& s) {
 
 xbox_console_generation parse_console_generation_string(const char* str) {
   if (!str) return xbox_console_generation::unknown;
-  std::string s = lower_strip(str);
+  const std::string s = normalized_model(str);
+  std::string_view product = s;
+  if (product.starts_with("microsoft ")) product.remove_prefix(sizeof("microsoft ") - 1);
+  const bool xbox_name = product.starts_with("xbox ");
+  if (xbox_name) product.remove_prefix(sizeof("xbox ") - 1);
+  const auto model = [&](std::string_view name) {
+    return product == name || (xbox_name && product.size() > name.size() &&
+                              product.starts_with(name) && product[name.size()] == ' ');
+  };
 
-  if (s.find("series x") != std::string::npos || s == "series_x" || s == "anaconda") {
+  if (model("series x") || s == "anaconda") {
     return xbox_console_generation::xbox_series_x;
   }
-  if (s.find("series s") != std::string::npos || s == "series_s" || s == "lockhart") {
+  if (model("series s") || s == "lockhart") {
     return xbox_console_generation::xbox_series_s;
   }
-  if (s.find("one x") != std::string::npos || s == "one_x" || s.find("scorpio") != std::string::npos) {
+  if (model("one x") || s == "scorpio") {
     return xbox_console_generation::xbox_one_x;
   }
-  if (s.find("one s") != std::string::npos || s == "one_s" || s.find("edmonton") != std::string::npos) {
+  if (model("one s") || s == "edmonton") {
     return xbox_console_generation::xbox_one_s;
   }
-  if (s.find("one") != std::string::npos || s == "one" || s == "xbox_one" || s.find("durango") != std::string::npos) {
+  if (model("one") || s == "durango") {
     return xbox_console_generation::xbox_one;
   }
-  if (s.find("pc") != std::string::npos || s.find("desktop") != std::string::npos || s.find("generic") != std::string::npos) {
+  if (s == "pc" || s == "desktop" || s == "generic" || s == "pc desktop") {
     return xbox_console_generation::pc_desktop;
   }
   return xbox_console_generation::unknown;

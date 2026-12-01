@@ -1052,19 +1052,18 @@ int x86_step(x86_context* ctx) {
         return -1;
     }
 
-    // ---- PUSH (register) ----
+    // PUSH ESP saves the pre-decrement value. POP ESP replaces the pointer
+    // after the stack increment, just like the register form of POP r/m32.
     if (op >= 0x50 && op <= 0x57) {
-        int reg = op - 0x50;
+        const uint32_t value = *x86_reg_ptr(ctx, op - 0x50);
         ctx->regs.esp -= 4;
-        x86_mem_write32(ctx, ctx->regs.esp, *x86_reg_ptr(ctx, reg));
+        x86_mem_write32(ctx, ctx->regs.esp, value);
         return 0;
     }
-
-    // ---- POP (register) ----
     if (op >= 0x58 && op <= 0x5F) {
-        int reg = op - 0x58;
-        *x86_reg_ptr(ctx, reg) = x86_mem_read32(ctx, ctx->regs.esp);
+        const uint32_t value = x86_mem_read32(ctx, ctx->regs.esp);
         ctx->regs.esp += 4;
+        *x86_reg_ptr(ctx, op - 0x58) = value;
         return 0;
     }
 
@@ -3862,6 +3861,16 @@ void x86_cpu_init(x86_context* ctx) {
         x86_mem_write32(ctx, 0x7FFDE000 + 0x18, 0x7FFDE000); // Self
         x86_mem_write32(ctx, 0x7FFDE000 + 0x20, 1);          // ProcessId
         x86_mem_write32(ctx, 0x7FFDE000 + 0x24, 1);          // ThreadId
+        x86_mem_write32(ctx, 0x7FFDE000 + 0x30, 0x7FFDF000); // ProcessEnvironmentBlock (PEB)
+    }
+    // ---- PEB setup (0x7FFDF000) ----
+    if (x86_mem_commit(ctx, 0x7FFDF000, 0x1000) == 0) {
+        x86_mem_write8(ctx, 0x7FFDF000 + 0x02, 0);           // BeingDebugged = 0
+        x86_mem_write32(ctx, 0x7FFDF000 + 0x18, 0x00200000); // ProcessHeap
+        x86_mem_write32(ctx, 0x7FFDF000 + 0xA4, 10);         // OSMajorVersion = 10
+        x86_mem_write32(ctx, 0x7FFDF000 + 0xA8, 0);          // OSMinorVersion = 0
+        x86_mem_write16(ctx, 0x7FFDF000 + 0xAC, 19041);      // OSBuildNumber = 19041
+        x86_mem_write32(ctx, 0x7FFDF000 + 0xB0, 2);          // OSPlatformId = VER_PLATFORM_WIN32_NT (2)
     }
     // TLS pointer table (64 slots of per-module blocks)
     ctx->tls_array = 0x7FFE0000;
@@ -3995,6 +4004,7 @@ int x86_run_pe32(x86_context* ctx, void* image_base, size_t image_size,
     ctx->image_base = image_base;
     ctx->image_size = (uint32_t)image_size;
     ctx->image_va = guest_base;  // what GetModuleHandle(NULL) must answer
+    x86_mem_write32(ctx, 0x7FFDF000 + 0x08, guest_base); // PEB->ImageBaseAddress
     // A PE32 guest uses the 24-byte i386 CRITICAL_SECTION layout: bridges that
     // initialize one must not write the Win64 40-byte struct over it.
     // Set up stack

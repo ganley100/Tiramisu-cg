@@ -17,6 +17,7 @@
 #include <string.h>
 #if defined(_WIN32)
 #  include <windows.h>
+#  include <intrin.h>
 #else
 #  include <pthread.h>
 #endif
@@ -284,6 +285,29 @@ static void bind_native_module_tls(HMODULE module, void** native, void** guest) 
     if (index < k_guest_tls_first_index) guest[index] = native[index];
   } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
+
+// Walk PEB->Ldr->InMemoryOrderModuleList to find every loaded native DLL
+// (including Xbox AMD UMD drivers, ucrtbase, d3d11, dxgi, combase, etc.)
+// even inside UWP AppContainer where K32EnumProcessModules is unavailable.
+static void bind_peb_native_tls(void** native, void** guest) {
+  __try {
+    const u64 peb = __readgsqword(0x60);
+    if (!peb) return;
+    const u64 ldr = *reinterpret_cast<const u64*>(peb + 0x18);
+    if (!ldr) return;
+    const u64 list_head = ldr + 0x20;  // InMemoryOrderModuleList
+    u64 cur = *reinterpret_cast<const u64*>(list_head);
+    for (int guard = 0; cur && cur != list_head && guard < 512; ++guard) {
+      // InMemoryOrderLinks is at +0x10 inside LDR_DATA_TABLE_ENTRY;
+      // DllBase is at +0x30 (so +0x20 from InMemoryOrderLinks).
+      const u64 dll_base = *reinterpret_cast<const u64*>(cur + 0x20);
+      if (dll_base) {
+        bind_native_module_tls(reinterpret_cast<HMODULE>(dll_base), native, guest);
+      }
+      cur = *reinterpret_cast<const u64*>(cur);
+    }
+  } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
 #endif
 
 void trt_guest_tls_bind_host_slots(void** native, void** guest) {
@@ -291,6 +315,8 @@ void trt_guest_tls_bind_host_slots(void** native, void** guest) {
   if (!native || !guest || native == guest) return;
   const u32 index = (u32)_tls_index;
   if (index < k_guest_tls_first_index) guest[index] = native[index];
+
+  bind_peb_native_tls(native, guest);
 
   using enum_modules = BOOL (WINAPI*)(HANDLE, HMODULE*, DWORD, LPDWORD);
   static const auto modules = reinterpret_cast<enum_modules>(
@@ -301,14 +327,6 @@ void trt_guest_tls_bind_host_slots(void** native, void** guest) {
     const size_t count = bytes < sizeof(loaded) ? bytes / sizeof(HMODULE)
                                                : sizeof(loaded) / sizeof(HMODULE);
     for (size_t i = 0; i < count; ++i) bind_native_module_tls(loaded[i], native, guest);
-  } else {
-    // The Xbox AppContainer can restrict process enumeration. Preserve the
-    // loaded system components that the direct graphics path calls into.
-    const wchar_t* graphics_modules[] = {
-        L"d3d11.dll", L"d3d11on12.dll", L"d3d12.dll", L"D3D12Core.dll",
-        L"dxgi.dll", L"d3dcompiler_47.dll", L"winrtbase.dll", L"combase.dll"};
-    for (const auto* name : graphics_modules)
-      bind_native_module_tls(GetModuleHandleW(name), native, guest);
   }
 #else
   (void)native;

@@ -2,6 +2,7 @@
 // XAudio2: the guest creates the engine, voices, submits PCM and polls the
 // queue. The host sink (hooked here) counts the PCM bytes it received.
 #include "../src/trt/trt.h"
+#include "../src/trt/audio_codecs.h"
 #include "../src/trt/bridge_audio.h"
 
 #include <stdio.h>
@@ -125,6 +126,57 @@ int failures = 0;
     else { printf("  FAIL %s\n", msg); ++failures; }                 \
   } while (0)
 
+void test_ms_adpcm() {
+  u8 wave[] = {
+      'R','I','F','F', 74,0,0,0, 'W','A','V','E',
+      'f','m','t',' ', 26,0,0,0,
+      2,0, 2,0, 0x80,0xbb,0,0, 0,0xee,2,0, 16,0, 4,0,
+      8,0, 4,0, 1,0, 0,1, 0,0,
+      'f','a','c','t', 4,0,0,0, 4,0,0,0,
+      'd','a','t','a', 16,0,0,0,
+      0,0, 32,0,32,0, 0xe8,3,0x0c,0xfe, 0x84,3,0x3e,0xfe, 0x1f,0x2e,
+  };
+  constexpr int16_t expected[] = {900, -450, 1000, -500, 1032, -532, 1088, -588};
+  trt_decoded_pcm pcm{};
+  CHECK(trt_decode_audio_buffer(wave, sizeof(wave), &pcm) == 0 &&
+            pcm.frames == 4 && pcm.rate == 48000 && pcm.channels == 2 &&
+            memcmp(pcm.samples, expected, sizeof(expected)) == 0,
+        "Microsoft ADPCM renders the expected interleaved stereo PCM");
+  free(pcm.samples);
+
+  wave[54] = 3;  // fact sample count excludes the final frame of block padding
+  CHECK(trt_decode_audio_buffer(wave, sizeof(wave), &pcm) == 0 &&
+            pcm.frames == 3 && memcmp(pcm.samples, expected, 6 * sizeof(int16_t)) == 0,
+        "Microsoft ADPCM honors the fact sample count");
+  free(pcm.samples);
+
+  wave[66] = 1;  // left predictor index is beyond the coefficient table
+  CHECK(trt_decode_audio_buffer(wave, sizeof(wave), &pcm) != 0 &&
+            !pcm.samples && pcm.frames == 0,
+        "Microsoft ADPCM rejects an unknown coefficient pair");
+}
+
+void test_wwise_ima() {
+  u8 wem[124] = {
+      'R','I','F','F', 116,0,0,0, 'W','A','V','E',
+      'f','m','t',' ', 24,0,0,0,
+      2,0, 2,0, 0x80,0xbb,0,0, 0xf0,0xd2,0,0, 72,0, 4,0,
+      6,0, 0,0, 3,0,0,0,
+      'd','a','t','a', 72,0,0,0,
+      0xe8,0x03,0,0, 1,  // first channel starts at +0
+  };
+  wem[88] = 0x18;  // second channel starts one channel block later
+  wem[89] = 0xfc;
+  wem[92] = 9;
+  trt_decoded_pcm pcm{};
+  constexpr int16_t expected[] = {1000, -1000, 1002, -1002};
+  CHECK(trt_decode_audio_buffer(wem, sizeof(wem), &pcm) == 0 &&
+            pcm.frames == 64 && pcm.channels == 2 &&
+            memcmp(pcm.samples, expected, sizeof(expected)) == 0,
+        "Wwise IMA keeps channel blocks separate and skips the last nibble");
+  free(pcm.samples);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -147,6 +199,8 @@ int main(int argc, char** argv) {
   trt_audio_set_hooks(&sink_submit, nullptr);
 
   printf("tiramisu XAudio2 test\n");
+  test_ms_adpcm();
+  test_wwise_ima();
 
   trt_resolver rs;
   trt_resolver_default(&rs);

@@ -117,6 +117,9 @@ int trt_bridge_register_d3d9(void);
 
 // self-test observation (offline): last primitive type + count seen
 u32 trt_d3d9_last_draw(void);
+size_t trt_d3d9_generate_ffp_vs(u32 fvf, char* out, size_t cap);
+size_t trt_d3d9_generate_ffp_ps(u32 tex_stage_mask, char* out, size_t cap);
+size_t trt_d3d9_generate_ffp_vs_lit(u32 fvf, char* out, size_t cap);
 
 #ifdef __cplusplus
 }

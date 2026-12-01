@@ -7,6 +7,7 @@
 #include "trt.h"
 #include "thunk.h"
 #include "iso.h"
+#include "vfs_remote.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -473,15 +474,23 @@ u32 TRT_STDCALL trt_GetTempFileNameW(const u16* dir, const u16* prefix,
 
 u32 TRT_STDCALL trt_GetWindowsDirectoryW(u16* buf, u32 size) {
   const char* w = "C:\\Windows";
-  const u32 need = (u32)strlen(w) + 1;
+  const u32 wlen = (u32)strlen(w);
+  const u32 need = wlen + 1;
   { char st_line[256]; snprintf(st_line, sizeof(st_line), "strtrace: GetWindowsDirectoryW -> buf=%p size=%u value=\"%.128s\"", (void*)buf, size, w); trt_core_log(st_line); }
-  if (buf && size >= need)
-    for (u32 i = 0; i < need; ++i) buf[i] = (u16)(u8)w[i];
-  return need;
+  if (!buf || size < need) return need;
+  for (u32 i = 0; i <= wlen; ++i) buf[i] = (u16)(u8)w[i];
+  return wlen;
 }
 
 u32 TRT_STDCALL trt_GetFileAttributesW(const u16* path) {
   int is_dir = 0;
+  char p[1024];
+  // If an overlaid write file exists (e.g. in C:\_d_write or C:\_z_write),
+  // answer its attributes directly.
+  if (trt_vfs_resolve_utf16_rw(path, 0, p, sizeof(p)) == 0 &&
+      trt_vfs_stat(p, &is_dir, nullptr) == 0) {
+    return is_dir ? 0x10u /*FILE_ATTRIBUTE_DIRECTORY*/ : 0x80u /*FILE_ATTRIBUTE_NORMAL*/;
+  }
   // disc image: answer from the ISO records, never extract
   if (trt_vfs_is_image_utf16(path)) {
     char rel[1024] = "";
@@ -490,11 +499,15 @@ u32 TRT_STDCALL trt_GetFileAttributesW(const u16* path) {
       return 0xFFFFFFFFu;
     return is_dir ? 0x10u : 0x80u;
   }
-  char p[1024];
   if (trt_vfs_resolve_utf16_rw(path, 0, p, sizeof(p)) != 0)
     utf16_to_utf8(path, p, sizeof(p));
-  if (trt_vfs_stat(p, &is_dir, nullptr) != 0)
+  if (trt_vfs_stat(p, &is_dir, nullptr) != 0) {
+    if (trt_vfs_remote_active() &&
+        trt_vfs_remote_stat_utf16(path, nullptr, &is_dir)) {
+      return is_dir ? 0x10u : 0x80u;
+    }
     return 0xFFFFFFFFu;  // INVALID_FILE_ATTRIBUTES
+  }
   return is_dir ? 0x10u /*FILE_ATTRIBUTE_DIRECTORY*/ : 0x80u /*FILE_ATTRIBUTE_NORMAL*/;
 }
 
@@ -506,6 +519,14 @@ int TRT_STDCALL trt_SetFileAttributesW(const u16* path, u32 attrs) {
 extern void TRT_STDCALL trt_SetLastError(u32 err);
 
 int TRT_STDCALL trt_DeleteFileW(const u16* path) {
+  // If an overlaid write file exists in C:\_d_write, remove the overlay copy.
+  char p[1024];
+  if (trt_vfs_resolve_utf16_rw(path, 0, p, sizeof(p)) == 0 && strstr(p, "_d_write")) {
+    int is_dir = 0;
+    if (trt_vfs_stat(p, &is_dir, nullptr) == 0 && !is_dir) {
+      if (remove(p) == 0) return 1;
+    }
+  }
   if (trt_vfs_is_image_utf16(path)) {
     trt_SetLastError(19);  // ERROR_WRITE_PROTECT: a disc is read-only
     return 0;

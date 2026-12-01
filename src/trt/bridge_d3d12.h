@@ -22,6 +22,8 @@ typedef struct trt_d3d12_draw_desc {
   u32 instances;
   u32 start_vertex;
   u32 start_instance;
+  u32 is_indexed;
+  i32 base_vertex;
 } trt_d3d12_draw_desc;
 
 typedef struct trt_d3d12_submit_desc {

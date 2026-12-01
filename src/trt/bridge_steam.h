@@ -61,6 +61,26 @@ int trt_bridge_register_steam(void);
 // Harness config (SysV, not guest ABI): the AppID the bridge reports.
 // The Mono door sets this from steam_appid.txt (or the test harness).
 void trt_steam_set_appid(u32 app_id);
+void TRT_GUEST_ABI trt_steam_set_minidump_comment(const char* comment);
+const char* trt_steam_minidump_comment(void);
+
+// ---- dedicated server (SteamGameServer_*) ----
+// The server is its own Steam role: own HSteamUser/HSteamPipe, own anonymous
+// game-server CSteamID, own VAC-secure flag. EServerMode 3 = auth + secure.
+int TRT_GUEST_ABI trt_SteamGameServer_Init(u32 ip, u16 steam_port, u16 game_port,
+                                           u16 query_port, int server_mode,
+                                           const char* version);
+void TRT_GUEST_ABI trt_SteamGameServer_Shutdown(void);
+int TRT_GUEST_ABI trt_SteamGameServer_RunCallbacks(void);
+u64 TRT_GUEST_ABI trt_SteamGameServer_GetSteamID(void);
+int TRT_GUEST_ABI trt_SteamGameServer_BSecure(void);
+int TRT_GUEST_ABI trt_SteamGameServer_GetHSteamPipe(void);
+int TRT_GUEST_ABI trt_SteamGameServer_GetHSteamUser(void);
+// Host-side observability (no guest export).
+int trt_steam_gameserver_active(void);
+int trt_steam_gameserver_ports(u16* game, u16* query, int* secure);
+void* trt_steam_client_gameserver_ptr(void);
+void* trt_steam_interface_module(void);
 
 // ---- flat SteamAPI ----
 // NOTE: trt_SteamAPI_Init/InitEx/InitFlat take no explicit app id; the

@@ -32,6 +32,12 @@
 #include <time.h>
 #include <vector>
 
+// g_pSteamClientGameServer is a DATA export: the loader writes the address of
+// this variable into the guest's import table, so the guest dereferences it the
+// way it dereferences the SDK's own global. It is null until a game-server Init
+// and null again after Shutdown, exactly like the SDK's global.
+void* g_pSteamClientGameServer = nullptr;
+
 namespace {
 
 constexpr int S_OK_ = 0;
@@ -76,6 +82,40 @@ struct callresult_entry {
 std::vector<callresult_entry> g_callresults;
 std::mutex g_callresults_mu;
 
+// ---- the dedicated-server role ----
+// SteamGameServer_* is a second Steam client role, not the same thing as the
+// client user: it has its own HSteamUser/HSteamPipe, its own anonymous
+// game-server CSteamID (k_unSteamGameServer) and its own VAC-secure flag taken
+// from the EServerMode the title passes to Init. The bridge keeps that state so
+// Init/Shutdown/GetSteamID/BSecure answer from what the title actually asked
+// for instead of echoing a client constant.
+constexpr u64 k_unSteamGameServer = 0x0140000000000000ull;  // universe 1, AnonGameServer
+// Client role: pipe/user 1 (the handles a normal SteamAPI_Init process gets).
+// Server role: its own pipe/user pair, so a title that opens both roles sees two.
+constexpr u32 k_client_pipe = 1;
+constexpr u32 k_client_user = 1;
+constexpr u32 k_server_pipe = 2;
+constexpr u32 k_server_user = 2;
+
+struct gameserver_state {
+  std::mutex mu;
+  int initialized = 0;
+  int secure = 0;  // EServerMode 3 (AuthenticationAndSecure)
+  u32 app_id = 0;
+  u32 ip = 0;
+  u16 steam_port = 0;
+  u16 game_port = 0;
+  u16 query_port = 0;
+  u64 steam_id = 0;
+  char version[64] = {0};
+};
+gameserver_state g_gameserver;
+
+// Steam_RegisterInterfaceFuncs(hModule): the SDK hands its own module handle to
+// the flat layer. Keeping it is the whole contract that call has.
+std::mutex g_iface_funcs_mu;
+void* g_iface_module = nullptr;
+
 } // namespace
 
 extern "C" {
@@ -99,11 +139,172 @@ int TRT_GUEST_ABI trt_SteamAPI_InitFlat(char* out_err_msg) {
 }
 int TRT_GUEST_ABI trt_SteamAPI_InitSafe(void) { return trt_SteamAPI_Init(); }
 u32 TRT_GUEST_ABI trt_Steam_GetHSteamUserCurrent(void) { return trt_SteamAPI_GetHSteamUser(); }
-int TRT_GUEST_ABI trt_Steam_RegisterInterfaceFuncs(void*, void*) { return 1; }
+int TRT_GUEST_ABI trt_Steam_RegisterInterfaceFuncs(void* hmodule, void*) {
+  std::lock_guard<std::mutex> lk(g_iface_funcs_mu);
+  g_iface_module = hmodule;
+  return 1;
+}
+void* trt_steam_interface_module(void) {
+  std::lock_guard<std::mutex> lk(g_iface_funcs_mu);
+  return g_iface_module;
+}
 void TRT_GUEST_ABI trt_Steam_RunCallbacks(void) { trt_SteamAPI_RunCallbacks(); }
-const char* TRT_GUEST_ABI trt_SteamAPI_GetSteamInstallPath(void) { return "C:\\Program Files (x86)\\Steam"; }
+// The guest sees the host root as Z: (the same drive the VFS mounts), so a host
+// directory becomes the Windows path a title can join and open.
+static void steam_guest_path_from_host(const char* host, char* out, size_t cap) {
+  if (!out || cap < 3) return;
+  out[0] = 0;
+  if (!host || !host[0]) return;
+  size_t n = 0;
+  if (host[0] != '/') {
+    // An already-Windows-shaped path is passed through unchanged.
+    for (; host[n] && n + 1 < cap; ++n) out[n] = host[n];
+    out[n] = 0;
+    return;
+  }
+  out[n++] = 'Z';
+  out[n++] = ':';
+  for (size_t i = 0; host[i] && n + 1 < cap; ++i) {
+    out[n++] = host[i] == '/' ? '\\' : host[i];
+  }
+  out[n] = 0;
+}
+
+const char* TRT_GUEST_ABI trt_SteamAPI_GetSteamInstallPath(void) {
+  // The path is the Steam root the user's own library scan found (the same
+  // libraryfolders.vdf source trt_steam_library reads), not a canned string: a
+  // title that appends "steamapps/..." then reads a real directory. When no
+  // Steam install exists the answer is an empty non-NULL string, because a
+  // title that strcpy()s the result must not fault on a null.
+  static std::mutex mu;
+  static std::string cached;
+  std::lock_guard<std::mutex> lk(mu);
+  if (cached.empty()) {
+    char guest_path[1024];
+    const char* override_path = getenv("TIRAMISU_STEAM_PATH");
+    if (override_path && override_path[0]) {
+      steam_guest_path_from_host(override_path, guest_path, sizeof(guest_path));
+      cached = guest_path;
+    }
+    if (cached.empty()) {
+      for (const std::string& root : trt_steam_default_roots()) {
+        steam_guest_path_from_host(root.c_str(), guest_path, sizeof(guest_path));
+        if (guest_path[0]) {
+          cached = guest_path;
+          break;
+        }
+      }
+    }
+  }
+  return cached.c_str();
+}
 void TRT_GUEST_ABI trt_SteamAPI_Shutdown(void) { g_initialized = 0; }
+
+// ---- dedicated server (SteamGameServer_*) ----
+
+// SteamGameServer_Init(unIP, usSteamPort, usGamePort, usQueryPort,
+//                      eServerMode, pchVersionString)
+// and the older InitSafe with the same arguments. EServerMode:
+// 0 invalid, 1 NoAuthentication, 2 Authentication, 3 AuthenticationAndSecure.
+int TRT_GUEST_ABI trt_SteamGameServer_Init(u32 ip, u16 steam_port, u16 game_port,
+                                           u16 query_port, int server_mode,
+                                           const char* version) {
+  {
+    std::lock_guard<std::mutex> lk(g_gameserver.mu);
+    g_gameserver.initialized = 1;
+    g_gameserver.secure = (server_mode == 3) ? 1 : 0;
+    g_gameserver.app_id = g_app_id;
+    g_gameserver.ip = ip;
+    g_gameserver.steam_port = steam_port;
+    g_gameserver.game_port = game_port;
+    g_gameserver.query_port = query_port;
+    g_gameserver.steam_id = k_unSteamGameServer | (u64)(g_app_id & 0xFFFFFFFFu);
+    g_pSteamClientGameServer = &g_steam_client_obj;
+    g_gameserver.version[0] = 0;
+    if (version) {
+      size_t i = 0;
+      for (; i + 1 < sizeof(g_gameserver.version) && version[i]; ++i)
+        g_gameserver.version[i] = version[i];
+      g_gameserver.version[i] = 0;
+    }
+    char line[224];
+    snprintf(line, sizeof(line),
+             "trt: steam_api64 SteamGameServer_Init(appid=%u ip=%u.%u.%u.%u "
+             "game=%u query=%u mode=%d) -> 1 (anonymous game-server "
+             "CSteamID, no Steam connection)",
+             g_gameserver.app_id, (ip >> 24) & 0xFFu, (ip >> 16) & 0xFFu,
+             (ip >> 8) & 0xFFu, ip & 0xFFu, (unsigned)game_port,
+             (unsigned)query_port, server_mode);
+    trt_core_log(line);
+    g_initialized = 1;  // a server-only process is still an initialised SDK
+  }
+  return 1;
+}
+void TRT_GUEST_ABI trt_SteamGameServer_Shutdown(void) {
+  std::lock_guard<std::mutex> lk(g_gameserver.mu);
+  if (!g_gameserver.initialized) return;
+  g_gameserver.initialized = 0;
+  g_gameserver.secure = 0;
+  g_gameserver.steam_id = 0;
+  g_pSteamClientGameServer = nullptr;
+  trt_core_log("trt: steam_api64 SteamGameServer_Shutdown -> game-server role "
+               "closed (client role untouched)");
+}
+int TRT_GUEST_ABI trt_SteamGameServer_RunCallbacks(void) {
+  // The game-server role shares the CCallbackMgr table: a title registers its
+  // server callbacks through SteamAPI_RegisterCallback and pumps them here.
+  int gs;
+  {
+    std::lock_guard<std::mutex> lk(g_gameserver.mu);
+    gs = g_gameserver.initialized;
+  }
+  if (gs) trt_SteamAPI_RunCallbacks();
+  return 0;
+}
+u64 TRT_GUEST_ABI trt_SteamGameServer_GetSteamID(void) {
+  std::lock_guard<std::mutex> lk(g_gameserver.mu);
+  return g_gameserver.steam_id;
+}
+int TRT_GUEST_ABI trt_SteamGameServer_BSecure(void) {
+  std::lock_guard<std::mutex> lk(g_gameserver.mu);
+  return g_gameserver.secure;
+}
+int TRT_GUEST_ABI trt_SteamGameServer_GetHSteamPipe(void) {
+  std::lock_guard<std::mutex> lk(g_gameserver.mu);
+  return g_gameserver.initialized ? (int)k_server_pipe : 0;
+}
+int TRT_GUEST_ABI trt_SteamGameServer_GetHSteamUser(void) {
+  std::lock_guard<std::mutex> lk(g_gameserver.mu);
+  return g_gameserver.initialized ? (int)k_server_user : 0;
+}
+int trt_steam_gameserver_active(void) {
+  std::lock_guard<std::mutex> lk(g_gameserver.mu);
+  return g_gameserver.initialized;
+}
+int trt_steam_gameserver_ports(u16* game, u16* query, int* secure) {
+  std::lock_guard<std::mutex> lk(g_gameserver.mu);
+  if (!g_gameserver.initialized) return 0;
+  if (game) *game = g_gameserver.game_port;
+  if (query) *query = g_gameserver.query_port;
+  if (secure) *secure = g_gameserver.secure;
+  return 1;
+}
+void* trt_steam_client_gameserver_ptr(void) { return g_pSteamClientGameServer; }
 void trt_steam_set_appid(u32 app_id) { g_app_id = app_id; }
+
+// SteamAPI_SetMiniDumpComment(comment): the SDK attaches this text to the dump
+// it writes. The bridge keeps the text (the crash reporter's label) and hands
+// it back to the host, which is all the state that call owns.
+static std::mutex g_minidump_mu;
+static std::string g_minidump_comment;
+void TRT_GUEST_ABI trt_steam_set_minidump_comment(const char* comment) {
+  std::lock_guard<std::mutex> lk(g_minidump_mu);
+  g_minidump_comment.assign(comment ? comment : "");
+}
+const char* trt_steam_minidump_comment(void) {
+  std::lock_guard<std::mutex> lk(g_minidump_mu);
+  return g_minidump_comment.c_str();
+}
 
 // ---- account + library --------------------------------------------------
 // The host calls these after a real OpenID sign-in and after importing the
@@ -228,8 +429,10 @@ int TRT_GUEST_ABI trt_SteamAPI_RestartAppIfNecessary(u32 app_id) {
   return 0;
 }
 
-// SteamAPI_IsSteamRunning()
-int TRT_GUEST_ABI trt_SteamAPI_IsSteamRunning(void) { return 1; }
+// SteamAPI_IsSteamRunning(): true once the auth layer is live. Tiramisu *is*
+// the client here, so an initialised process has a running client by
+// definition; before Init the answer is the honest no.
+int TRT_GUEST_ABI trt_SteamAPI_IsSteamRunning(void) { return g_initialized ? 1 : 0; }
 
 // ---- user ----
 
@@ -365,8 +568,12 @@ const char* TRT_GUEST_ABI trt_SteamAPI_GetCurrentGameLanguage(void) {
   return "english";
 }
 
-int TRT_GUEST_ABI trt_SteamAPI_GetHSteamUser(void) { return g_initialized ? 1 : 0; }
-int TRT_GUEST_ABI trt_SteamAPI_GetHSteamPipe(void) { return g_initialized ? 1 : 0; }
+int TRT_GUEST_ABI trt_SteamAPI_GetHSteamUser(void) {
+  return g_initialized ? (int)k_client_user : 0;
+}
+int TRT_GUEST_ABI trt_SteamAPI_GetHSteamPipe(void) {
+  return g_initialized ? (int)k_client_pipe : 0;
+}
 
 // Call results are a real table too: an async API call (a leaderboard upload, a
 // workshop query) registers its CCallResult here, and the entry survives until
@@ -2223,6 +2430,9 @@ static const trt_named_fn k_steam_extra_fns[] = {
     {"SteamInternal_SteamAPI_Init", (void*)steam_internal_init},
     {"SteamAPI_ReleaseCurrentThreadMemory", (void*)steam_release_current_thread_memory},
     {"SteamClient", (void*)steam_client_obj_ptr},
+    {"SteamGameServerClient", (void*)steam_client_obj_ptr},
+    {"g_pSteamClientGameServer", (void*)&g_pSteamClientGameServer},
+    {"_g_pSteamClientGameServer", (void*)&g_pSteamClientGameServer},
     {"SteamUser", (void*)steam_user_obj_ptr},
     {"SteamFriends", (void*)steam_friends_obj_ptr},
     {"SteamUtils", (void*)steam_utils_obj_ptr},
@@ -3186,18 +3396,23 @@ int trt_bridge_register_steam(void) {
       {"Steam_RegisterInterfaceFuncs", (void*)&trt_Steam_RegisterInterfaceFuncs},
       {"SteamAPI_GetSteamInstallPath", (void*)&trt_SteamAPI_GetSteamInstallPath},
       {"Steam_RunCallbacks", (void*)&trt_Steam_RunCallbacks},
+      // The crash-reporter tail still names itself: a minidump writer needs
+      // somewhere to write a dump (storage this bridge does not own), and the
+      // try/catch callbacks only exist to wrap a real breakpad handler.
       {"SteamAPI_SetTryCatchCallbacks", (void*)&steam_noop_zero},
       {"SteamAPI_UseBreakpadCrashHandler", (void*)&steam_noop_zero},
       {"SteamAPI_SetBreakpadAppID", (void*)&trt_steam_set_appid},
-      {"SteamAPI_SetMiniDumpComment", (void*)&steam_noop_zero},
+      {"SteamAPI_SetMiniDumpComment", (void*)&trt_steam_set_minidump_comment},
       {"SteamAPI_WriteMiniDump", (void*)&steam_noop_zero},
-      {"SteamGameServer_InitSafe", (void*)&trt_SteamAPI_InitSafe},
-      {"SteamGameServer_GetHSteamPipe", (void*)&trt_SteamAPI_GetHSteamPipe},
-      {"SteamGameServer_GetHSteamUser", (void*)&trt_SteamAPI_GetHSteamUser},
-      {"SteamGameServer_RunCallbacks", (void*)&steam_noop_zero},
-      {"SteamGameServer_Shutdown", (void*)&steam_noop_zero},
-      {"SteamGameServer_GetSteamID", (void*)&trt_SteamAPI_GetSteamID},
-      {"SteamGameServer_BSecure", (void*)&trt_SteamAPI_InitSafe},
+      // The server role has its own state: see gameserver_state above.
+      {"SteamGameServer_Init", (void*)&trt_SteamGameServer_Init},
+      {"SteamGameServer_InitSafe", (void*)&trt_SteamGameServer_Init},
+      {"SteamGameServer_GetHSteamPipe", (void*)&trt_SteamGameServer_GetHSteamPipe},
+      {"SteamGameServer_GetHSteamUser", (void*)&trt_SteamGameServer_GetHSteamUser},
+      {"SteamGameServer_RunCallbacks", (void*)&trt_SteamGameServer_RunCallbacks},
+      {"SteamGameServer_Shutdown", (void*)&trt_SteamGameServer_Shutdown},
+      {"SteamGameServer_GetSteamID", (void*)&trt_SteamGameServer_GetSteamID},
+      {"SteamGameServer_BSecure", (void*)&trt_SteamGameServer_BSecure},
   };
   static trt_named_fn g_all_fns[2048];
   int n = 0;

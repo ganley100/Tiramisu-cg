@@ -165,6 +165,7 @@ struct trt_gl_hooks {
   void* user;
   void (*clear)(u32 mask /*bit0=color, bit1=depth, bit2=stencil*/,
                 const float rgba[4], float depth, int stencil, void* user);
+  void (*viewport)(int x, int y, int w, int h, void* user);
   void (*swap_buffers)(u64 hwnd, void* user);
   u32 (*compile_program)(u32 gl_prog, const char* vs_hlsl, u32 vs_len,
                          const char* ps_hlsl, u32 ps_len, const char* cs_hlsl,

@@ -23,6 +23,8 @@
 #include <string>
 #include <vector>
 
+extern "C" int x86_is_cdecl(const char* module, const char* symbol);
+
 namespace {
 
 void* be_alloc(size_t bytes, u64 preferred_base) {
@@ -62,7 +64,8 @@ int main(int argc, char** argv) {
   trt_bridge_boot(&be);
 
   std::vector<std::string> gaps;
-  int exports = 0, builtin = 0, with_abi = 0, bad_class = 0, empty_names = 0;
+  int exports = 0, builtin = 0, with_abi = 0, with_cdecl = 0, bad_class = 0,
+      empty_names = 0;
 
   for (int i = 0;; ++i) {
     char mod[64] = {0};
@@ -84,13 +87,19 @@ int main(int argc, char** argv) {
       ++with_abi;
       continue;
     }
+    // __cdecl exports are caller-cleaned: no pop is needed, so there is no
+    // arity to guess and no way for the dispatcher to eat the return address.
+    if (x86_is_cdecl(mod, sym)) {
+      ++with_cdecl;
+      continue;
+    }
     gaps.push_back(std::string(mod) + "!" + sym);
   }
   std::sort(gaps.begin(), gaps.end());
   gaps.erase(std::unique(gaps.begin(), gaps.end()), gaps.end());
 
-  printf("CONFORMANCE: exports=%d builtin=%d with_abi=%d gaps=%d\n", exports,
-         builtin, with_abi, (int)gaps.size());
+  printf("CONFORMANCE: exports=%d builtin=%d with_abi=%d cdecl=%d gaps=%d\n",
+         exports, builtin, with_abi, with_cdecl, (int)gaps.size());
 
   if (write_baseline) {
     FILE* f = fopen(baseline_path, "wb");
@@ -136,8 +145,9 @@ int main(int argc, char** argv) {
   // entry is harmless there - it is fatal only for a 32-bit title, where the
   // dispatcher guesses and pops the guest's return address off the stack.
   printf("CONFORMANCE: %d of %d claimed BUILTIN symbol(s) have an exact x86 "
-         "ABI entry (gaps affect PE32 titles only)\n",
-         with_abi, builtin);
+         "ABI entry, %d more are __cdecl by convention (gaps affect PE32 "
+         "titles only)\n",
+         with_abi, builtin, with_cdecl);
 
   int failures = 0;
   if (empty_names) {

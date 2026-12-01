@@ -8,6 +8,7 @@
 
 #include <string.h>
 
+#include <algorithm>
 #include <vector>
 
 namespace {
@@ -16,12 +17,6 @@ u16 rd16(const u8* p) { return (u16)((u32)p[0] | ((u32)p[1] << 8)); }
 u32 rd32(const u8* p) {
   return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
 }
-i16 clamp16(i32 v) {
-  if (v > 32767) return 32767;
-  if (v < -32768) return -32768;
-  return (i16)v;
-}
-
 bool is_compressed(u16 tag) {
   return tag == TRT_ACM_TAG_MS_ADPCM || tag == TRT_ACM_TAG_IMA_ADPCM;
 }
@@ -87,58 +82,19 @@ bool decode_ima(const trt_acm_fmt& f, const u8* p, u32 bytes,
 }
 
 // ---- Microsoft ADPCM (WAVE_FORMAT_ADPCM) ----------------------------------
-const i32 kMsAdapt[16] = {230, 230, 230, 230, 307, 409, 512, 614,
-                          768, 614, 512, 409, 307, 230, 230, 230};
-const i32 kMsCoeff1[7] = {256, 512, 0, 192, 240, 460, 392};
-const i32 kMsCoeff2[7] = {0, -256, 0, 64, 0, -208, -232};
-
-i16 ms_nibble(i32* s1, i32* s2, i32* delta, int nib, u32 predictor) {
-  i32 v = (*s1 * kMsCoeff1[predictor] + *s2 * kMsCoeff2[predictor]) / 256;
-  const int sn = (nib & 0x8) ? nib - 16 : nib;
-  v += sn * *delta;
-  const i16 sample = clamp16(v);
-  *delta = (kMsAdapt[nib & 0xF] * *delta) / 256;
-  if (*delta < 16) *delta = 16;
-  *s2 = *s1;
-  *s1 = sample;
-  return sample;
-}
-
 bool decode_ms_adpcm(const trt_acm_fmt& f, const u8* p, u32 bytes,
                      std::vector<i16>& out) {
-  const u32 ch = f.channels ? f.channels : 1;
-  const u32 ba = f.block_align;
-  if (ch == 0 || ch > 2) return false;
-  const u32 header = 7 * ch;  // bPredictor + iDelta[ch] + Samp1[ch] + Samp2[ch]
-  if (ba <= header) return false;
-  u32 off = 0;
-  while (off + ba <= bytes) {
-    const u8* blk = p + off;
-    off += ba;
-    u32 predictor = blk[0];
-    if (predictor > 6) predictor = 0;
-    i32 delta[2], s1[2], s2[2];
-    u32 q = 1;
-    for (u32 c = 0; c < ch; ++c) { delta[c] = (i16)rd16(blk + q); q += 2; }
-    for (u32 c = 0; c < ch; ++c) { s1[c] = (i16)rd16(blk + q); q += 2; }
-    for (u32 c = 0; c < ch; ++c) { s2[c] = (i16)rd16(blk + q); q += 2; }
-    for (u32 c = 0; c < ch; ++c)
-      if (delta[c] < 16) delta[c] = 16;
-    // The first two frames of the block are stored uncompressed.
-    for (u32 c = 0; c < ch; ++c) out.push_back((i16)s1[c]);
-    for (u32 c = 0; c < ch; ++c) out.push_back((i16)s2[c]);
-    for (u32 pos = header; pos < ba; ++pos) {
-      const u8 b = blk[pos];
-      if (ch == 2) {
-        out.push_back(ms_nibble(&s1[0], &s2[0], &delta[0], (b >> 4) & 0xF,
-                                predictor));
-        out.push_back(ms_nibble(&s1[1], &s2[1], &delta[1], b & 0xF, predictor));
-      } else {
-        out.push_back(
-            ms_nibble(&s1[0], &s2[0], &delta[0], (b >> 4) & 0xF, predictor));
-        out.push_back(ms_nibble(&s1[0], &s2[0], &delta[0], b & 0xF, predictor));
-      }
-    }
+  const u32 channels = f.channels;
+  const u32 header = 7 * channels;
+  const u32 block_bytes = f.block_align;
+  if (channels == 0 || channels > 2 || block_bytes < header) return false;
+  const u32 frames = 2 + (block_bytes - header) * 2 / channels;
+  for (u32 offset = 0; block_bytes <= bytes - offset; offset += block_bytes) {
+    const size_t start = out.size();
+    out.resize(start + size_t(frames) * channels);
+    if (!trt_decode_ms_adpcm_block(p + offset, block_bytes, channels,
+                                    nullptr, 0, out.data() + start, frames))
+      return false;
   }
   return true;
 }
@@ -364,6 +320,52 @@ u32 bytes_for_frames(const trt_acm_fmt& f, u32 frames) {
 }
 
 }  // namespace
+
+bool trt_decode_ms_adpcm_block(const u8* block, u32 bytes, u32 channels,
+                               const i16* coefficients, u32 coefficient_count,
+                               i16* pcm, u32 frames) {
+  constexpr i16 standard[] = {256, 0, 512, -256, 0, 0, 192, 64,
+                              240, 0, 460, -208, 392, -232};
+  constexpr int adaptation[] = {230, 230, 230, 230, 307, 409, 512, 614,
+                                 768, 614, 512, 409, 307, 230, 230, 230};
+  const u32 header = 7 * channels;
+  if (channels == 0 || channels > 2 || bytes < header ||
+      frames == 0 || frames > 2 + u64(bytes - header) * 2 / channels)
+    return false;
+  if (!coefficients) {
+    coefficients = standard;
+    coefficient_count = 7;
+  }
+
+  struct channel_state { int first, second, sample1, sample2, delta; } state[2];
+  for (u32 ch = 0; ch < channels; ++ch) {
+    if (block[ch] >= coefficient_count) return false;
+    const i16* pair = coefficients + 2 * block[ch];
+    auto& s = state[ch];
+    s = {pair[0], pair[1], i16(rd16(block + 3 * channels + 2 * ch)),
+         i16(rd16(block + 5 * channels + 2 * ch)),
+         (std::max)(16, int(rd16(block + channels + 2 * ch)))};
+    pcm[ch] = i16(s.sample2);
+    if (frames > 1) pcm[channels + ch] = i16(s.sample1);
+  }
+  for (u32 frame = 2; frame < frames; ++frame) {
+    for (u32 ch = 0; ch < channels; ++ch) {
+      const u64 index = u64(frame - 2) * channels + ch;
+      const u8 packed = block[header + index / 2];
+      const int nibble = (index & 1u) ? (packed & 0xFu) : (packed >> 4);
+      const int residual = nibble < 8 ? nibble : nibble - 16;
+      auto& s = state[ch];
+      const i64 prediction = (i64(s.sample1) * s.first + i64(s.sample2) * s.second) / 256;
+      s.sample2 = s.sample1;
+      s.sample1 = int(std::clamp(prediction + i64(residual) * s.delta,
+                                 i64(-32768), i64(32767)));
+      s.delta = int(std::clamp(i64(s.delta) * adaptation[nibble] / 256,
+                                i64(16), i64(INT32_MAX)));
+      pcm[size_t(frame) * channels + ch] = i16(s.sample1);
+    }
+  }
+  return true;
+}
 
 bool trt_acm_parse(const void* wfx, trt_acm_fmt* out) {
   if (!wfx || !out) return false;

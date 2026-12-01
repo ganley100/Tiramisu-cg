@@ -37,7 +37,9 @@ enum trt_engine_type {
   // import surface is "fill unknowns dynamically", and PC games can be cleared
   // onto Xbox through the API-translation layer (Phase 3+). This is the
   // default when a game cannot be classified as any specific engine.
-  TRT_ENGINE_UNIVERSAL
+  TRT_ENGINE_UNIVERSAL,
+  // Adobe AIR / Flash captive runtime (e.g. Super Fancy Pants Adventure, 20XX).
+  TRT_ENGINE_ADOBE_AIR
 };
 
 // Flags on trt_engine_profile::universal_flags (OR of these; 0 = plain).
@@ -119,6 +121,7 @@ struct trt_engine_profile {
   uint32_t steam_appid = 0;
   uint32_t universal_flags = 0;      // OR of trt_universal_flag (0 = plain)
   bool has_steam = false;
+  std::string default_input_mode;    // auto | controller | kbm | pad2kbm
 
   std::vector<std::string> cmdline_args;
   // Bridge modules Tiramisu will service for this title, "module:bridge".

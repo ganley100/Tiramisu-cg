@@ -15,8 +15,14 @@
 // IDXGIFactory2 = 25 slots).
 #include "bridge_d3d.h"
 #include "bridge_d3d12.h"
+#include "bridge_esram.h"
 #include "input.h"
 #include "thunk.h"
+
+#if defined(_WIN32)
+#  include <d3d11_1.h>
+#  include <dxgi1_3.h>
+#endif
 
 #include <stdio.h>
 #include <string.h>
@@ -27,6 +33,14 @@
 extern "C" int trt_user32_client_size(void* hwnd, i32* width, i32* height);
 extern "C" int TRT_STDCALL trt_SetWindowPos(void* hwnd, void* after, i32 x, i32 y,
                                              i32 width, i32 height, u32 flags);
+extern "C" void** trt_enter_native_tls(void);
+extern "C" void trt_leave_native_tls(void** saved_guest);
+extern "C" {
+const void* volatile g_trt_inflight_shader_ptr = nullptr;
+size_t volatile g_trt_inflight_shader_len = 0;
+const char* volatile g_trt_inflight_shader_kind = nullptr;
+u32 volatile g_trt_inflight_shader_seq = 0;
+}
 
 namespace {
 
@@ -1252,6 +1266,380 @@ int create_swapchain_impl(void* device, u32 w, u32 h, u32 fmt, u32 count,
   return 0;
 }
 
+#if defined(_WIN32)
+// Thin IDXGIAdapter4 proxy around the real Xbox IDXGIAdapter so that:
+//  - GetParent(IID_IDXGIFactory*) always returns Tiramisu's g_factory_obj
+//    (preventing games from escaping to raw desktop CreateSwapChain(fake_hwnd))
+//  - EnumOutputs(0) falls back to Tiramisu's virtual 1080p/720p output when
+//    Xbox UWP Dev Mode returns DXGI_ERROR_NOT_FOUND (0 attached desktop monitors).
+// All other queries (GetDesc/GetDesc1/GetDesc2/GetDesc3/QueryVideoMemoryInfo/etc.)
+// delegate straight to the real hardware adapter.
+struct real_adapter_proxy {
+  const void** vtbl;
+  void* real_adapter;
+  std::atomic<u32> refcount;
+};
+
+static void* adp_proxy_slot(void* real_adp, int idx) {
+  if (!real_adp) return nullptr;
+  const auto vt = *static_cast<const void***>(real_adp);
+  return vt ? const_cast<void*>(vt[idx]) : nullptr;
+}
+
+int TRT_GUEST_ABI adp_proxy_qi(void* self, const void* riid, void** ppv) {
+  if (!ppv) return TRT_E_NOINTERFACE;
+  *ppv = nullptr;
+  if (!is_adapter_iid(riid)) return TRT_E_NOINTERFACE;
+  auto* p = (real_adapter_proxy*)self;
+  p->refcount.fetch_add(1, std::memory_order_relaxed);
+  *ppv = self;
+  return 0;
+}
+u32 TRT_GUEST_ABI adp_proxy_addref(void* self) {
+  return ((real_adapter_proxy*)self)->refcount.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+u32 TRT_GUEST_ABI adp_proxy_release(void* self) {
+  auto* p = (real_adapter_proxy*)self;
+  const u32 rem = p->refcount.fetch_sub(1, std::memory_order_acq_rel) - 1;
+  if (rem == 0) {
+    if (void* fn = adp_proxy_slot(p->real_adapter, 2)) {
+      using fn_t = u32 (TRT_GUEST_ABI *)(void*);
+      ((fn_t)fn)(p->real_adapter);
+    }
+    delete p;
+  }
+  return rem;
+}
+int TRT_GUEST_ABI adp_proxy_set_priv(void* self, const void* g, u32 sz, const void* d) {
+  auto* p = (real_adapter_proxy*)self;
+  void* fn = adp_proxy_slot(p->real_adapter, 3);
+  if (!fn) return TRT_E_NOTIMPL;
+  using fn_t = int (TRT_GUEST_ABI *)(void*, const void*, u32, const void*);
+  return ((fn_t)fn)(p->real_adapter, g, sz, d);
+}
+int TRT_GUEST_ABI adp_proxy_set_priv_if(void* self, const void* g, void* u) {
+  auto* p = (real_adapter_proxy*)self;
+  void* fn = adp_proxy_slot(p->real_adapter, 4);
+  if (!fn) return TRT_E_NOTIMPL;
+  using fn_t = int (TRT_GUEST_ABI *)(void*, const void*, void*);
+  return ((fn_t)fn)(p->real_adapter, g, u);
+}
+int TRT_GUEST_ABI adp_proxy_get_priv(void* self, const void* g, u32* sz, void* d) {
+  auto* p = (real_adapter_proxy*)self;
+  void* fn = adp_proxy_slot(p->real_adapter, 5);
+  if (!fn) return TRT_E_NOTIMPL;
+  using fn_t = int (TRT_GUEST_ABI *)(void*, const void*, u32*, void*);
+  return ((fn_t)fn)(p->real_adapter, g, sz, d);
+}
+int TRT_GUEST_ABI adp_proxy_enum_outputs(void* self, u32 idx, void** out) {
+  if (!out) return TRT_E_INVALIDARG;
+  *out = nullptr;
+  auto* p = (real_adapter_proxy*)self;
+  if (void* fn = adp_proxy_slot(p->real_adapter, 7)) {
+    using fn_t = int (TRT_GUEST_ABI *)(void*, u32, void**);
+    const int hr = ((fn_t)fn)(p->real_adapter, idx, out);
+    if (hr == 0 && *out) return 0;
+  }
+  if (idx == 0) {
+    trt_core_log("d3d: real IDXGIAdapter::EnumOutputs(0) empty on UWP -> virtual output");
+    u32 dummy = 0;
+    *out = out_get_offline_output(&dummy);
+    return 0;
+  }
+  return (int)0x887A0002u;  // DXGI_ERROR_NOT_FOUND
+}
+int TRT_GUEST_ABI adp_proxy_get_desc(void* self, void* desc) {
+  auto* p = (real_adapter_proxy*)self;
+  void* fn = adp_proxy_slot(p->real_adapter, 8);
+  if (!fn) return adp_get_desc(self, desc);
+  using fn_t = int (TRT_GUEST_ABI *)(void*, void*);
+  return ((fn_t)fn)(p->real_adapter, desc);
+}
+int TRT_GUEST_ABI adp_proxy_check_if(void* self, const void* g, i64* ver) {
+  auto* p = (real_adapter_proxy*)self;
+  void* fn = adp_proxy_slot(p->real_adapter, 9);
+  if (!fn) return adp_check_iface(self, g, ver);
+  using fn_t = int (TRT_GUEST_ABI *)(void*, const void*, i64*);
+  return ((fn_t)fn)(p->real_adapter, g, ver);
+}
+int TRT_GUEST_ABI adp_proxy_get_desc1(void* self, void* desc1) {
+  auto* p = (real_adapter_proxy*)self;
+  void* fn = adp_proxy_slot(p->real_adapter, 10);
+  if (!fn) return adp_get_desc1(self, desc1);
+  using fn_t = int (TRT_GUEST_ABI *)(void*, void*);
+  return ((fn_t)fn)(p->real_adapter, desc1);
+}
+int TRT_GUEST_ABI adp_proxy_get_desc2(void* self, void* desc2) {
+  auto* p = (real_adapter_proxy*)self;
+  void* fn = adp_proxy_slot(p->real_adapter, 11);
+  if (!fn) return adp_get_desc23(self, desc2);
+  using fn_t = int (TRT_GUEST_ABI *)(void*, void*);
+  return ((fn_t)fn)(p->real_adapter, desc2);
+}
+int TRT_GUEST_ABI adp_proxy_query_vram(void* self, u32 node, u32 seg, void* info) {
+  auto* p = (real_adapter_proxy*)self;
+  void* fn = adp_proxy_slot(p->real_adapter, 14);
+  if (!fn) return adp_query_vram(self, node, seg, info);
+  using fn_t = int (TRT_GUEST_ABI *)(void*, u32, u32, void*);
+  return ((fn_t)fn)(p->real_adapter, node, seg, info);
+}
+int TRT_GUEST_ABI adp_proxy_set_res(void* self, u32 node, u32 seg, u64 res) {
+  auto* p = (real_adapter_proxy*)self;
+  void* fn = adp_proxy_slot(p->real_adapter, 15);
+  if (!fn) return 0;
+  using fn_t = int (TRT_GUEST_ABI *)(void*, u32, u32, u64);
+  return ((fn_t)fn)(p->real_adapter, node, seg, res);
+}
+int TRT_GUEST_ABI adp_proxy_get_desc3(void* self, void* desc3) {
+  auto* p = (real_adapter_proxy*)self;
+  void* fn = adp_proxy_slot(p->real_adapter, 18);
+  if (!fn) return adp_get_desc23(self, desc3);
+  using fn_t = int (TRT_GUEST_ABI *)(void*, void*);
+  return ((fn_t)fn)(p->real_adapter, desc3);
+}
+
+const void* g_real_adapter_proxy_vtbl[19] = {
+    (const void*)&adp_proxy_qi,           // 0
+    (const void*)&adp_proxy_addref,       // 1
+    (const void*)&adp_proxy_release,      // 2
+    (const void*)&adp_proxy_set_priv,     // 3
+    (const void*)&adp_proxy_set_priv_if,  // 4
+    (const void*)&adp_proxy_get_priv,     // 5
+    (const void*)&get_factory_parent,     // 6 GetParent -> g_factory_obj!
+    (const void*)&adp_proxy_enum_outputs, // 7 EnumOutputs (with UWP fallback!)
+    (const void*)&adp_proxy_get_desc,     // 8
+    (const void*)&adp_proxy_check_if,     // 9
+    (const void*)&adp_proxy_get_desc1,    // 10
+    (const void*)&adp_proxy_get_desc2,    // 11
+    (const void*)&adp_reg_noop,           // 12
+    (const void*)&adp_unreg_noop,         // 13
+    (const void*)&adp_proxy_query_vram,   // 14
+    (const void*)&adp_proxy_set_res,      // 15
+    (const void*)&adp_reg_noop,           // 16
+    (const void*)&adp_unreg_noop,         // 17
+    (const void*)&adp_proxy_get_desc3,    // 18
+};
+
+static void* wrap_real_adapter(void* real_adp) {
+  if (!real_adp) return nullptr;
+  auto* p = new real_adapter_proxy();
+  p->vtbl = g_real_adapter_proxy_vtbl;
+  p->real_adapter = real_adp;
+  p->refcount.store(1, std::memory_order_relaxed);
+  return p;
+}
+
+static bool is_dxgi_device_iid(const void* riid) {
+  if (!riid) return false;
+  return guid_eq(riid, 0x54EC77FAu, 0x1377, 0x44E6, 0x8C,0x32,0x88,0xFD,0x5F,0x44,0xC8,0x4C) ||  // IDXGIDevice
+         guid_eq(riid, 0x77DB970Fu, 0x6276, 0x48BA, 0xBA,0x28,0x07,0x01,0x43,0xB4,0x39,0x2C) ||  // IDXGIDevice1
+         guid_eq(riid, 0x05008617u, 0xFBFD, 0x4051, 0xA7,0x90,0x14,0x48,0x84,0xB4,0xF6,0xA9) ||  // IDXGIDevice2
+         guid_eq(riid, 0x6007896Cu, 0x3244, 0x4AFD, 0xBF,0x18,0xA6,0xD3,0xBE,0xDA,0x50,0x23);    // IDXGIDevice3
+}
+
+static bool is_d3d11_device_or_1_iid(const void* riid) {
+  if (!riid) return false;
+  return guid_eq(riid, 0x00000000u, 0x0000, 0x0000, 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46) ||  // IUnknown
+         guid_eq(riid, 0xDB6F6DDBu, 0xAC77, 0x4E88, 0x82,0x53,0x81,0x9D,0xF9,0xBB,0xF1,0x40) ||  // ID3D11Device
+         guid_eq(riid, 0xA04BFB29u, 0x08EF, 0x43D6, 0xA4,0x9C,0xA9,0xBD,0xBD,0xCB,0xE6,0x86);    // ID3D11Device1
+}
+
+struct ScopedNativeTls {
+  void** saved;
+  ScopedNativeTls() : saved(trt_enter_native_tls()) {}
+  ~ScopedNativeTls() { trt_leave_native_tls(saved); }
+};
+// Serialize D3D11 shader/layout compilation through Xbox's dxilconv.dll
+// (LLVM 3.7 DXBC->DXIL converter) to avoid concurrent heap corruption, and
+// track the currently compiling shader so a crash inside dxilconv.dll identifies
+// the exact DXBC payload with zero per-call I/O overhead.
+std::mutex g_dxilconv_mu;
+std::atomic<u32> g_shader_compile_seq{0};
+struct ScopedShaderTrack {
+  ScopedShaderTrack(const char* kind, const void* ptr, size_t len) {
+    g_trt_inflight_shader_seq = g_shader_compile_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    g_trt_inflight_shader_kind = kind;
+    g_trt_inflight_shader_ptr = ptr;
+    g_trt_inflight_shader_len = len;
+  }
+  ~ScopedShaderTrack() {
+    g_trt_inflight_shader_ptr = nullptr;
+    g_trt_inflight_shader_len = 0;
+    g_trt_inflight_shader_kind = nullptr;
+  }
+};
+
+class DxgiDeviceProxy final : public IDXGIDevice3 {
+  IDXGIDevice3* m_real;
+  std::atomic<ULONG> m_refs{1};
+public:
+  explicit DxgiDeviceProxy(IDXGIDevice3* real) : m_real(real) {}
+  ~DxgiDeviceProxy() { if (m_real) m_real->Release(); }
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    *ppv = nullptr;
+    if (is_dxgi_device_iid(&riid) ||
+        guid_eq(&riid, 0x00000000u, 0x0000, 0x0000, 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46) ||
+        guid_eq(&riid, 0xAEC22FB8u, 0x76F3, 0x4639, 0x9B,0xE0,0x28,0xEB,0x43,0xA6,0x7A,0x2E)) {
+      AddRef();
+      *ppv = this;
+      return S_OK;
+    }
+    return m_real->QueryInterface(riid, ppv);
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return m_refs.fetch_add(1, std::memory_order_relaxed) + 1; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    const ULONG r = m_refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (r == 0) delete this;
+    return r;
+  }
+  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID n, UINT sz, const void* d) override { return m_real->SetPrivateData(n, sz, d); }
+  HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID n, const IUnknown* u) override { return m_real->SetPrivateDataInterface(n, u); }
+  HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID n, UINT* sz, void* d) override { return m_real->GetPrivateData(n, sz, d); }
+  HRESULT STDMETHODCALLTYPE GetParent(REFIID riid, void** ppParent) override {
+    if (!ppParent) return E_POINTER;
+    *ppParent = nullptr;
+    void* raw = nullptr;
+    const HRESULT hr = m_real->GetParent(riid, &raw);
+    if (SUCCEEDED(hr) && raw) {
+      *ppParent = is_adapter_iid(&riid) ? wrap_real_adapter(raw) : raw;
+    }
+    return hr;
+  }
+  HRESULT STDMETHODCALLTYPE GetAdapter(IDXGIAdapter** pAdapter) override {
+    if (!pAdapter) return E_POINTER;
+    *pAdapter = nullptr;
+    IDXGIAdapter* raw = nullptr;
+    const HRESULT hr = m_real->GetAdapter(&raw);
+    if (SUCCEEDED(hr) && raw) {
+      *pAdapter = reinterpret_cast<IDXGIAdapter*>(wrap_real_adapter(raw));
+    }
+    return hr;
+  }
+  HRESULT STDMETHODCALLTYPE CreateSurface(const DXGI_SURFACE_DESC* d, UINT n, DXGI_USAGE u, const DXGI_SHARED_RESOURCE* s, IDXGISurface** pp) override { return m_real->CreateSurface(d, n, u, s, pp); }
+  HRESULT STDMETHODCALLTYPE QueryResourceResidency(IUnknown* const* r, DXGI_RESIDENCY* s, UINT n) override { return m_real->QueryResourceResidency(r, s, n); }
+  HRESULT STDMETHODCALLTYPE SetGPUThreadPriority(INT p) override { return m_real->SetGPUThreadPriority(p); }
+  HRESULT STDMETHODCALLTYPE GetGPUThreadPriority(INT* p) override { return m_real->GetGPUThreadPriority(p); }
+  HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT m) override { return m_real->SetMaximumFrameLatency(m); }
+  HRESULT STDMETHODCALLTYPE GetMaximumFrameLatency(UINT* m) override { return m_real->GetMaximumFrameLatency(m); }
+  HRESULT STDMETHODCALLTYPE OfferResources(UINT n, IDXGIResource* const* r, DXGI_OFFER_RESOURCE_PRIORITY p) override { return m_real->OfferResources(n, r, p); }
+  HRESULT STDMETHODCALLTYPE ReclaimResources(UINT n, IDXGIResource* const* r, BOOL* d) override { return m_real->ReclaimResources(n, r, d); }
+  HRESULT STDMETHODCALLTYPE EnqueueSetEvent(HANDLE h) override { return m_real->EnqueueSetEvent(h); }
+  void STDMETHODCALLTYPE Trim() override { m_real->Trim(); }
+};
+
+class D3D11DeviceProxy final : public ID3D11Device1 {
+  ID3D11Device1* m_real;
+  std::atomic<ULONG> m_refs{1};
+public:
+  explicit D3D11DeviceProxy(ID3D11Device1* real) : m_real(real) {
+    if (m_real) m_real->AddRef();
+  }
+  ~D3D11DeviceProxy() { if (m_real) m_real->Release(); }
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    ScopedNativeTls tls;
+    if (!ppv) return E_POINTER;
+    *ppv = nullptr;
+    if (is_d3d11_device_or_1_iid(&riid)) {
+      AddRef();
+      *ppv = this;
+      return S_OK;
+    }
+    if (is_dxgi_device_iid(&riid)) {
+      IDXGIDevice3* raw3 = nullptr;
+      HRESULT hr = m_real->QueryInterface(__uuidof(IDXGIDevice3), (void**)&raw3);
+      if (SUCCEEDED(hr) && raw3) {
+        *ppv = new DxgiDeviceProxy(raw3);
+        return S_OK;
+      }
+      return hr;
+    }
+    return m_real->QueryInterface(riid, ppv);
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return m_refs.fetch_add(1, std::memory_order_relaxed) + 1; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    const ULONG r = m_refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (r == 0) {
+      ScopedNativeTls tls;
+      delete this;
+    }
+    return r;
+  }
+  HRESULT STDMETHODCALLTYPE CreateBuffer(const D3D11_BUFFER_DESC* a, const D3D11_SUBRESOURCE_DATA* b, ID3D11Buffer** c) override { ScopedNativeTls tls; return m_real->CreateBuffer(a, b, c); }
+  HRESULT STDMETHODCALLTYPE CreateTexture1D(const D3D11_TEXTURE1D_DESC* a, const D3D11_SUBRESOURCE_DATA* b, ID3D11Texture1D** c) override { ScopedNativeTls tls; return m_real->CreateTexture1D(a, b, c); }
+  HRESULT STDMETHODCALLTYPE CreateTexture2D(const D3D11_TEXTURE2D_DESC* a, const D3D11_SUBRESOURCE_DATA* b, ID3D11Texture2D** c) override {
+    ScopedNativeTls tls;
+    HRESULT hr = m_real->CreateTexture2D(a, b, c);
+    if (SUCCEEDED(hr) && a && c && *c) {
+      if (a->BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL)) {
+        if (trt_esram_qualify_and_alloc(a->Width, a->Height, static_cast<uint32_t>(a->Format), a->BindFlags, "D3D11_RT_DS") == 0) {
+          (*c)->SetEvictionPriority(DXGI_RESOURCE_PRIORITY_MAXIMUM);
+        }
+      }
+    }
+    return hr;
+  }
+  HRESULT STDMETHODCALLTYPE CreateTexture3D(const D3D11_TEXTURE3D_DESC* a, const D3D11_SUBRESOURCE_DATA* b, ID3D11Texture3D** c) override { ScopedNativeTls tls; return m_real->CreateTexture3D(a, b, c); }
+  HRESULT STDMETHODCALLTYPE CreateShaderResourceView(ID3D11Resource* a, const D3D11_SHADER_RESOURCE_VIEW_DESC* b, ID3D11ShaderResourceView** c) override { ScopedNativeTls tls; return m_real->CreateShaderResourceView(a, b, c); }
+  HRESULT STDMETHODCALLTYPE CreateUnorderedAccessView(ID3D11Resource* a, const D3D11_UNORDERED_ACCESS_VIEW_DESC* b, ID3D11UnorderedAccessView** c) override { ScopedNativeTls tls; return m_real->CreateUnorderedAccessView(a, b, c); }
+  HRESULT STDMETHODCALLTYPE CreateRenderTargetView(ID3D11Resource* a, const D3D11_RENDER_TARGET_VIEW_DESC* b, ID3D11RenderTargetView** c) override { ScopedNativeTls tls; return m_real->CreateRenderTargetView(a, b, c); }
+  HRESULT STDMETHODCALLTYPE CreateDepthStencilView(ID3D11Resource* a, const D3D11_DEPTH_STENCIL_VIEW_DESC* b, ID3D11DepthStencilView** c) override { ScopedNativeTls tls; return m_real->CreateDepthStencilView(a, b, c); }
+  HRESULT STDMETHODCALLTYPE CreateInputLayout(const D3D11_INPUT_ELEMENT_DESC* a, UINT b, const void* c, SIZE_T d, ID3D11InputLayout** e) override { ScopedNativeTls tls; std::lock_guard<std::mutex> lk(g_dxilconv_mu); ScopedShaderTrack tr("IL", c, d); return m_real->CreateInputLayout(a, b, c, d, e); }
+  HRESULT STDMETHODCALLTYPE CreateVertexShader(const void* a, SIZE_T b, ID3D11ClassLinkage* c, ID3D11VertexShader** d) override { ScopedNativeTls tls; std::lock_guard<std::mutex> lk(g_dxilconv_mu); ScopedShaderTrack tr("VS", a, b); return m_real->CreateVertexShader(a, b, c, d); }
+  HRESULT STDMETHODCALLTYPE CreateGeometryShader(const void* a, SIZE_T b, ID3D11ClassLinkage* c, ID3D11GeometryShader** d) override { ScopedNativeTls tls; std::lock_guard<std::mutex> lk(g_dxilconv_mu); ScopedShaderTrack tr("GS", a, b); return m_real->CreateGeometryShader(a, b, c, d); }
+  HRESULT STDMETHODCALLTYPE CreateGeometryShaderWithStreamOutput(const void* a, SIZE_T b, const D3D11_SO_DECLARATION_ENTRY* c, UINT d, const UINT* e, UINT f, UINT g, ID3D11ClassLinkage* h, ID3D11GeometryShader** i) override { ScopedNativeTls tls; std::lock_guard<std::mutex> lk(g_dxilconv_mu); ScopedShaderTrack tr("GSSO", a, b); return m_real->CreateGeometryShaderWithStreamOutput(a, b, c, d, e, f, g, h, i); }
+  HRESULT STDMETHODCALLTYPE CreatePixelShader(const void* a, SIZE_T b, ID3D11ClassLinkage* c, ID3D11PixelShader** d) override { ScopedNativeTls tls; std::lock_guard<std::mutex> lk(g_dxilconv_mu); ScopedShaderTrack tr("PS", a, b); return m_real->CreatePixelShader(a, b, c, d); }
+  HRESULT STDMETHODCALLTYPE CreateHullShader(const void* a, SIZE_T b, ID3D11ClassLinkage* c, ID3D11HullShader** d) override { ScopedNativeTls tls; std::lock_guard<std::mutex> lk(g_dxilconv_mu); ScopedShaderTrack tr("HS", a, b); return m_real->CreateHullShader(a, b, c, d); }
+  HRESULT STDMETHODCALLTYPE CreateDomainShader(const void* a, SIZE_T b, ID3D11ClassLinkage* c, ID3D11DomainShader** d) override { ScopedNativeTls tls; std::lock_guard<std::mutex> lk(g_dxilconv_mu); ScopedShaderTrack tr("DS", a, b); return m_real->CreateDomainShader(a, b, c, d); }
+  HRESULT STDMETHODCALLTYPE CreateComputeShader(const void* a, SIZE_T b, ID3D11ClassLinkage* c, ID3D11ComputeShader** d) override { ScopedNativeTls tls; std::lock_guard<std::mutex> lk(g_dxilconv_mu); ScopedShaderTrack tr("CS", a, b); return m_real->CreateComputeShader(a, b, c, d); }
+  HRESULT STDMETHODCALLTYPE CreateClassLinkage(ID3D11ClassLinkage** a) override { ScopedNativeTls tls; return m_real->CreateClassLinkage(a); }
+  HRESULT STDMETHODCALLTYPE CreateBlendState(const D3D11_BLEND_DESC* a, ID3D11BlendState** b) override { ScopedNativeTls tls; return m_real->CreateBlendState(a, b); }
+  HRESULT STDMETHODCALLTYPE CreateDepthStencilState(const D3D11_DEPTH_STENCIL_DESC* a, ID3D11DepthStencilState** b) override { ScopedNativeTls tls; return m_real->CreateDepthStencilState(a, b); }
+  HRESULT STDMETHODCALLTYPE CreateRasterizerState(const D3D11_RASTERIZER_DESC* a, ID3D11RasterizerState** b) override { ScopedNativeTls tls; return m_real->CreateRasterizerState(a, b); }
+  HRESULT STDMETHODCALLTYPE CreateSamplerState(const D3D11_SAMPLER_DESC* a, ID3D11SamplerState** b) override { ScopedNativeTls tls; return m_real->CreateSamplerState(a, b); }
+  HRESULT STDMETHODCALLTYPE CreateQuery(const D3D11_QUERY_DESC* a, ID3D11Query** b) override { ScopedNativeTls tls; return m_real->CreateQuery(a, b); }
+  HRESULT STDMETHODCALLTYPE CreatePredicate(const D3D11_QUERY_DESC* a, ID3D11Predicate** b) override { ScopedNativeTls tls; return m_real->CreatePredicate(a, b); }
+  HRESULT STDMETHODCALLTYPE CreateCounter(const D3D11_COUNTER_DESC* a, ID3D11Counter** b) override { ScopedNativeTls tls; return m_real->CreateCounter(a, b); }
+  HRESULT STDMETHODCALLTYPE CreateDeferredContext(UINT a, ID3D11DeviceContext** b) override { ScopedNativeTls tls; return m_real->CreateDeferredContext(a, b); }
+  HRESULT STDMETHODCALLTYPE OpenSharedResource(HANDLE a, REFIID b, void** c) override { ScopedNativeTls tls; return m_real->OpenSharedResource(a, b, c); }
+  HRESULT STDMETHODCALLTYPE CheckFormatSupport(DXGI_FORMAT a, UINT* b) override { ScopedNativeTls tls; return m_real->CheckFormatSupport(a, b); }
+  HRESULT STDMETHODCALLTYPE CheckMultisampleQualityLevels(DXGI_FORMAT a, UINT b, UINT* c) override { ScopedNativeTls tls; return m_real->CheckMultisampleQualityLevels(a, b, c); }
+  void STDMETHODCALLTYPE CheckCounterInfo(D3D11_COUNTER_INFO* a) override { ScopedNativeTls tls; m_real->CheckCounterInfo(a); }
+  HRESULT STDMETHODCALLTYPE CheckCounter(const D3D11_COUNTER_DESC* a, D3D11_COUNTER_TYPE* b, UINT* c, LPSTR d, UINT* e, LPSTR f, UINT* g, LPSTR h, UINT* i) override { ScopedNativeTls tls; return m_real->CheckCounter(a, b, c, d, e, f, g, h, i); }
+  HRESULT STDMETHODCALLTYPE CheckFeatureSupport(D3D11_FEATURE a, void* b, UINT c) override { ScopedNativeTls tls; return m_real->CheckFeatureSupport(a, b, c); }
+  HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID a, UINT* b, void* c) override { ScopedNativeTls tls; return m_real->GetPrivateData(a, b, c); }
+  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID a, UINT b, const void* c) override { ScopedNativeTls tls; return m_real->SetPrivateData(a, b, c); }
+  HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID a, const IUnknown* b) override { ScopedNativeTls tls; return m_real->SetPrivateDataInterface(a, b); }
+  D3D_FEATURE_LEVEL STDMETHODCALLTYPE GetFeatureLevel() override { ScopedNativeTls tls; return m_real->GetFeatureLevel(); }
+  UINT STDMETHODCALLTYPE GetCreationFlags() override { ScopedNativeTls tls; return m_real->GetCreationFlags(); }
+  HRESULT STDMETHODCALLTYPE GetDeviceRemovedReason() override { ScopedNativeTls tls; return m_real->GetDeviceRemovedReason(); }
+  void STDMETHODCALLTYPE GetImmediateContext(ID3D11DeviceContext** a) override { ScopedNativeTls tls; m_real->GetImmediateContext(a); }
+  HRESULT STDMETHODCALLTYPE SetExceptionMode(UINT a) override { ScopedNativeTls tls; return m_real->SetExceptionMode(a); }
+  UINT STDMETHODCALLTYPE GetExceptionMode() override { ScopedNativeTls tls; return m_real->GetExceptionMode(); }
+  void STDMETHODCALLTYPE GetImmediateContext1(ID3D11DeviceContext1** a) override { ScopedNativeTls tls; m_real->GetImmediateContext1(a); }
+  HRESULT STDMETHODCALLTYPE CreateDeferredContext1(UINT a, ID3D11DeviceContext1** b) override { ScopedNativeTls tls; return m_real->CreateDeferredContext1(a, b); }
+  HRESULT STDMETHODCALLTYPE CreateBlendState1(const D3D11_BLEND_DESC1* a, ID3D11BlendState1** b) override { ScopedNativeTls tls; return m_real->CreateBlendState1(a, b); }
+  HRESULT STDMETHODCALLTYPE CreateRasterizerState1(const D3D11_RASTERIZER_DESC1* a, ID3D11RasterizerState1** b) override { ScopedNativeTls tls; return m_real->CreateRasterizerState1(a, b); }
+  HRESULT STDMETHODCALLTYPE CreateDeviceContextState(UINT a, const D3D_FEATURE_LEVEL* b, UINT c, UINT d, REFIID e, D3D_FEATURE_LEVEL* f, ID3DDeviceContextState** g) override { ScopedNativeTls tls; return m_real->CreateDeviceContextState(a, b, c, d, e, f, g); }
+  HRESULT STDMETHODCALLTYPE OpenSharedResource1(HANDLE a, REFIID b, void** c) override { ScopedNativeTls tls; return m_real->OpenSharedResource1(a, b, c); }
+  HRESULT STDMETHODCALLTYPE OpenSharedResourceByName(LPCWSTR a, DWORD b, REFIID c, void** d) override { ScopedNativeTls tls; return m_real->OpenSharedResourceByName(a, b, c, d); }
+};
+
+static void* wrap_real_d3d11_device(void* raw_dev) {
+  if (!raw_dev) return nullptr;
+  ID3D11Device1* dev1 = nullptr;
+  auto* unk = reinterpret_cast<IUnknown*>(raw_dev);
+  if (SUCCEEDED(unk->QueryInterface(__uuidof(ID3D11Device1), (void**)&dev1)) && dev1) {
+    auto* proxy = new D3D11DeviceProxy(dev1);
+    dev1->Release();  // D3D11DeviceProxy constructor AddRef'd dev1
+    return proxy;
+  }
+  return retain_com_object(raw_dev);
+}
+#endif
+
 // --- IDXGIFactory ---
 int TRT_GUEST_ABI fake_EnumAdapters(void* self, u32 index, void** adapter) {
   (void)self;
@@ -1259,7 +1647,18 @@ int TRT_GUEST_ABI fake_EnumAdapters(void* self, u32 index, void** adapter) {
   if (slot && g_hooks.factory) {
     if (!adapter) return TRT_E_INVALIDARG;
     using fn_t = int (TRT_GUEST_ABI *)(void*, u32, void**);
-    return ((fn_t)slot)(g_hooks.factory, index, adapter);
+    void* raw = nullptr;
+    const int hr = ((fn_t)slot)(g_hooks.factory, index, &raw);
+    if (hr == 0 && raw) {
+#if defined(_WIN32)
+      *adapter = wrap_real_adapter(raw);
+#else
+      *adapter = raw;
+#endif
+    } else {
+      *adapter = nullptr;
+    }
+    return hr;
   }
   if (!adapter) return TRT_E_INVALIDARG;
   if (index == 0) {
@@ -1299,7 +1698,18 @@ int TRT_GUEST_ABI fake_EnumAdapters1(void* self, u32 index, void** adapter) {
   if (slot && g_hooks.factory) {
     if (!adapter) return TRT_E_INVALIDARG;
     using fn_t = int (TRT_GUEST_ABI *)(void*, u32, void**);
-    return ((fn_t)slot)(g_hooks.factory, index, adapter);
+    void* raw = nullptr;
+    const int hr = ((fn_t)slot)(g_hooks.factory, index, &raw);
+    if (hr == 0 && raw) {
+#if defined(_WIN32)
+      *adapter = wrap_real_adapter(raw);
+#else
+      *adapter = raw;
+#endif
+    } else {
+      *adapter = nullptr;
+    }
+    return hr;
   }
   if (!adapter) return TRT_E_INVALIDARG;
   if (index == 0) {
@@ -1502,7 +1912,11 @@ extern "C" int TRT_GUEST_ABI trt_D3D11CreateDevice(void* adapter, u32 driver_typ
   const int hr = trt_apply_fl_contract(feature_levels, feature_level_count,
                                        &negotiated);
   if (hr != 0) return hr;
+#if defined(_WIN32)
+  if (out_device) *out_device = wrap_real_d3d11_device(g_hooks.device);
+#else
   if (out_device) *out_device = retain_com_object(g_hooks.device);
+#endif
   if (out_context) *out_context = retain_com_object(g_hooks.context);
   if (out_level) *out_level = negotiated;
   return 0;  // S_OK
@@ -1537,7 +1951,11 @@ extern "C" int TRT_GUEST_ABI trt_D3D11CreateDeviceAndSwapChain(void* adapter, u3
   }
 
   // Publish references only after both parts have succeeded.
+#if defined(_WIN32)
+  if (out_device) *out_device = wrap_real_d3d11_device(g_hooks.device);
+#else
   if (out_device) *out_device = retain_com_object(g_hooks.device);
+#endif
   if (out_context) *out_context = retain_com_object(g_hooks.context);
   if (out_level) *out_level = level;
   return 0;
@@ -1547,6 +1965,7 @@ extern "C" int TRT_GUEST_ABI trt_D3D11CreateDeviceAndSwapChain(void* adapter, u3
 // through the out parameter - returning the pointer itself is a classic
 // mistake and the guest reads it as a failing HRESULT.
 extern "C" int TRT_GUEST_ABI trt_CreateDXGIFactory(void* riid, void** out_factory) {
+  trt_core_log("d3d: CreateDXGIFactory called");
   return fake_QueryInterface(&g_factory_obj, riid, out_factory);
 }
 

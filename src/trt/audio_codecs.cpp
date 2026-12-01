@@ -1,12 +1,15 @@
 // tiramisu/src/trt/audio_codecs.cpp
 // Real audio codec implementations shared across FMOD Core, FMOD Studio, and Wwise:
 //   - FMOD FADPCM (publicly documented XA/PSX-derived 4-bit ADPCM, 140B -> 256 samples/ch)
-//   - IMA-ADPCM (WAV 0x0011, Wwise ADPCM, FSB5 IMA-ADPCM)
+//   - Microsoft ADPCM and IMA-ADPCM (WAV, Wwise, FSB5 IMA)
 //   - FSB5 container & non-Vorbis sample decode (PCM8/16/24/32/Float, IMA-ADPCM, MP3, FADPCM)
 //   - RIFF/WAVE + Wwise .wem + Ogg Vorbis + MP3 buffer decode
 #include "audio_codecs.h"
+#include "acm_codec.h"
 #include "bridge_fmod_studio.h"
+#include "fsb_vorbis_setups.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -31,6 +34,93 @@ int stb_vorbis_get_frame_short_interleaved(stb_vorbis* f, int num_c,
 }
 
 namespace {
+
+static const u8* find_vorbis_setup(u32 crc, size_t* len_out) {
+  for (size_t i = 0; i < sizeof(kFsbVorbisSetups) / sizeof(kFsbVorbisSetups[0]); ++i) {
+    if (kFsbVorbisSetups[i].crc == crc) {
+      *len_out = kFsbVorbisSetups[i].len;
+      return kFsbVorbisSetups[i].data;
+    }
+  }
+  return nullptr;
+}
+
+static void vorbis_id_header(u8 out[30], int channels, u32 rate) {
+  memset(out, 0, 30);
+  out[0] = 0x01;
+  memcpy(out + 1, "vorbis", 6);
+  out[11] = (u8)channels;
+  memcpy(out + 12, &rate, 4);
+  out[28] = 0xB8;
+  out[29] = 0x01;
+}
+
+static const u8 k_vorbis_comment_header[] = {
+    0x03, 'v', 'o', 'r', 'b', 'i', 's',
+    0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00,
+    0x01};
+
+static u32 ogg_crc(const u8* data, size_t len) {
+  static u32 table[256];
+  static bool ready = false;
+  if (!ready) {
+    for (u32 i = 0; i < 256; ++i) {
+      u32 r = i << 24;
+      for (int j = 0; j < 8; ++j)
+        r = (r & 0x80000000u) ? ((r << 1) ^ 0x04C11DB7u) : (r << 1);
+      table[i] = r;
+    }
+    ready = true;
+  }
+  u32 crc = 0;
+  for (size_t i = 0; i < len; ++i)
+    crc = (crc << 8) ^ table[((crc >> 24) ^ data[i]) & 0xFF];
+  return crc;
+}
+
+static void ogg_page_append(std::vector<u8>* out, u32* seq_io, const u8* packet,
+                            size_t packet_len, i64 granulepos, u8 header_type) {
+  const u32 serial = 1;
+  size_t offset = 0;
+  bool first = true;
+  while (first || offset < packet_len) {
+    first = false;
+    size_t take = packet_len - offset;
+    bool last_page = take <= 65025;
+    if (!last_page) take = 65025;
+    u8 segs[256];
+    size_t nseg = 0;
+    size_t remaining = take;
+    do {
+      u8 s = remaining >= 255 ? 255 : (u8)remaining;
+      segs[nseg++] = s;
+      remaining -= s;
+    } while (remaining > 0);
+    if (last_page && take > 0 && (take % 255) == 0) segs[nseg++] = 0;
+    if (last_page && take == 0) segs[nseg++] = 0;
+    const size_t header_len = 27 + nseg;
+    const size_t page_start = out->size();
+    out->resize(page_start + header_len + take);
+    u8* h = out->data() + page_start;
+    memcpy(h, "OggS", 4);
+    h[4] = 0;
+    h[5] = (u8)(header_type & (last_page ? 0xFF : 0x02));
+    if (offset > 0) h[5] |= 0x01;
+    i64 gp = last_page ? granulepos : -1;
+    memcpy(h + 6, &gp, 8);
+    memcpy(h + 14, &serial, 4);
+    u32 seq = (*seq_io)++;
+    memcpy(h + 18, &seq, 4);
+    memset(h + 22, 0, 4);
+    h[26] = (u8)nseg;
+    memcpy(h + 27, segs, nseg);
+    if (take) memcpy(h + header_len, packet + offset, take);
+    u32 crc = ogg_crc(out->data() + page_start, header_len + take);
+    memcpy(h + 22, &crc, 4);
+    offset += take;
+  }
+}
 
 inline u16 rd16(const u8* p) {
   u16 v = 0;
@@ -60,6 +150,46 @@ inline int16_t clamp_s16(int32_t v) {
   if (v > 32767) return 32767;
   if (v < -32768) return -32768;
   return static_cast<int16_t>(v);
+}
+
+// WAVE_FORMAT_ADPCM uses a coefficient pair, two seed samples and a delta
+// per channel. Its samples are not the predictor/index pairs used by IMA.
+int decode_ms_adpcm(const u8* fmt, u32 fmt_len, const u8* data, u32 data_len,
+                    u32 channels, u32 block_align, u32 fact_frames,
+                    trt_decoded_pcm* out) {
+  const u32 header_size = 7 * channels;
+  if (!fmt || fmt_len < 22 || channels > 2 || block_align < header_size ||
+      data_len < block_align || data_len % block_align != 0) return -1;
+  const u32 extra_size = rd16(fmt + 16);
+  const u32 frames_per_block = rd16(fmt + 18);
+  const u32 coefficient_count = rd16(fmt + 20);
+  if (extra_size > fmt_len - 18 || extra_size < 4 + 4 * coefficient_count ||
+      coefficient_count == 0 || coefficient_count > 256 ||
+      frames_per_block != 2 + (block_align - header_size) * 2 / channels)
+    return -1;
+
+  const u64 available = u64(data_len / block_align) * frames_per_block;
+  const u64 frames = fact_frames ? fact_frames : available;
+  if (frames > available || frames > 20000000) return -1;
+  auto* pcm = static_cast<int16_t*>(malloc(size_t(frames) * channels * sizeof(int16_t)));
+  if (!pcm) return -1;
+
+  i16 coefficients[512];
+  for (u32 i = 0; i < 2 * coefficient_count; ++i)
+    coefficients[i] = rds16(fmt + 22 + 2 * i);
+  for (u32 start = 0, offset = 0; start < frames;
+       start += frames_per_block, offset += block_align) {
+    const u32 count = (std::min)(frames_per_block, u32(frames) - start);
+    if (!trt_decode_ms_adpcm_block(data + offset, block_align, channels,
+                                    coefficients, coefficient_count,
+                                    pcm + size_t(start) * channels, count)) {
+      free(pcm);
+      return -1;
+    }
+  }
+  out->samples = pcm;
+  out->frames = u32(frames);
+  return 0;
 }
 
 // FADPCM predictor coefficients (XA/PSX-derived, fixed-point << 6, 7-entry modulo).
@@ -92,12 +222,14 @@ static constexpr int16_t k_ima_step_table[89] = {
    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
 };
 
-inline int16_t ima_step(u8 nibble, int32_t& predictor, int32_t& step_idx) {
+inline int16_t ima_step(u8 nibble, int32_t& predictor, int32_t& step_idx,
+                         bool wwise_rounding = false) {
   int32_t step = k_ima_step_table[step_idx];
   int32_t diff = step >> 3;
   if (nibble & 1) diff += step >> 2;
   if (nibble & 2) diff += step >> 1;
   if (nibble & 4) diff += step;
+  if (wwise_rounding) diff = (step * (2 * (nibble & 7) + 1)) >> 3;
   if (nibble & 8) predictor -= diff;
   else predictor += diff;
   if (predictor > 32767) predictor = 32767;
@@ -106,6 +238,36 @@ inline int16_t ima_step(u8 nibble, int32_t& predictor, int32_t& step_idx) {
   if (step_idx < 0) step_idx = 0;
   if (step_idx > 88) step_idx = 88;
   return static_cast<int16_t>(predictor);
+}
+
+int decode_wwise_ima(const u8* data, u32 data_len, u32 channels, u32 fact_frames,
+                     trt_decoded_pcm* out) {
+  // Each 36-byte channel block contains a predictor plus 63 coded samples.
+  constexpr u32 channel_bytes = 36, block_frames = 64;
+  const u32 block_bytes = channel_bytes * channels;
+  if (data_len < block_bytes) return -1;
+  const u32 full_blocks = data_len / block_bytes;
+  const u64 available = u64(full_blocks) * block_frames;
+  const u64 frames = fact_frames ? fact_frames : available;
+  if (!frames || frames > available || frames > 20000000) return -1;
+  auto* pcm = static_cast<int16_t*>(malloc(size_t(frames) * channels * sizeof(int16_t)));
+  if (!pcm) return -1;
+  for (u32 start = 0, offset = 0; start < frames; start += block_frames, offset += block_bytes) {
+    const u32 count = (std::min)(block_frames, u32(frames) - start);
+    for (u32 ch = 0; ch < channels; ++ch) {
+      const u8* block = data + offset + ch * channel_bytes;
+      int32_t predictor = rds16(block);
+      int32_t index = std::clamp(int32_t(int8_t(block[2])), 0, 88);
+      pcm[size_t(start) * channels + ch] = int16_t(predictor);
+      for (u32 n = 0; n + 1 < count; ++n) {
+        const u8 nibble = (block[4 + n / 2] >> (4 * (n & 1))) & 0xFu;
+        pcm[size_t(start + n + 1) * channels + ch] = ima_step(nibble, predictor, index, true);
+      }
+    }
+  }
+  out->samples = pcm;
+  out->frames = u32(frames);
+  return 0;
 }
 
 int decode_mp3_to_s16(const u8* data, size_t len, trt_decoded_pcm* out) {
@@ -166,6 +328,54 @@ int decode_ogg_to_s16(const u8* data, size_t len, trt_decoded_pcm* out) {
   out->rate = info.sample_rate;
   out->channels = static_cast<u32>(info.channels);
   return 0;
+}
+
+int decode_fsb_vorbis(const u8* data, size_t data_len, u32 rate, u32 channels,
+                      u32 expected_frames, u32 vorbis_crc, trt_decoded_pcm* out) {
+  (void)expected_frames;
+  if (!data || !data_len) return -1;
+  if (data_len >= 4 && memcmp(data, "OggS", 4) == 0) {
+    return decode_ogg_to_s16(data, data_len, out);
+  }
+  size_t setup_len = 0;
+  const u8* setup = find_vorbis_setup(vorbis_crc, &setup_len);
+  if (!setup) {
+    setup = find_vorbis_setup(0xA4F666FCu, &setup_len);
+  }
+  if (!setup || setup_len < 7 || setup[0] != 0x05 || memcmp(setup + 1, "vorbis", 6) != 0) {
+    return -1;
+  }
+  u8 id_header[30];
+  vorbis_id_header(id_header, static_cast<int>(channels ? channels : 2), rate ? rate : 44100u);
+  std::vector<u8> ogg;
+  u32 seq = 0;
+  ogg_page_append(&ogg, &seq, id_header, 30, 0, 0x02);
+  ogg_page_append(&ogg, &seq, k_vorbis_comment_header, 16, 0, 0x00);
+  ogg_page_append(&ogg, &seq, setup, setup_len, 0, 0x00);
+
+  size_t pos = 0;
+  i64 granulepos = 0;
+  int prev_blocksize = 0;
+  int packet_count = 0;
+  while (pos + 2 <= data_len) {
+    u16 plen = 0;
+    memcpy(&plen, data + pos, 2);
+    pos += 2;
+    if (plen == 0) break;
+    if (pos + plen > data_len) return -1;
+    const u8* pkt = data + pos;
+    int blocksize = (pkt[0] & 0x02) ? 2048 : 256;
+    granulepos += (blocksize + prev_blocksize) / 4;
+    prev_blocksize = blocksize;
+    bool last = (pos + plen + 2 > data_len) ||
+                (pos + plen + 2 <= data_len &&
+                 data[pos + plen] == 0 && data[pos + plen + 1] == 0);
+    ogg_page_append(&ogg, &seq, pkt, plen, granulepos, last ? 0x04 : 0x00);
+    pos += plen;
+    ++packet_count;
+  }
+  if (packet_count == 0) return -1;
+  return decode_ogg_to_s16(ogg.data(), ogg.size(), out);
 }
 
 }  // namespace
@@ -337,6 +547,10 @@ int trt_fsb5_decode_payload(u32 fsb_mode, const u8* payload, size_t payload_len,
     return decode_mp3_to_s16(payload, payload_len, out);
   }
 
+  if (fsb_mode == TRT_FSB5_VORBIS) {
+    return decode_fsb_vorbis(payload, payload_len, rate, channels, expected_frames, 0, out);
+  }
+
   // Raw PCM variants: PCM8, PCM16, PCM24, PCM32, PCMFLOAT
   u32 bps = 0;
   if (fsb_mode == TRT_FSB5_PCM8) bps = 1;
@@ -416,6 +630,7 @@ int trt_fsb5_decode_first_sample(const u8* fsb_data, size_t fsb_len,
   const u32 samples0 = static_cast<u32>((raw0 >> 34) & 0x3FFFFFFFull);
   u32 rate = freq_idx < 10 ? k_freq_table[freq_idx] : 44100u;
   u32 loop_start = 0, loop_end = 0, has_loop = 0;
+  u32 vorbis_crc = 0;
   while (next_chunk) {
     if (pos + 4u > shdr_size) return -1;
     const u32 craw = rd32(sh + pos);
@@ -430,6 +645,8 @@ int trt_fsb5_decode_first_sample(const u8* fsb_data, size_t fsb_len,
       loop_start = rd32(sh + pos);
       loop_end = rd32(sh + pos + 4u);
       has_loop = 1;
+    } else if (ctype == 11 && csz >= 4) {
+      vorbis_crc = rd32(sh + pos);
     }
     pos += csz;
   }
@@ -443,9 +660,14 @@ int trt_fsb5_decode_first_sample(const u8* fsb_data, size_t fsb_len,
   const size_t data_base = 60u + shdr_size + name_size;
   if (data_base + data_end > fsb_len || data_end <= data_off0) return -1;
 
-  if (trt_fsb5_decode_payload(mode, fsb_data + data_base + data_off0,
-                              data_end - data_off0, rate, channels, samples0, out) != 0)
+  if (mode == TRT_FSB5_VORBIS) {
+    if (decode_fsb_vorbis(fsb_data + data_base + data_off0, data_end - data_off0,
+                          rate, channels, samples0, vorbis_crc, out) != 0)
+      return -1;
+  } else if (trt_fsb5_decode_payload(mode, fsb_data + data_base + data_off0,
+                                     data_end - data_off0, rate, channels, samples0, out) != 0) {
     return -1;
+  }
   out->loop = has_loop;
   out->loop_start = loop_start;
   out->loop_end = loop_end;
@@ -472,7 +694,8 @@ int trt_decode_audio_buffer(const u8* data, size_t len, trt_decoded_pcm* out) {
   if (memcmp(data, "RIFF", 4) == 0 && memcmp(data + 8, "WAVE", 4) == 0) {
     size_t pos = 12u;
     u16 fmt_tag = 0, channels = 0, block_align = 0, bits = 0;
-    u32 rate = 0;
+    u32 rate = 0, fact_frames = 0, fmt_len = 0;
+    const u8* fmt = nullptr;
     const u8* payload = nullptr;
     u32 payload_len = 0;
     while (pos + 8u <= len) {
@@ -481,6 +704,8 @@ int trt_decode_audio_buffer(const u8* data, size_t len, trt_decoded_pcm* out) {
       pos += 8u;
       if (pos + clen > len) break;
       if (memcmp(cid, "fmt ", 4) == 0 && clen >= 16u) {
+        fmt = data + pos;
+        fmt_len = clen;
         fmt_tag = rd16(data + pos);
         channels = rd16(data + pos + 2u);
         rate = rd32(data + pos + 4u);
@@ -490,6 +715,8 @@ int trt_decode_audio_buffer(const u8* data, size_t len, trt_decoded_pcm* out) {
           // WAVEFORMATEXTENSIBLE: SubFormat first u16 gives PCM/Float/IMA tag
           fmt_tag = rd16(data + pos + 24u);
         }
+      } else if (memcmp(cid, "fact", 4) == 0 && clen >= 4u) {
+        fact_frames = rd32(data + pos);
       } else if (memcmp(cid, "data", 4) == 0) {
         payload = data + pos;
         payload_len = clen;
@@ -510,8 +737,22 @@ int trt_decode_audio_buffer(const u8* data, size_t len, trt_decoded_pcm* out) {
       return trt_fsb5_decode_payload(TRT_FSB5_PCMFLOAT, payload, payload_len,
                                      rate, channels, 0, out);
     }
-    if (fmt_tag == 0x0011u || fmt_tag == 0x0002u || fmt_tag == 0x0069u) {
-      // WAV IMA-ADPCM (0x0011), Wwise ADPCM (0x0002), or Xbox/MS IMA (0x0069)
+    if (fmt_tag == 0x0002u && bits == 4u) {
+      // Wwise reuses this tag with its own per-channel IMA block format.
+      const bool wwise_ima = block_align == 36u * channels &&
+          (fmt_len == 20u || fmt_len == 24u ||
+           (fmt_len == 40u && rd16(fmt + 18) != 60u));
+      const int rc = wwise_ima
+          ? decode_wwise_ima(payload, payload_len, channels, fact_frames, out)
+          : decode_ms_adpcm(fmt, fmt_len, payload, payload_len, channels,
+                             block_align, fact_frames, out);
+      if (rc != 0) return -1;
+      out->rate = rate;
+      out->channels = channels;
+      return 0;
+    }
+    if (fmt_tag == 0x0011u || fmt_tag == 0x0069u) {
+      // WAV IMA-ADPCM (0x0011) or Xbox IMA (0x0069).
       const u32 ba = block_align ? block_align : (36u * channels);
       int16_t* pcm = nullptr;
       u32 got = 0;
@@ -545,6 +786,12 @@ int trt_decode_audio_buffer(const u8* data, size_t len, trt_decoded_pcm* out) {
           }
           break;
         }
+      }
+      // If raw Vorbis packets without OggS container:
+      if (decode_fsb_vorbis(payload, payload_len, rate, channels, 0, 0, out) == 0) {
+        if (!out->rate) out->rate = rate;
+        if (!out->channels) out->channels = channels;
+        return 0;
       }
       return -1;
     }

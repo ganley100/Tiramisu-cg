@@ -60,6 +60,7 @@ extern "C" u32 trt_vk_to_char_ex(u32 vk, const u8* ks);
 extern "C" i16 trt_char_to_vk_scan(u16 ch);
 extern "C" u32 TRT_STDCALL trt_WaitForMultipleObjects(u32 count,
     const u64* handles, int wait_all, u32 ms);
+extern "C" void TRT_STDCALL trt_Sleep(u32 ms);
 
 // Per-window GWL_* / GWLP_* slot storage indexed directly by (k_slot_base + idx)
 // so GWLP_USERDATA (-21), GWL_EXSTYLE (-20), GWL_STYLE (-16), GWLP_ID (-12),
@@ -1152,11 +1153,40 @@ int TRT_STDCALL trt_ReplyMessage(i64 lResult) { (void)lResult; return 0; }
 u32 TRT_STDCALL trt_MsgWaitForMultipleObjects(u32 count, const u64* handles,
                                               int wait_all, u32 ms, u32 mask) {
   (void)mask;
-  return trt_WaitForMultipleObjects(count, handles, wait_all, ms);
+  if (trt_msg_pending()) return count; // WAIT_OBJECT_0 + count
+  if (count == 0) {
+    if (ms == 0) return 0x102u; // WAIT_TIMEOUT
+    const u32 slice = 2;
+    u32 elapsed = 0;
+    while (ms == 0xFFFFFFFFu || elapsed < ms) {
+      trt_Sleep(slice);
+      elapsed += slice;
+      if (trt_msg_pending()) return 0;
+    }
+    return 0x102u; // WAIT_TIMEOUT
+  }
+  const u32 r = trt_WaitForMultipleObjects(count, handles, wait_all, ms);
+  if (r == 0x102u && trt_msg_pending()) return count;
+  return r;
 }
 u32 TRT_STDCALL trt_MsgWaitForMultipleObjectsEx(u32 count, const u64* handles,
                                                 u32 ms, u32 mask, u32 flags) {
-  return trt_WaitForMultipleObjects(count, handles, (flags & 1) ? 1 : 0, ms);
+  (void)mask;
+  if (trt_msg_pending()) return count; // WAIT_OBJECT_0 + count
+  if (count == 0) {
+    if (ms == 0) return 0x102u; // WAIT_TIMEOUT
+    const u32 slice = 2;
+    u32 elapsed = 0;
+    while (ms == 0xFFFFFFFFu || elapsed < ms) {
+      trt_Sleep(slice);
+      elapsed += slice;
+      if (trt_msg_pending()) return 0;
+    }
+    return 0x102u; // WAIT_TIMEOUT
+  }
+  const u32 r = trt_WaitForMultipleObjects(count, handles, (flags & 1) ? 1 : 0, ms);
+  if (r == 0x102u && trt_msg_pending()) return count;
+  return r;
 }
 
 // ---- Caret & Double-click ----
@@ -1653,9 +1683,142 @@ int TRT_STDCALL trt_SystemParametersInfoW(u32 action, u32 psize, void* param,
                                           u32 flags) {
   (void)flags;
   switch (action) {
-    case 0x0029:  // SPI_GETNONCLIENTMETRICS
-      trt_SetLastError(120);  // ERROR_CALL_NOT_IMPLEMENTED
-      return 0;
+    case 0x0029: {  // SPI_GETNONCLIENTMETRICS
+      if (!param) { trt_SetLastError(87); return 0; }
+      struct trt_logfont_w {
+        i32 lfHeight;
+        i32 lfWidth;
+        i32 lfEscapement;
+        i32 lfOrientation;
+        i32 lfWeight;
+        u8 lfItalic;
+        u8 lfUnderline;
+        u8 lfStrikeOut;
+        u8 lfCharSet;
+        u8 lfOutPrecision;
+        u8 lfClipPrecision;
+        u8 lfQuality;
+        u8 lfPitchAndFamily;
+        u16 lfFaceName[32];
+      };
+      struct trt_nonclientmetrics_w {
+        u32 cbSize;
+        i32 iBorderWidth;
+        i32 iScrollWidth;
+        i32 iScrollHeight;
+        i32 iCaptionWidth;
+        i32 iCaptionHeight;
+        trt_logfont_w lfCaptionFont;
+        i32 iSmCaptionWidth;
+        i32 iSmCaptionHeight;
+        trt_logfont_w lfSmCaptionFont;
+        i32 iMenuWidth;
+        i32 iMenuHeight;
+        trt_logfont_w lfMenuFont;
+        trt_logfont_w lfStatusFont;
+        trt_logfont_w lfMessageFont;
+        i32 iPaddedBorderWidth;
+      };
+      static_assert(sizeof(trt_logfont_w) == 92, "LOGFONTW size");
+      static_assert(sizeof(trt_nonclientmetrics_w) == 504, "NONCLIENTMETRICSW size");
+
+      u32 caller_size = *(u32*)param;
+      if (caller_size != sizeof(trt_nonclientmetrics_w) &&
+          caller_size != sizeof(trt_nonclientmetrics_w) - 4) {
+        if (psize == sizeof(trt_nonclientmetrics_w) ||
+            psize == sizeof(trt_nonclientmetrics_w) - 4) {
+          caller_size = psize;
+        } else if (caller_size == 0) {
+          caller_size = sizeof(trt_nonclientmetrics_w);
+        }
+      }
+      trt_nonclientmetrics_w ncm = {};
+      ncm.cbSize = caller_size;
+      ncm.iBorderWidth = 1;
+      ncm.iScrollWidth = 17;
+      ncm.iScrollHeight = 17;
+      ncm.iCaptionWidth = 19;
+      ncm.iCaptionHeight = 19;
+      ncm.iSmCaptionWidth = 15;
+      ncm.iSmCaptionHeight = 15;
+      ncm.iMenuWidth = 19;
+      ncm.iMenuHeight = 19;
+      ncm.iPaddedBorderWidth = 4;
+
+      auto fill_font = [](trt_logfont_w& lf) {
+        lf.lfHeight = -12;
+        lf.lfWidth = 0;
+        lf.lfEscapement = 0;
+        lf.lfOrientation = 0;
+        lf.lfWeight = 400;  // FW_NORMAL
+        lf.lfItalic = 0;
+        lf.lfUnderline = 0;
+        lf.lfStrikeOut = 0;
+        lf.lfCharSet = 1;   // DEFAULT_CHARSET
+        lf.lfOutPrecision = 0;
+        lf.lfClipPrecision = 0;
+        lf.lfQuality = 5;   // CLEARTYPE_QUALITY
+        lf.lfPitchAndFamily = 0;
+        const wchar_t* name = L"Segoe UI";
+        for (int i = 0; name[i] && i < 31; ++i) lf.lfFaceName[i] = (u16)name[i];
+      };
+      fill_font(ncm.lfCaptionFont);
+      fill_font(ncm.lfSmCaptionFont);
+      fill_font(ncm.lfMenuFont);
+      fill_font(ncm.lfStatusFont);
+      fill_font(ncm.lfMessageFont);
+
+      const u32 copy_sz = (caller_size < sizeof(trt_nonclientmetrics_w))
+                              ? caller_size
+                              : (u32)sizeof(trt_nonclientmetrics_w);
+      memcpy(param, &ncm, copy_sz);
+      return 1;
+    }
+    case 0x002D: {  // SPI_GETICONMETRICS
+      if (!param) { trt_SetLastError(87); return 0; }
+      struct trt_logfont_w {
+        i32 lfHeight;
+        i32 lfWidth;
+        i32 lfEscapement;
+        i32 lfOrientation;
+        i32 lfWeight;
+        u8 lfItalic;
+        u8 lfUnderline;
+        u8 lfStrikeOut;
+        u8 lfCharSet;
+        u8 lfOutPrecision;
+        u8 lfClipPrecision;
+        u8 lfQuality;
+        u8 lfPitchAndFamily;
+        u16 lfFaceName[32];
+      };
+      struct trt_iconmetrics_w {
+        u32 cbSize;
+        i32 iHorzSpacing;
+        i32 iVertSpacing;
+        i32 iTitleWrap;
+        trt_logfont_w lfFont;
+      };
+      static_assert(sizeof(trt_iconmetrics_w) == 108, "ICONMETRICSW size");
+      u32 caller_size = *(u32*)param;
+      if (caller_size == 0) caller_size = sizeof(trt_iconmetrics_w);
+      trt_iconmetrics_w im = {};
+      im.cbSize = caller_size;
+      im.iHorzSpacing = 75;
+      im.iVertSpacing = 75;
+      im.iTitleWrap = 1;
+      im.lfFont.lfHeight = -12;
+      im.lfFont.lfWeight = 400;
+      im.lfFont.lfCharSet = 1;
+      im.lfFont.lfQuality = 5;
+      const wchar_t* name = L"Segoe UI";
+      for (int i = 0; name[i] && i < 31; ++i) im.lfFont.lfFaceName[i] = (u16)name[i];
+      const u32 copy_sz = (caller_size < sizeof(trt_iconmetrics_w))
+                              ? caller_size
+                              : (u32)sizeof(trt_iconmetrics_w);
+      memcpy(param, &im, copy_sz);
+      return 1;
+    }
     case 0x0030: {  // SPI_GETWORKAREA
       if (!param) { trt_SetLastError(87); return 0; }
       auto* area = static_cast<rect_i32*>(param);
@@ -1673,6 +1836,18 @@ int TRT_STDCALL trt_SystemParametersInfoW(u32 action, u32 psize, void* param,
       info->minimize_animation = 0;
       return 1;
     }
+    case 0x006E:  // SPI_GETFONTSMOOTHING
+      if (param) *(int*)param = 1;
+      return 1;
+    case 0x006F:  // SPI_GETFONTSMOOTHINGTYPE
+      if (param) *(int*)param = 2;  // FE_FONTSMOOTHINGCLEARTYPE
+      return 1;
+    case 0x0070:  // SPI_GETFONTSMOOTHINGCONTRAST
+      if (param) *(int*)param = 1200;
+      return 1;
+    case 0x0071:  // SPI_GETFONTSMOOTHINGORIENTATION
+      if (param) *(int*)param = 1;  // FE_FONTSMOOTHINGORIENTATIONRGB
+      return 1;
     case 0x1014:
     case 0x1016:  // SPI_GETSCREENSAVEACTIVE
       if (param) *(int*)param = 0;
@@ -1687,6 +1862,97 @@ int TRT_STDCALL trt_SystemParametersInfoW(u32 action, u32 psize, void* param,
 }
 int TRT_STDCALL trt_SystemParametersInfoA(u32 action, u32 psize, void* param,
                                           u32 flags) {
+  if (action == 0x0029) {  // SPI_GETNONCLIENTMETRICS
+    if (!param) { trt_SetLastError(87); return 0; }
+    struct trt_logfont_a {
+      i32 lfHeight;
+      i32 lfWidth;
+      i32 lfEscapement;
+      i32 lfOrientation;
+      i32 lfWeight;
+      u8 lfItalic;
+      u8 lfUnderline;
+      u8 lfStrikeOut;
+      u8 lfCharSet;
+      u8 lfOutPrecision;
+      u8 lfClipPrecision;
+      u8 lfQuality;
+      u8 lfPitchAndFamily;
+      char lfFaceName[32];
+    };
+    struct trt_nonclientmetrics_a {
+      u32 cbSize;
+      i32 iBorderWidth;
+      i32 iScrollWidth;
+      i32 iScrollHeight;
+      i32 iCaptionWidth;
+      i32 iCaptionHeight;
+      trt_logfont_a lfCaptionFont;
+      i32 iSmCaptionWidth;
+      i32 iSmCaptionHeight;
+      trt_logfont_a lfSmCaptionFont;
+      i32 iMenuWidth;
+      i32 iMenuHeight;
+      trt_logfont_a lfMenuFont;
+      trt_logfont_a lfStatusFont;
+      trt_logfont_a lfMessageFont;
+      i32 iPaddedBorderWidth;
+    };
+    static_assert(sizeof(trt_logfont_a) == 60, "LOGFONTA size");
+    static_assert(sizeof(trt_nonclientmetrics_a) == 344, "NONCLIENTMETRICSA size");
+
+    u32 caller_size = *(u32*)param;
+    if (caller_size != sizeof(trt_nonclientmetrics_a) &&
+        caller_size != sizeof(trt_nonclientmetrics_a) - 4) {
+      if (psize == sizeof(trt_nonclientmetrics_a) ||
+          psize == sizeof(trt_nonclientmetrics_a) - 4) {
+        caller_size = psize;
+      } else if (caller_size == 0) {
+        caller_size = sizeof(trt_nonclientmetrics_a);
+      }
+    }
+    trt_nonclientmetrics_a ncm = {};
+    ncm.cbSize = caller_size;
+    ncm.iBorderWidth = 1;
+    ncm.iScrollWidth = 17;
+    ncm.iScrollHeight = 17;
+    ncm.iCaptionWidth = 19;
+    ncm.iCaptionHeight = 19;
+    ncm.iSmCaptionWidth = 15;
+    ncm.iSmCaptionHeight = 15;
+    ncm.iMenuWidth = 19;
+    ncm.iMenuHeight = 19;
+    ncm.iPaddedBorderWidth = 4;
+
+    auto fill_font = [](trt_logfont_a& lf) {
+      lf.lfHeight = -12;
+      lf.lfWidth = 0;
+      lf.lfEscapement = 0;
+      lf.lfOrientation = 0;
+      lf.lfWeight = 400;  // FW_NORMAL
+      lf.lfItalic = 0;
+      lf.lfUnderline = 0;
+      lf.lfStrikeOut = 0;
+      lf.lfCharSet = 1;   // DEFAULT_CHARSET
+      lf.lfOutPrecision = 0;
+      lf.lfClipPrecision = 0;
+      lf.lfQuality = 5;   // CLEARTYPE_QUALITY
+      lf.lfPitchAndFamily = 0;
+      const char* name = "Segoe UI";
+      for (int i = 0; name[i] && i < 31; ++i) lf.lfFaceName[i] = name[i];
+    };
+    fill_font(ncm.lfCaptionFont);
+    fill_font(ncm.lfSmCaptionFont);
+    fill_font(ncm.lfMenuFont);
+    fill_font(ncm.lfStatusFont);
+    fill_font(ncm.lfMessageFont);
+
+    const u32 copy_sz = (caller_size < sizeof(trt_nonclientmetrics_a))
+                            ? caller_size
+                            : (u32)sizeof(trt_nonclientmetrics_a);
+    memcpy(param, &ncm, copy_sz);
+    return 1;
+  }
   return trt_SystemParametersInfoW(action, psize, param, flags);
 }
 int TRT_STDCALL trt_SystemParametersInfoForDpi(u32 uiAction, u32 uiParam,

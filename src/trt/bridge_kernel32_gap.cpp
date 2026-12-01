@@ -663,12 +663,20 @@ struct trt_by_handle_file_information {
 static_assert(sizeof(trt_by_handle_file_information) == 52,
               "BY_HANDLE_FILE_INFORMATION must be exactly 52 bytes");
 
+extern "C" int trt_file_is_dir(void* h);
+extern "C" int trt_file_is_regular_open(void* h);
+extern "C" int trt_file_stat_size(void* handle, u64* size_out);
+
 int TRT_STDCALL trt_GetFileInformationByHandle(void* h, void* info) {
-  FILE* os = trt_file_os(h);
-  if (!os) { trt_SetLastError(6); return 0; }
   if (!info) { trt_SetLastError(87); return 0; }
   trt_by_handle_file_information* b = (trt_by_handle_file_information*)info;
   memset(b, 0, sizeof(*b));
+  if (trt_file_is_dir(h)) {
+    b->dwFileAttributes = 0x10;  // FILE_ATTRIBUTE_DIRECTORY
+    b->nNumberOfLinks = 1;
+    return 1;
+  }
+  if (!trt_file_is_regular_open(h)) { trt_SetLastError(6); return 0; }
   b->dwFileAttributes = 0x80;  // FILE_ATTRIBUTE_NORMAL
   b->nNumberOfLinks = 1;
 
@@ -682,34 +690,21 @@ int TRT_STDCALL trt_GetFileInformationByHandle(void* h, void* info) {
   b->ftLastWriteTime_high = (u32)(ft >> 32);
 
   u64 sz = 0;
-  struct stat st;
-#ifdef _WIN32
-  const int fd = _fileno(os);
-#else
-  const int fd = fileno(os);
-#endif
-  if (fd >= 0 && fstat(fd, &st) == 0) {
-    sz = (u64)st.st_size;
-  } else {
-    const long pos = ftell(os);
-    fseek(os, 0, SEEK_END);
-    const long lsz = ftell(os);
-    fseek(os, pos, SEEK_SET);
-    if (lsz >= 0) sz = (u64)lsz;
-  }
+  if (!trt_file_stat_size(h, &sz)) sz = 0;
   b->nFileSizeLow = (u32)(sz & 0xFFFFFFFFull);
   b->nFileSizeHigh = (u32)(sz >> 32);
   return 1;
 }
 
 i64 TRT_STDCALL trt_GetFileSizeEx(void* h, i64* size) {
-  FILE* os = trt_file_os(h);
-  if (!os) { trt_SetLastError(6); if (size) *size = 0; return 0; }
-  const long pos = ftell(os);
-  fseek(os, 0, SEEK_END);
-  const long sz = ftell(os);
-  fseek(os, pos, SEEK_SET);
-  if (size) *size = (i64)sz;
+  if (!size) { trt_SetLastError(87); return 0; }
+  u64 sz = 0;
+  if (!trt_file_stat_size(h, &sz)) {
+    trt_SetLastError(6);
+    *size = 0;
+    return 0;
+  }
+  *size = (i64)sz;
   return 1;
 }
 
@@ -1330,7 +1325,7 @@ u32 TRT_STDCALL trt_GetModuleFileNameA(void* mod, char* buf, u32 len) {
 u32 TRT_STDCALL trt_GetSystemDirectoryA(char* buf, u32 len) {
   u16 w[128];
   const int n = trt_GetSystemDirectoryW(w, 128);
-  if (!buf || (int)len < n + 1) return (u32)n;
+  if (!buf || (int)len < n + 1) return (u32)(n + 1);
   for (int i = 0; i <= n; ++i) buf[i] = (char)(w[i] & 0x7Fu);
   { char st_line[256]; snprintf(st_line, sizeof(st_line), "strtrace: GetSystemDirectoryA -> buf=%p len=%u value=\"%.128s\"", (void*)buf, len, buf); trt_core_log(st_line); }
   return (u32)n;
@@ -1443,7 +1438,15 @@ u32 TRT_STDCALL trt_GetFileAttributesA(const char* path) {
 int TRT_STDCALL trt_GetFileTime(void* h, u64* created, u64* accessed,
                                 u64* modified) {
   FILE* os = trt_file_os(h);
-  if (!os) { trt_SetLastError(6); return 0; }
+  if (!os) {
+    if (!trt_file_is_regular_open(h)) { trt_SetLastError(6); return 0; }
+    u64 ft = 0;
+    trt_GetSystemTimeAsFileTime(&ft);
+    if (created) *created = ft;
+    if (accessed) *accessed = ft;
+    if (modified) *modified = ft;
+    return 1;
+  }
   u64 ft = 0;
   struct stat st;
 #ifdef _WIN32

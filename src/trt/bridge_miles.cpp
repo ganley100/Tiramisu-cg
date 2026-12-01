@@ -4,6 +4,7 @@
 #include "bridge_miles.h"
 #include "audio_codecs.h"
 #include "bridge_audio.h"
+#include "images.h"
 #include "thunk.h"
 #include "trt.h"
 
@@ -36,7 +37,28 @@ struct miles_handle {
   int loop_count = 1;
   int status = SMP_DONE;
   bool is_stream = false;
+  // Sample-buffer surface. Miles streams audio through a ring of buffers the
+  // guest fills with AIL_load_sample_buffer and queries with
+  // AIL_sample_buffer_info; the ring size, the open buffer and the four
+  // channel levels therefore have to be per handle, not constants.
+  int buffer_count = 1;             // AIL_set_sample_buffer_count, 1..8
+  unsigned buffer_size = 0;         // bytes per buffer (0 = not sized yet)
+  unsigned buffer_used = 0;         // bytes the guest filled the open buffer with
+  const void* buffer_ptr = nullptr; // where that buffer lives in guest memory
+  unsigned format = 3;              // DIG_F_STEREO_16
+  u32 user_data[8] = {};            // AIL_set_sample_user_data slots
+  void* eob_cb = nullptr;           // AIL_register_EOB_callback
+  int in_eob = 0;                   // re-entrancy guard for the guest callback
+  float channel_levels[4] = {1.0f, 1.0f, 1.0f, 1.0f};
 };
+
+// Miles packs format into DIG_F_* codes: low bit = 16-bit, bit 1 = stereo.
+unsigned miles_bytes_per_sample(unsigned format) {
+  return (format & 1u) ? 2u : 1u;
+}
+unsigned miles_channels_for(unsigned format) {
+  return (format & 2u) ? 2u : 1u;
+}
 
 std::mutex g_miles_mu;
 std::atomic<u64> g_miles_seq{1};
@@ -211,6 +233,9 @@ int TRT_GUEST_ABI miles_AIL_load_sample_buffer(void* sam, unsigned index,
   (void)index;
   std::lock_guard<std::mutex> lk(g_miles_mu);
   if (auto* h = find_handle_locked(sam); h && data && len > 0) {
+    h->buffer_ptr = data;
+    h->buffer_size = len;
+    h->buffer_used = len;
     if (!decode_into_handle_locked(h, static_cast<const u8*>(data), len)) {
       // Raw 16-bit PCM fallback if container header wasn't present
       const size_t n = len / sizeof(int16_t);
@@ -226,19 +251,44 @@ int TRT_GUEST_ABI miles_AIL_start_sample(void* sam) {
   if (auto* h = find_handle_locked(sam)) {
     h->status = SMP_PLAYING;
     submit_handle_locked(h);
+    // The bridge hands the buffer to the mixer in one call, so the open
+    // buffer is free again by the time start returns.
+    h->buffer_used = 0;
   }
   return MILES_SUCCESS;
 }
 
 int TRT_GUEST_ABI miles_AIL_stop_sample(void* sam) {
   std::lock_guard<std::mutex> lk(g_miles_mu);
-  if (auto* h = find_handle_locked(sam)) h->status = SMP_STOPPED;
+  if (auto* h = find_handle_locked(sam)) {
+    h->status = SMP_STOPPED;
+    h->buffer_used = 0;
+  }
   return MILES_SUCCESS;
 }
 
 int TRT_GUEST_ABI miles_AIL_end_sample(void* sam) {
-  std::lock_guard<std::mutex> lk(g_miles_mu);
-  if (auto* h = find_handle_locked(sam)) h->status = SMP_DONE;
+  void* cb = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_miles_mu);
+    auto* h = find_handle_locked(sam);
+    if (!h) return 0;
+    h->status = SMP_DONE;
+    h->buffer_used = 0;  // the guest is done with the open buffer
+    if (!h->in_eob && h->eob_cb) {
+      h->in_eob = 1;
+      cb = h->eob_cb;
+    }
+  }
+  // The end-of-buffer callback runs with the handle lock dropped: the guest
+  // handler is expected to fill and start the next buffer, which re-enters
+  // this bridge. The `in_eob` guard stops a handler that only chains buffers
+  // from recursing without bound.
+  if (cb) {
+    trt_call_guest(cb, (u64)(uintptr_t)sam, 0, 0, 0);
+    std::lock_guard<std::mutex> lk(g_miles_mu);
+    if (auto* h = find_handle_locked(sam)) h->in_eob = 0;
+  }
   return MILES_SUCCESS;
 }
 
@@ -246,6 +296,128 @@ int TRT_GUEST_ABI miles_AIL_sample_status(void* sam) {
   std::lock_guard<std::mutex> lk(g_miles_mu);
   if (auto* h = find_handle_locked(sam)) return h->status;
   return SMP_DONE;
+}
+
+// No audio device exposes its latency to the bridge, so the honest answer is
+// the mixer's own submission period: 20 ms.
+int TRT_GUEST_ABI miles_AIL_digital_latency(void* dig) { (void)dig; return 20; }
+
+int TRT_GUEST_ABI miles_AIL_init_sample(void* sam, int format) {
+  std::lock_guard<std::mutex> lk(g_miles_mu);
+  auto* h = find_handle_locked(sam);
+  if (!h) return 0;
+  h->format = (unsigned)format;
+  h->channels = miles_channels_for(h->format);
+  h->buffer_size = 0;
+  h->buffer_used = 0;
+  h->buffer_ptr = nullptr;
+  h->status = SMP_STOPPED;
+  return MILES_SUCCESS;
+}
+
+int TRT_GUEST_ABI miles_AIL_resume_sample(void* sam) {
+  std::lock_guard<std::mutex> lk(g_miles_mu);
+  if (auto* h = find_handle_locked(sam)) h->status = SMP_PLAYING;
+  return MILES_SUCCESS;
+}
+
+int TRT_GUEST_ABI miles_AIL_register_EOB_callback(void* sam, void* cb) {
+  std::lock_guard<std::mutex> lk(g_miles_mu);
+  auto* h = find_handle_locked(sam);
+  if (!h) return 0;
+  h->eob_cb = cb;
+  return MILES_SUCCESS;
+}
+
+int TRT_GUEST_ABI miles_AIL_sample_buffer_available(void* sam) {
+  std::lock_guard<std::mutex> lk(g_miles_mu);
+  auto* h = find_handle_locked(sam);
+  if (!h) return 0;
+  // An unsized handle always accepts the first buffer; after that the open
+  // buffer is available again as soon as the mixer took it.
+  return (h->buffer_size == 0 || h->buffer_used < h->buffer_size) ? 1 : 0;
+}
+
+int TRT_GUEST_ABI miles_AIL_sample_buffer_info(void* sam, void* p_pos, void* p_len,
+                                               void* p_max_len, void* p_pool_len,
+                                               void* p_buffer) {
+  std::lock_guard<std::mutex> lk(g_miles_mu);
+  auto* h = find_handle_locked(sam);
+  if (!h) return 0;
+  if (p_pos) *(int*)p_pos = 0;  // submitted buffers are consumed immediately
+  if (p_len) *(int*)p_len = (int)h->buffer_used;
+  if (p_max_len) *(int*)p_max_len = (int)h->buffer_size;
+  if (p_pool_len) *(int*)p_pool_len = (int)(h->buffer_size * (unsigned)h->buffer_count);
+  if (p_buffer) *(const void**)p_buffer = h->buffer_ptr;
+  return MILES_SUCCESS;
+}
+
+u32 TRT_GUEST_ABI miles_AIL_sample_user_data(void* sam, int idx) {
+  std::lock_guard<std::mutex> lk(g_miles_mu);
+  auto* h = find_handle_locked(sam);
+  if (!h || idx < 0 || idx >= 8) return 0;
+  return h->user_data[idx];
+}
+
+int TRT_GUEST_ABI miles_AIL_set_sample_user_data(void* sam, int idx, u32 val) {
+  std::lock_guard<std::mutex> lk(g_miles_mu);
+  auto* h = find_handle_locked(sam);
+  if (!h) return 0;
+  if (idx < 0 || idx >= 8) return 0;
+  h->user_data[idx] = val;
+  return MILES_SUCCESS;
+}
+
+int TRT_GUEST_ABI miles_AIL_set_sample_buffer_count(void* sam, int count) {
+  if (count < 1) count = 1;
+  if (count > 8) count = 8;  // Miles caps the ring at 8 buffers
+  std::lock_guard<std::mutex> lk(g_miles_mu);
+  auto* h = find_handle_locked(sam);
+  if (!h) return 0;
+  h->buffer_count = count;
+  return MILES_SUCCESS;
+}
+
+int TRT_GUEST_ABI miles_AIL_set_sample_channel_levels(void* sam, float l1, float l2,
+                                                      float l3, float l4) {
+  std::lock_guard<std::mutex> lk(g_miles_mu);
+  auto* h = find_handle_locked(sam);
+  if (!h) return 0;
+  h->channel_levels[0] = std::clamp(l1, 0.0f, 1.0f);
+  h->channel_levels[1] = std::clamp(l2, 0.0f, 1.0f);
+  h->channel_levels[2] = std::clamp(l3, 0.0f, 1.0f);
+  h->channel_levels[3] = std::clamp(l4, 0.0f, 1.0f);
+  // The mixer voice has one gain: the mean of the levels in use is the honest
+  // reduction of a per-channel request.
+  const unsigned n = h->channels ? (h->channels > 4u ? 4u : h->channels) : 1u;
+  float sum = 0.0f;
+  for (unsigned i = 0; i < n; ++i) sum += h->channel_levels[i];
+  h->volume = sum / (float)n;
+  return MILES_SUCCESS;
+}
+
+int TRT_GUEST_ABI miles_AIL_set_sample_playback_rate(void* sam, int rate) {
+  std::lock_guard<std::mutex> lk(g_miles_mu);
+  if (auto* h = find_handle_locked(sam)) h->rate = rate ? (u32)rate : 44100u;
+  return MILES_SUCCESS;
+}
+
+int TRT_GUEST_ABI miles_AIL_minimum_sample_buffer_size(void* dig, int rate, int format) {
+  (void)dig;
+  if (rate <= 0) rate = 44100;
+  // A tenth of a second: one buffer never underruns at the rate the guest
+  // asked for, in the format it asked for.
+  unsigned bytes = (unsigned)rate / 10u * miles_bytes_per_sample((unsigned)format) *
+                   miles_channels_for((unsigned)format);
+  if (bytes < 1024u) bytes = 1024u;
+  return (int)bytes;
+}
+void* TRT_GUEST_ABI miles_AIL_mem_alloc_lock_info(int bytes, void* p1, void* p2) {
+  (void)p1; (void)p2;
+  return calloc(1, bytes ? bytes : 64);
+}
+void TRT_GUEST_ABI miles_AIL_mem_free_lock(void* ptr) {
+  free(ptr);
 }
 
 int TRT_GUEST_ABI miles_AIL_service(void) { return MILES_SUCCESS; }
@@ -340,6 +512,40 @@ extern "C" int trt_bridge_register_miles(void) {
       {"AIL_set_stream_volume_pan", (void*)&miles_AIL_set_stream_volume_pan},
       {"AIL_set_stream_loop_count", (void*)&miles_AIL_set_stream_loop_count},
       {"AIL_stream_status", (void*)&miles_AIL_stream_status},
+      {"AIL_digital_latency", (void*)&miles_AIL_digital_latency},
+      {"AIL_init_sample", (void*)&miles_AIL_init_sample},
+      {"AIL_resume_sample", (void*)&miles_AIL_resume_sample},
+      {"AIL_register_EOB_callback", (void*)&miles_AIL_register_EOB_callback},
+      {"AIL_sample_buffer_available", (void*)&miles_AIL_sample_buffer_available},
+      {"AIL_sample_buffer_info", (void*)&miles_AIL_sample_buffer_info},
+      {"AIL_sample_user_data", (void*)&miles_AIL_sample_user_data},
+      {"AIL_set_sample_user_data", (void*)&miles_AIL_set_sample_user_data},
+      {"AIL_set_sample_buffer_count", (void*)&miles_AIL_set_sample_buffer_count},
+      {"AIL_set_sample_channel_levels", (void*)&miles_AIL_set_sample_channel_levels},
+      {"AIL_set_sample_playback_rate", (void*)&miles_AIL_set_sample_playback_rate},
+      {"AIL_minimum_sample_buffer_size", (void*)&miles_AIL_minimum_sample_buffer_size},
+      {"AIL_mem_alloc_lock_info", (void*)&miles_AIL_mem_alloc_lock_info},
+      {"AIL_mem_free_lock", (void*)&miles_AIL_mem_free_lock},
+      // stdcall @n names for 32-bit imports
+      {"_AIL_allocate_sample_handle@4", (void*)&miles_AIL_allocate_sample_handle},
+      {"_AIL_release_sample_handle@4", (void*)&miles_AIL_free_sample_handle},
+      {"_AIL_digital_latency@4", (void*)&miles_AIL_digital_latency},
+      {"_AIL_init_sample@8", (void*)&miles_AIL_init_sample},
+      {"_AIL_load_sample_buffer@16", (void*)&miles_AIL_load_sample_buffer},
+      {"_AIL_mem_alloc_lock_info@12", (void*)&miles_AIL_mem_alloc_lock_info},
+      {"_AIL_mem_free_lock@4", (void*)&miles_AIL_mem_free_lock},
+      {"_AIL_minimum_sample_buffer_size@12", (void*)&miles_AIL_minimum_sample_buffer_size},
+      {"_AIL_register_EOB_callback@8", (void*)&miles_AIL_register_EOB_callback},
+      {"_AIL_resume_sample@4", (void*)&miles_AIL_resume_sample},
+      {"_AIL_sample_buffer_available@4", (void*)&miles_AIL_sample_buffer_available},
+      {"_AIL_sample_buffer_info@24", (void*)&miles_AIL_sample_buffer_info},
+      {"_AIL_sample_user_data@8", (void*)&miles_AIL_sample_user_data},
+      {"_AIL_set_sample_buffer_count@8", (void*)&miles_AIL_set_sample_buffer_count},
+      {"_AIL_set_sample_channel_levels@20", (void*)&miles_AIL_set_sample_channel_levels},
+      {"_AIL_set_sample_playback_rate@8", (void*)&miles_AIL_set_sample_playback_rate},
+      {"_AIL_set_sample_user_data@12", (void*)&miles_AIL_set_sample_user_data},
+      {"_AIL_set_sample_volume_pan@12", (void*)&miles_AIL_set_sample_volume_pan},
+      {"_AIL_stop_sample@4", (void*)&miles_AIL_stop_sample},
   };
   trt_module_register("mss32.dll", TRT_ROUTE_BUILTIN, k_fns,
                       (int)(sizeof(k_fns) / sizeof(k_fns[0])));

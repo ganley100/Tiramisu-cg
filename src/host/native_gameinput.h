@@ -86,6 +86,8 @@ class native_gameinput {
 
   bool keyboard_active() const { return keyboard_active_.load(); }
   bool mouse_active() const { return mouse_active_.load(); }
+  ULONGLONG last_keyboard_activity() const { return last_keyboard_ms_.load(); }
+  ULONGLONG last_mouse_activity() const { return last_mouse_ms_.load(); }
   // True only while GameInput actually produced mouse data this recently.
   // mouse_active() latches on the first delta and then stays true even if the
   // device stops reporting (or the reading callback never fires again), which
@@ -101,7 +103,6 @@ class native_gameinput {
     const ULONGLONG last = last_wheel_ms_.load();
     return last != 0 && GetTickCount64() - last < 120;
   }
-  bool keyboard_connected() const { return keyboard_connected_.load(); }
 
   using host_key_fn = bool (*)(u16 vk, u16 scan, bool ext, bool down);
 
@@ -113,22 +114,30 @@ class native_gameinput {
       interceptor_last_ms_[vk].store(GetTickCount64());
   }
 
+  void resume() {
+    std::lock_guard<std::mutex> lock(mouse_mu_);
+    focused_ = true;
+  }
+
   void suspend() {
-    // The CoreWindow focus handler releases both native and guest input.
     keyboard_active_.store(false);
-    mouse_active_.store(false);
-    last_wheel_ms_.store(0);
+    last_keyboard_ms_.store(0);
     keyboard_reading_ = nullptr;
     mouse_reading_ = nullptr;
     keys_ = {};
     {
       std::lock_guard<std::mutex> lock(mouse_mu_);
+      focused_ = false;
+      mouse_active_.store(false);
+      last_mouse_ms_.store(0);
+      last_wheel_ms_.store(0);
       mouse_ = {};
       mouse_baseline_ = false;
       dev_mouse_ = {};
       dev_mouse_baseline_ = false;
+      dev_mouse_device_ = nullptr;
+      mouse_click_pending_.store(false);
     }
-    mouse_click_pending_.store(false);
     keyboard_missing_since_ = 0;
     mouse_missing_since_ = 0;
   }
@@ -203,27 +212,18 @@ class native_gameinput {
         (info->supportedInput & GameInputKindMouse) != 0 ||
         (info->usage.page == 0x0001u && info->usage.id == 0x0002u) ||
         info->mouseInfo != nullptr;
-    const bool is_kbd =
-        (info->supportedInput & GameInputKindKeyboard) != 0 ||
-        (info->usage.page == 0x0001u && info->usage.id == 0x0006u);
-    if (is_kbd) {
-      self->keyboard_connected_.store((currentStatus & GameInputDeviceConnected) != 0);
+    const bool connected = (currentStatus & GameInputDeviceConnected) != 0;
+    std::lock_guard<std::mutex> lock(self->dev_mu_);
+    auto& mice = self->mouse_devices_;
+    const auto it = std::find_if(mice.begin(), mice.end(), [&](const auto& ref) {
+      return ref.get() == device;
+    });
+    if (connected && is_mouse && it == mice.end() && mice.size() < 8) {
+      mice.emplace_back().copy_from(device);
+    } else if ((!connected || !is_mouse) && it != mice.end()) {
+      mice.erase(it);
     }
-    if (is_mouse) {
-      self->mouse_connected_.store((currentStatus & GameInputDeviceConnected) != 0);
-    }
-    if (is_mouse && (currentStatus & GameInputDeviceConnected)) {
-      std::lock_guard<std::mutex> lock(self->dev_mu_);
-      bool dup = false;
-      for (const auto& d : self->mouse_devices_) {
-        if (d.get() == device) { dup = true; break; }
-      }
-      if (!dup && self->mouse_devices_.size() < 4) {
-        winrt::com_ptr<IGameInputDevice> ref;
-        ref.copy_from(device);
-        self->mouse_devices_.push_back(std::move(ref));
-      }
-    }
+    self->mouse_connected_.store(!mice.empty());
   }
 
   void probe_raw_report(IGameInputReading& reading, const char* tag) {
@@ -247,13 +247,22 @@ class native_gameinput {
     log_line(line);
   }
 
+  void select_fallback_mouse(const winrt::com_ptr<IGameInputDevice>& device) {
+    if (dev_mouse_device_.get() == device.get()) return;
+    for (unsigned button = 0; button < 5; ++button) {
+      if (dev_mouse_.buttons & (1u << button)) trt_input_mouse_button(button, false);
+    }
+    dev_mouse_ = {};
+    dev_mouse_baseline_ = false;
+    dev_mouse_device_ = device;
+  }
+
   bool poll_device_mouse() {
     std::vector<winrt::com_ptr<IGameInputDevice>> devs;
     {
       std::lock_guard<std::mutex> lock(dev_mu_);
       devs = mouse_devices_;
     }
-    bool clicked = false;
     for (size_t i = 0; i < devs.size(); ++i) {
       winrt::com_ptr<IGameInputReading> mread;
       const HRESULT hr_m = input_->GetCurrentReading(
@@ -261,14 +270,14 @@ class native_gameinput {
       if (SUCCEEDED(hr_m) && mread) {
         probe_raw_report(*mread, "dev-mouse");
         GameInputMouseState st{};
-        if (mread->GetMouseState(&st) &&
-            (st.positionX || st.positionY || st.wheelX || st.wheelY || st.buttons)) {
+        if (mread->GetMouseState(&st)) {
           if (!dev_mouse_hit_logged_) {
             dev_mouse_hit_logged_ = true;
-            log_line("input: per-device GameInput mouse state non-zero!");
+            log_line("input: per-device GameInput mouse state available");
           }
           std::lock_guard<std::mutex> lock(mouse_mu_);
-          clicked |= apply_mouse_state(st, dev_mouse_, dev_mouse_baseline_);
+          select_fallback_mouse(devs[i]);
+          return apply_mouse_state(st, dev_mouse_, dev_mouse_baseline_);
         }
       }
       winrt::com_ptr<IGameInputReading> rread;
@@ -276,7 +285,11 @@ class native_gameinput {
           GameInputKindRawDeviceReport, devs[i].get(), rread.put());
       if (SUCCEEDED(hr_r) && rread) probe_raw_report(*rread, "dev-raw");
     }
-    return clicked;
+    std::lock_guard<std::mutex> lock(mouse_mu_);
+    if (std::none_of(devs.begin(), devs.end(), [&](const auto& ref) {
+          return ref.get() == dev_mouse_device_.get();
+        })) select_fallback_mouse({});
+    return false;
   }
 
   void log_reading_status(GameInputKind kind, HRESULT result, IGameInputReading* reading) {
@@ -336,7 +349,7 @@ class native_gameinput {
     auto* self = static_cast<native_gameinput*>(context);
     if (!self || !reading) return;
     std::lock_guard<std::mutex> lock(self->mouse_mu_);
-    if (self->update_mouse(*reading)) self->mouse_click_pending_.store(true);
+    if (self->focused_ && self->update_mouse(*reading)) self->mouse_click_pending_.store(true);
   }
 
   struct key {
@@ -355,16 +368,19 @@ class native_gameinput {
     }
     keys_ = {};
     keyboard_active_.store(false);
+    last_keyboard_ms_.store(0);
   }
 
   void release_mouse() {
     for (unsigned button = 0; button < 5; ++button) {
-      if (mouse_.buttons & (1u << button)) trt_input_mouse_button(button, false);
+      if ((mouse_.buttons | dev_mouse_.buttons) & (1u << button))
+        trt_input_mouse_button(button, false);
     }
     mouse_ = {};
     mouse_baseline_ = false;
     dev_mouse_ = {};
     dev_mouse_baseline_ = false;
+    dev_mouse_device_ = nullptr;
     mouse_active_.store(false);
     last_mouse_ms_.store(0);
     last_wheel_ms_.store(0);
@@ -482,6 +498,7 @@ class native_gameinput {
     const bool interceptor_on = interceptor_seen_.load();
     for (unsigned vk = 8; vk < next.size(); ++vk) {
       if (keys_[vk].down == next[vk].down) continue;
+      if (next[vk].down) last_keyboard_ms_.store(now);
       const auto& state = next[vk].down ? next[vk] : keys_[vk];
       const u16 vk16 = static_cast<u16>(vk);
       if (host_key_fn_ &&
@@ -578,6 +595,7 @@ class native_gameinput {
   bool mouse_baseline_ = false;
   GameInputMouseState dev_mouse_{};
   bool dev_mouse_baseline_ = false;
+  winrt::com_ptr<IGameInputDevice> dev_mouse_device_;
   bool keyboard_seen_ = false;
   bool mouse_motion_seen_ = false;
   bool mouse_button_seen_ = false;
@@ -599,15 +617,16 @@ class native_gameinput {
   GameInputCallbackToken mouse_callback_token_ = GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE;
   GameInputCallbackToken device_callback_token_ = GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE;
   std::mutex mouse_mu_;
+  bool focused_ = false;
   std::atomic<bool> mouse_callback_active_{false};
   std::atomic<bool> mouse_click_pending_{false};
   host_key_fn host_key_fn_ = nullptr;
   std::atomic<bool> keyboard_active_{false};
+  std::atomic<ULONGLONG> last_keyboard_ms_{0};
   std::atomic<bool> mouse_active_{false};
   std::atomic<ULONGLONG> last_mouse_ms_{0};
   std::atomic<ULONGLONG> last_wheel_ms_{0};
   std::atomic<bool> mouse_connected_{false};
-  std::atomic<bool> keyboard_connected_{false};
 };
 
 }  // namespace longan

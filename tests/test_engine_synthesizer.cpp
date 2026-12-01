@@ -8,6 +8,8 @@
 #include "../src/trt/trt.h"
 #include "../src/trt/pe.h"
 #include "../src/trt/images.h"
+#include "../src/trt/bridge_sys_extras.h"
+#include "../src/trt/input.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +34,9 @@
 extern "C" {
 void* TRT_STDCALL trt_GetProcAddress(void* handle, const char* name);
 u32 TRT_STDCALL trt_GetLastError();
+u32 TRT_STDCALL trt_MsgWaitForMultipleObjects(u32 count, const u64* handles, int wait_all, u32 ms, u32 mask);
+u32 TRT_STDCALL trt_MsgWaitForMultipleObjectsEx(u32 count, const u64* handles, u32 ms, u32 mask, u32 flags);
+void* TRT_STDCALL trt_CreateWindowExW(u32 exstyle, const wchar_t* cls, const wchar_t* title, u32 style, int x, int y, int w, int h, void* parent, void* menu, void* inst, void* param);
 }
 
 namespace {
@@ -448,6 +453,7 @@ int main() {
     mkdir(opt_dir.c_str(), 0755);
     make_fake_pe(opt_dir + "/PlainGame.exe", 0x20b);
     make_fake_file(opt_dir + "/options.ini", "[video]\nwidth=1280\n");
+    make_fake_file(opt_dir + "/assets.pak", "archive from an unknown engine");
 
     trt_engine_profile prof;
     CHECK(trt_synthesize_engine(opt_dir.c_str(), nullptr, &prof), "plain game synthesis succeeded");
@@ -458,9 +464,20 @@ int main() {
     // Custom Native is for binaries that carry evidence of an in-house engine,
     // not for "the scanner found nothing".
     CHECK(prof.engine_type == TRT_ENGINE_UNIVERSAL,
-          "no engine evidence resolves to the universal guest");
+          "a generic .pak archive resolves to the universal guest without engine evidence");
     CHECK((prof.universal_flags & TRT_UNIV_CLEAR_PC) != 0,
           "universal classification sets the PC clear flag");
+    CHECK(prof.cmdline_args.empty(), "generic archives do not inject Unreal arguments");
+
+    const std::string pak_dir = "tests/out/test_synth_ue_content";
+    mkdir(pak_dir.c_str(), 0755);
+    mkdir((pak_dir + "/Content").c_str(), 0755);
+    mkdir((pak_dir + "/Content/Paks").c_str(), 0755);
+    make_fake_pe(pak_dir + "/Game.exe", 0x20b);
+    make_fake_file(pak_dir + "/Content/Paks/pakchunk0.pak", "fixture");
+    CHECK(trt_synthesize_engine(pak_dir.c_str(), nullptr, &prof) &&
+              prof.engine_type == TRT_ENGINE_UNREAL,
+          "Content/Paks layout supplies Unreal engine evidence");
   }
 
   printf("== 8. Engine byte-signature detection (stripped imports) ==\n");
@@ -572,16 +589,21 @@ int main() {
     CHECK(trt_module_route("aksoundengine.dll") == TRT_ROUTE_BUILTIN,
           "known Wwise module stays on the real bridge, never downgraded to STUB");
 
-    // A BUILTIN route is not the same as a real implementation. These three
-    // bridges return success but decode nothing; the coverage report must say
-    // NAMED_SILENT or a title can read as fully supported while silent.
+    // A BUILTIN route is not the same as a real implementation. A bridge that
+    // decodes nothing must say NAMED_SILENT or a title can read as fully
+    // supported while silent — but the calls that DO hold real state (Bink's
+    // container parse, Miles' decoded sample buffers) must read REAL, or the
+    // classification hides work that exists.
     int impl_cls = -1;
     CHECK(trt_symbol_class("aksoundengine.dll", "AK_SoundEngine_Init", &impl_cls) == 1 &&
               impl_cls == TRT_IMPL_NAMED_SILENT,
           "Wwise bridge is classified NAMED_SILENT, not REAL");
     CHECK(trt_symbol_class("bink2w64.dll", "BinkOpen", &impl_cls) == 1 &&
+              impl_cls == TRT_IMPL_REAL,
+          "BinkOpen is REAL: it opens the .bik and parses its header");
+    CHECK(trt_symbol_class("bink2w64.dll", "BinkCopyToBuffer", &impl_cls) == 1 &&
               impl_cls == TRT_IMPL_NAMED_SILENT,
-          "Bink fallback is classified NAMED_SILENT, not REAL");
+          "BinkCopyToBuffer stays NAMED_SILENT: no frame decodes");
     CHECK(trt_symbol_class("mss32.dll", "AIL_startup", &impl_cls) == 1 &&
               impl_cls == TRT_IMPL_NAMED_SILENT,
           "Miles fallback is classified NAMED_SILENT, not REAL");
@@ -1038,6 +1060,280 @@ int main() {
               json.find("\"probe\":\"invalid_image\"") != std::string::npos &&
               json.find("\"dependency_edges_omitted\": 0") != std::string::npos,
           "preflight persists dependency evidence in the launch profile");
+  }
+
+  printf("== 20. Comprehensive Engine Profiles & Title Tweaks ==\n");
+  {
+    // A. TPM Base Services (tbs.dll) & Crash Reporter dynamic deductions
+    CHECK(trt_dynamic_deduce_return_val("tbs.dll", "Tbsi_Context_Create") == 0x80284001u,
+          "Tbsi_Context_Create deduces TBS_E_TPM_NOT_FOUND (0x80284001)");
+    CHECK(trt_dynamic_deduce_return_val("tbs.dll", "Tbsi_GetDeviceInfo") == 0x80284001u,
+          "Tbsi_GetDeviceInfo deduces TBS_E_TPM_NOT_FOUND");
+    CHECK(trt_dynamic_deduce_return_val("tbs.dll", "Tbsi_Get_TCG_Log") == 0x80284001u,
+          "Tbsi_Get_TCG_Log deduces TBS_E_TPM_NOT_FOUND");
+    CHECK(trt_dynamic_deduce_return_val("tbs.dll", "Tbsip_Context_Close") == 0x80284001u,
+          "Tbsip_Context_Close deduces TBS_E_TPM_NOT_FOUND");
+    CHECK(trt_dynamic_deduce_return_val(nullptr, "crs_start_handler") == 0,
+          "crs_start_handler deduces 0 (false) to cleanly disable out-of-process crash reporters");
+
+    // B. tbs.dll BUILTIN runtime execution
+    trt_bridge_register_sys_extras();
+    typedef uint32_t (TRT_GUEST_ABI *pfn_tbs_create)(void*, void**);
+    typedef uint32_t (TRT_GUEST_ABI *pfn_tbs_info)(uint32_t, void*);
+    typedef uint32_t (TRT_GUEST_ABI *pfn_tbs_log)(void*, uint8_t*, uint32_t*);
+    typedef uint32_t (TRT_GUEST_ABI *pfn_tbs_close)(void*);
+
+    pfn_tbs_create fn_create = (pfn_tbs_create)trt_resolve_module(nullptr, "tbs.dll", "Tbsi_Context_Create", 0);
+    CHECK(fn_create != nullptr, "tbs.dll!Tbsi_Context_Create resolves BUILTIN");
+    void* dummy_ctx = (void*)(uintptr_t)0x12345678;
+    uint32_t ret_create = fn_create(nullptr, &dummy_ctx);
+    CHECK(ret_create == 0x80284001u && dummy_ctx == nullptr,
+          "Tbsi_Context_Create clears out-parameter context and returns TBS_E_TPM_NOT_FOUND");
+
+    pfn_tbs_info fn_info = (pfn_tbs_info)trt_resolve_module(nullptr, "tbs.dll", "Tbsi_GetDeviceInfo", 0);
+    CHECK(fn_info != nullptr, "tbs.dll!Tbsi_GetDeviceInfo resolves BUILTIN");
+    uint8_t info_buf[32];
+    memset(info_buf, 0xEE, sizeof(info_buf));
+    uint32_t ret_info = fn_info((uint32_t)sizeof(info_buf), info_buf);
+    bool all_zero = true;
+    for (size_t b = 0; b < sizeof(info_buf); ++b) if (info_buf[b] != 0) all_zero = false;
+    CHECK(ret_info == 0x80284001u && all_zero,
+          "Tbsi_GetDeviceInfo zeroes out-parameter buffer and returns TBS_E_TPM_NOT_FOUND");
+
+    pfn_tbs_log fn_log = (pfn_tbs_log)trt_resolve_module(nullptr, "tbs.dll", "Tbsi_Get_TCG_Log", 0);
+    CHECK(fn_log != nullptr, "tbs.dll!Tbsi_Get_TCG_Log resolves BUILTIN");
+    uint32_t log_len = 500;
+    uint32_t ret_log = fn_log(nullptr, nullptr, &log_len);
+    CHECK(ret_log == 0x80284001u && log_len == 0,
+          "Tbsi_Get_TCG_Log zeroes out-parameter length and returns TBS_E_TPM_NOT_FOUND");
+
+    pfn_tbs_close fn_close = (pfn_tbs_close)trt_resolve_module(nullptr, "tbs.dll", "Tbsip_Context_Close", 0);
+    CHECK(fn_close != nullptr, "tbs.dll!Tbsip_Context_Close resolves BUILTIN");
+    CHECK(fn_close(nullptr) == 0x80284001u, "Tbsip_Context_Close returns TBS_E_TPM_NOT_FOUND");
+
+    // C. Half-Life (AppID 70, GoldSrc, PE32)
+    const std::string hl_root = "tests/out/fixture_hl";
+    std::filesystem::remove_all(hl_root);
+    std::filesystem::create_directories(hl_root);
+    make_pe_with_imports(hl_root + "/hl.exe", 0x10b, {"kernel32.dll", "dsound.dll"});
+    make_fake_file(hl_root + "/steam_appid.txt", "70\n");
+    trt_engine_profile prof_hl{};
+    CHECK(trt_synthesize_engine(hl_root.c_str(), nullptr, &prof_hl), "synthesize Half-Life");
+    CHECK(prof_hl.engine_type == TRT_ENGINE_SOURCE, "Half-Life classifies as TRT_ENGINE_SOURCE");
+    CHECK(prof_hl.preferred_gfx == TRT_GFX_D3D9, "Half-Life prefers D3D9");
+    CHECK(prof_hl.default_input_mode == "pad2kbm", "Half-Life defaults input to pad2kbm");
+    auto has_arg = [](const std::vector<std::string>& args, const std::string& want) {
+      return std::find(args.begin(), args.end(), want) != args.end();
+    };
+    CHECK(has_arg(prof_hl.cmdline_args, "-game") && has_arg(prof_hl.cmdline_args, "valve") &&
+          has_arg(prof_hl.cmdline_args, "-soft") && has_arg(prof_hl.cmdline_args, "-condebug") &&
+          has_arg(prof_hl.cmdline_args, "-novid"),
+          "Half-Life receives -game valve -soft -condebug -novid");
+
+    // D. Half-Life 2 (AppID 220, Source, PE32)
+    const std::string hl2_root = "tests/out/fixture_hl2";
+    std::filesystem::remove_all(hl2_root);
+    std::filesystem::create_directories(hl2_root + "/hl2");
+    make_pe_with_imports(hl2_root + "/hl2.exe", 0x10b, {"tier0.dll", "vstdlib.dll", "d3d9.dll"});
+    make_fake_file(hl2_root + "/steam_appid.txt", "220\n");
+    trt_engine_profile prof_hl2{};
+    CHECK(trt_synthesize_engine(hl2_root.c_str(), nullptr, &prof_hl2), "synthesize Half-Life 2");
+    CHECK(prof_hl2.engine_type == TRT_ENGINE_SOURCE, "Half-Life 2 classifies as TRT_ENGINE_SOURCE");
+    CHECK(prof_hl2.preferred_gfx == TRT_GFX_D3D9, "Half-Life 2 prefers D3D9");
+    CHECK(prof_hl2.default_input_mode == "pad2kbm", "Half-Life 2 defaults input to pad2kbm");
+    CHECK(has_arg(prof_hl2.cmdline_args, "-game") && has_arg(prof_hl2.cmdline_args, "hl2") &&
+          has_arg(prof_hl2.cmdline_args, "-condebug") && has_arg(prof_hl2.cmdline_args, "-novid"),
+          "Half-Life 2 receives -game hl2 -condebug -novid");
+
+    // E. Portal (AppID 400, Source, PE32)
+    const std::string portal_root = "tests/out/fixture_portal";
+    std::filesystem::remove_all(portal_root);
+    std::filesystem::create_directories(portal_root + "/portal");
+    make_pe_with_imports(portal_root + "/hl2.exe", 0x10b, {"tier0.dll", "vstdlib.dll", "d3d9.dll"});
+    make_fake_file(portal_root + "/steam_appid.txt", "400\n");
+    trt_engine_profile prof_portal{};
+    CHECK(trt_synthesize_engine(portal_root.c_str(), nullptr, &prof_portal), "synthesize Portal");
+    CHECK(prof_portal.engine_type == TRT_ENGINE_SOURCE, "Portal classifies as TRT_ENGINE_SOURCE");
+    CHECK(has_arg(prof_portal.cmdline_args, "-game") && has_arg(prof_portal.cmdline_args, "portal"),
+          "Portal receives -game portal");
+
+    // F. Garry's Mod (AppID 4000, Source, bin/win64/gmod.exe)
+    const std::string gmod_root = "tests/out/fixture_gmod";
+    std::filesystem::remove_all(gmod_root);
+    std::filesystem::create_directories(gmod_root + "/bin/win64");
+    make_pe_with_imports(gmod_root + "/gmod.exe", 0x10b, {"tier0.dll"});
+    make_pe_with_imports(gmod_root + "/bin/win64/gmod.exe", 0x20b, {"tier0.dll", "d3d9.dll"});
+    make_fake_file(gmod_root + "/steam_appid.txt", "4000\n");
+    trt_engine_profile prof_gmod{};
+    CHECK(trt_synthesize_engine(gmod_root.c_str(), nullptr, &prof_gmod), "synthesize Garry's Mod");
+    CHECK(prof_gmod.engine_type == TRT_ENGINE_SOURCE, "Garry's Mod classifies as TRT_ENGINE_SOURCE");
+    CHECK(has_arg(prof_gmod.cmdline_args, "-condebug") &&
+          has_arg(prof_gmod.cmdline_args, "--single-process") &&
+          has_arg(prof_gmod.cmdline_args, "--no-sandbox"),
+          "Garry's Mod receives -condebug --single-process --no-sandbox");
+
+    // G. Super Fancy Pants Adventure (AppID 668210, Adobe AIR / Flash)
+    const std::string sfpa_root = "tests/out/fixture_sfpa";
+    std::filesystem::remove_all(sfpa_root);
+    std::filesystem::create_directories(sfpa_root + "/Adobe AIR/Versions/1.0");
+    make_pe_with_imports(sfpa_root + "/SFPA.exe", 0x10b, {"kernel32.dll", "dsound.dll"});
+    make_fake_file(sfpa_root + "/Adobe AIR/Versions/1.0/Adobe AIR.dll", "fake air dll");
+    make_fake_file(sfpa_root + "/steam_appid.txt", "668210\n");
+    trt_engine_profile prof_sfpa{};
+    CHECK(trt_synthesize_engine(sfpa_root.c_str(), nullptr, &prof_sfpa), "synthesize SFPA");
+    CHECK(prof_sfpa.engine_type == TRT_ENGINE_ADOBE_AIR, "SFPA classifies as TRT_ENGINE_ADOBE_AIR");
+    CHECK(prof_sfpa.default_input_mode == "controller", "SFPA defaults input to controller");
+    auto has_shim = [](const std::vector<std::string>& shims, const std::string& want) {
+      return std::find(shims.begin(), shims.end(), want) != shims.end();
+    };
+    CHECK(has_shim(prof_sfpa.synthetic_shims, "dsound.dll:bridge_dsound") &&
+          has_shim(prof_sfpa.synthetic_shims, "winmm.dll:bridge_winmm"),
+          "SFPA receives dsound and winmm shims");
+
+    // H. 20XX (AppID 322110, Adobe AIR / Flash wrapper)
+    const std::string xx_root = "tests/out/fixture_20xx";
+    std::filesystem::remove_all(xx_root);
+    std::filesystem::create_directories(xx_root);
+    make_pe_with_imports(xx_root + "/20XX.exe", 0x10b, {"kernel32.dll", "dsound.dll", "flash.ocx"});
+    make_fake_file(xx_root + "/steam_appid.txt", "322110\n");
+    trt_engine_profile prof_xx{};
+    CHECK(trt_synthesize_engine(xx_root.c_str(), nullptr, &prof_xx), "synthesize 20XX");
+    CHECK(prof_xx.engine_type == TRT_ENGINE_ADOBE_AIR, "20XX classifies as TRT_ENGINE_ADOBE_AIR");
+    CHECK(prof_xx.default_input_mode == "controller", "20XX defaults input to controller");
+
+    // I. Ghost of Tsushima (AppID 2215430, Decima, D3D12, tbs.dll)
+    const std::string tsushima_root = "tests/out/fixture_tsushima";
+    std::filesystem::remove_all(tsushima_root);
+    std::filesystem::create_directories(tsushima_root);
+    make_pe_with_imports(tsushima_root + "/GhostOfTsushima.exe", 0x20b, {"kernel32.dll", "d3d12.dll"});
+    make_fake_file(tsushima_root + "/steam_appid.txt", "2215430\n");
+    trt_engine_profile prof_tsushima{};
+    CHECK(trt_synthesize_engine(tsushima_root.c_str(), nullptr, &prof_tsushima), "synthesize Ghost of Tsushima");
+    CHECK(prof_tsushima.preferred_gfx == TRT_GFX_D3D12, "Ghost of Tsushima prefers D3D12");
+    CHECK(has_arg(prof_tsushima.cmdline_args, "-nolauncher"), "Ghost of Tsushima receives -nolauncher");
+    CHECK(has_shim(prof_tsushima.synthetic_shims, "tbs.dll:bridge_sys_extras"),
+          "Ghost of Tsushima provisions tbs.dll:bridge_sys_extras shim");
+
+    // J. Marvel's Spider-Man Remastered (AppID 1817070, D3D12, -nolauncher)
+    const std::string spiderman_root = "tests/out/fixture_spiderman";
+    std::filesystem::remove_all(spiderman_root);
+    std::filesystem::create_directories(spiderman_root);
+    make_pe_with_imports(spiderman_root + "/Spider-Man.exe", 0x20b, {"kernel32.dll", "d3d12.dll"});
+    make_fake_file(spiderman_root + "/steam_appid.txt", "1817070\n");
+    trt_engine_profile prof_spiderman{};
+    CHECK(trt_synthesize_engine(spiderman_root.c_str(), nullptr, &prof_spiderman), "synthesize Spider-Man");
+    CHECK(prof_spiderman.preferred_gfx == TRT_GFX_D3D12, "Spider-Man prefers D3D12");
+    CHECK(has_arg(prof_spiderman.cmdline_args, "-nolauncher"), "Spider-Man receives -nolauncher");
+    CHECK(has_shim(prof_spiderman.synthetic_shims, "tbs.dll:bridge_sys_extras"),
+          "Spider-Man provisions tbs.dll:bridge_sys_extras shim");
+
+    // K. Fears to Fathom - Scratch Creek (AppID 4121170, Unity D3D12)
+    const std::string sc_root = "tests/out/fixture_scratchcreek";
+    std::filesystem::remove_all(sc_root);
+    std::filesystem::create_directories(sc_root + "/Fears to Fathom - Scratch Creek_Data/Managed");
+    make_pe_with_imports(sc_root + "/Fears to Fathom - Scratch Creek.exe", 0x20b, {"UnityPlayer.dll", "d3d12.dll"});
+    make_fake_file(sc_root + "/steam_appid.txt", "4121170\n");
+    trt_engine_profile prof_sc{};
+    CHECK(trt_synthesize_engine(sc_root.c_str(), nullptr, &prof_sc), "synthesize Scratch Creek");
+    CHECK(prof_sc.preferred_gfx == TRT_GFX_D3D12, "Scratch Creek prefers D3D12");
+    CHECK(has_arg(prof_sc.cmdline_args, "-force-d3d12"), "Scratch Creek receives -force-d3d12");
+
+    // L. RV There Yet? (AppID 3949040, Unreal Engine)
+    const std::string rv_root = "tests/out/fixture_rvthereyet";
+    std::filesystem::remove_all(rv_root);
+    std::filesystem::create_directories(rv_root + "/Content/Paks");
+    make_pe_with_imports(rv_root + "/RVThereYet-Win64-Shipping.exe", 0x20b, {"kernel32.dll", "d3d11.dll"});
+    make_fake_file(rv_root + "/steam_appid.txt", "3949040\n");
+    make_fake_file(rv_root + "/Content/Paks/RVThereYet.pak", "fake pak");
+    trt_engine_profile prof_rv{};
+    CHECK(trt_synthesize_engine(rv_root.c_str(), nullptr, &prof_rv), "synthesize RV There Yet?");
+    CHECK(prof_rv.engine_type == TRT_ENGINE_UNREAL, "RV There Yet? classifies as TRT_ENGINE_UNREAL");
+    CHECK(has_arg(prof_rv.cmdline_args, "-windowed") && has_arg(prof_rv.cmdline_args, "-NoVerifyGC") &&
+          has_arg(prof_rv.cmdline_args, "-dx11"),
+          "RV There Yet? receives Unreal arguments");
+  }
+
+  // == 21. Advanced Desktop Message Loops & Subsystem Lowering ==
+  {
+    printf("\n== 21. Advanced Desktop Message Loops & Subsystem Lowering ==\n");
+
+    // Clear any messages
+    trt_msg m{};
+    while (trt_msg_peek(&m, true)) {}
+
+    // 1. MsgWaitForMultipleObjects timeout on empty queue
+    u32 r_timeout = trt_MsgWaitForMultipleObjects(0, nullptr, 0, 0, 0);
+    CHECK(r_timeout == 0x102u, "MsgWaitForMultipleObjects returns WAIT_TIMEOUT on empty queue with timeout=0");
+
+    // 2. Post message and verify immediate wake-up
+    CHECK(trt_msg_post(0x0400, 123, 456), "post test message");
+    CHECK(trt_msg_pending(), "queue reports pending message");
+
+    u32 r_msg = trt_MsgWaitForMultipleObjects(0, nullptr, 0, 0, 0);
+    CHECK(r_msg == 0, "MsgWaitForMultipleObjects(count=0) returns 0 (WAIT_OBJECT_0) when message is pending");
+
+    u64 dummy[2] = {0, 0};
+    u32 r_msg_handles = trt_MsgWaitForMultipleObjects(2, dummy, 0, 0, 0);
+    CHECK(r_msg_handles == 2, "MsgWaitForMultipleObjects(count=2) returns 2 (WAIT_OBJECT_0 + count)");
+
+    u32 r_msg_ex = trt_MsgWaitForMultipleObjectsEx(2, dummy, 0, 0, 0);
+    CHECK(r_msg_ex == 2, "MsgWaitForMultipleObjectsEx(count=2) returns 2 (WAIT_OBJECT_0 + count)");
+
+    // Drain test message
+    CHECK(trt_msg_peek(&m, true), "peek/drain message from queue");
+    CHECK(m.message == 0x0400, "drained message matches posted opcode");
+
+    // 3. HWND_MESSAGE offscreen message-only window creation
+    void* msg_wnd = trt_CreateWindowExW(0, L"STATIC", L"MsgOnlyWnd", 0, 0, 0, 0, 0,
+                                       (void*)(uintptr_t)-3, nullptr, nullptr, nullptr);
+    CHECK(msg_wnd != nullptr, "CreateWindowExW succeeds for HWND_MESSAGE parent");
+
+    // 4. dxil_lower.py modified MD5 hash check
+    int py_rc = system("python3 tools/dxil_lower.py --test-hash >/dev/null 2>&1");
+    CHECK(py_rc == 0, "tools/dxil_lower.py modified MD5 container validator hash executes cleanly");
+  }
+
+  // == 22. Title Profiles, Factorio Discovery & Unreal Engine.ini Synthesis ==
+  {
+    printf("\n== 22. Title Profiles, Factorio Discovery & Unreal Engine.ini Synthesis ==\n");
+
+    // 1. Factorio (AppID 427520, bin/x64/factorio.exe)
+    const std::string fac_root = "tests/out/fixture_factorio";
+    std::filesystem::remove_all(fac_root);
+    std::filesystem::create_directories(fac_root + "/bin/x64");
+    make_pe_with_imports(fac_root + "/bin/x64/factorio.exe", 0x20b, {"kernel32.dll", "d3d11.dll"});
+    make_fake_file(fac_root + "/steam_appid.txt", "427520\n");
+    trt_engine_profile prof_fac{};
+    CHECK(trt_synthesize_engine(fac_root.c_str(), nullptr, &prof_fac), "synthesize Factorio");
+    CHECK(prof_fac.main_exe_rel == "bin/x64/factorio.exe" || prof_fac.main_exe_rel == "bin\\x64\\factorio.exe",
+          "Factorio candidate discovery picks bin/x64/factorio.exe");
+    CHECK(prof_fac.preferred_gfx == TRT_GFX_D3D11, "Factorio prefers D3D11");
+
+    // 2. Unreal Engine.ini XInput controller polling synthesis
+    const std::string ue_c = "tests/out/fixture_ue_c";
+    std::filesystem::remove_all(ue_c);
+    std::filesystem::create_directories(ue_c);
+    trt_engine_profile prof_ue{};
+    prof_ue.engine_type = TRT_ENGINE_UNREAL;
+    prof_ue.game_name = "TestUEGame";
+    prof_ue.screen_width = 1280;
+    prof_ue.screen_height = 720;
+    prof_ue.fullscreen = false;
+
+    char out_path[1024] = {};
+    int wrote = trt_engine_write_user_settings(&prof_ue, ue_c.c_str(), out_path, sizeof(out_path));
+    CHECK(wrote > 0, "trt_engine_write_user_settings writes platform user settings");
+
+    const std::string ue_ini_path = ue_c + "/Users/Player/AppData/Local/TestUEGame/Saved/Config/Windows/Engine.ini";
+    FILE* fe = fopen(ue_ini_path.c_str(), "rb");
+    CHECK(fe != nullptr, "Engine.ini synthesized under Saved/Config/Windows");
+    if (fe) {
+      char buf[1024] = {};
+      fread(buf, 1, sizeof(buf) - 1, fe);
+      fclose(fe);
+      CHECK(strstr(buf, "XInput.ForceControllerStateUpdate=1") != nullptr,
+            "Engine.ini contains XInput.ForceControllerStateUpdate=1");
+    }
   }
 
   printf("ALL ENGINE SYNTHESIZER CHECKS PASSED CLEANLY.\n");

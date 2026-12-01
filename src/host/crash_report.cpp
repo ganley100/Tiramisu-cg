@@ -107,6 +107,66 @@ void section(std::string* out, const char* title, const std::string& body,
   }
 }
 
+std::string scrub_log_tail(const std::string& in) {
+  if (in.empty()) return in;
+  std::string out;
+  out.reserve(in.size());
+  size_t pos = 0;
+  while (pos < in.size()) {
+    size_t eol = in.find('\n', pos);
+    if (eol == std::string::npos) eol = in.size();
+    std::string line = in.substr(pos, eol - pos);
+    pos = (eol < in.size()) ? eol + 1 : eol;
+
+    std::string lower = line;
+    for (char& c : lower) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+
+    if (lower.find("token=") != std::string::npos ||
+        lower.find("secret=") != std::string::npos ||
+        lower.find("password=") != std::string::npos ||
+        lower.find("bearer ") != std::string::npos ||
+        lower.find("jwt=") != std::string::npos) {
+      out += "<redacted sensitive line>\n";
+      continue;
+    }
+
+    std::string clean;
+    clean.reserve(line.size());
+    for (size_t i = 0; i < line.size(); ) {
+      if (i + 3 <= line.size() && isalpha((unsigned char)line[i]) && line[i + 1] == ':' && (line[i + 2] == '\\' || line[i + 2] == '/')) {
+        size_t end = i + 3;
+        while (end < line.size() && line[end] != ' ' && line[end] != '\t' && line[end] != '"' && line[end] != '\'' && line[end] != '\r') ++end;
+        size_t last_slash = line.rfind('\\', end);
+        size_t last_fwd = line.rfind('/', end);
+        if (last_fwd != std::string::npos && (last_slash == std::string::npos || last_fwd > last_slash)) last_slash = last_fwd;
+        if (last_slash != std::string::npos && last_slash >= i) {
+          clean += "<path>\\";
+          clean += line.substr(last_slash + 1, end - (last_slash + 1));
+        } else {
+          clean += line.substr(i, end - i);
+        }
+        i = end;
+      } else if (i + 6 <= line.size() && (line.compare(i, 6, "/home/") == 0 || line.compare(i, 7, "/Users/") == 0)) {
+        size_t end = i + 6;
+        while (end < line.size() && line[end] != ' ' && line[end] != '\t' && line[end] != '"' && line[end] != '\'' && line[end] != '\r') ++end;
+        size_t last_slash = line.rfind('/', end);
+        if (last_slash != std::string::npos && last_slash >= i) {
+          clean += "<path>/";
+          clean += line.substr(last_slash + 1, end - (last_slash + 1));
+        } else {
+          clean += line.substr(i, end - i);
+        }
+        i = end;
+      } else {
+        clean += line[i++];
+      }
+    }
+    out += clean;
+    out += '\n';
+  }
+  return out;
+}
+
 }  // namespace
 
 std::string crash_report_dir(const std::string& local_state) {
@@ -129,7 +189,7 @@ std::string crash_report_write(const std::string& local_state,
   section(&text, "registers and stack", in.detail, "(no context captured)");
   section(&text, "settings in force", in.settings_ini, "(settings unavailable)");
   section(&text, "shader census", in.census_json, "(no shaders translated)");
-  section(&text, "log tail", in.log_tail, "(log unavailable)");
+  section(&text, "log tail", scrub_log_tail(in.log_tail), "(log unavailable)");
 
   FILE* f = fopen(path.c_str(), "wb");
   if (!f) return std::string();

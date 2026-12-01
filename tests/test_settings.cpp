@@ -58,7 +58,8 @@ int main() {
   const auto d = longan::settings_get();
   CHECK(d.mouse_speed == 50 && d.wheel_speed == 50 && d.pad_vibration &&
             d.write_watch && d.os_major == 10 && d.os_build == 19045 &&
-            d.default_input == "auto" && d.log_lines == 14,
+            d.default_input == "auto" && d.log_lines == 14 &&
+            d.deferred_vmem_threshold_mb == 16,
         "defaults with no settings.ini present");
 
   // 2. store -> save -> load round-trip
@@ -75,6 +76,7 @@ int main() {
   s.steam_auth = false;
   s.show_qr = false;
   s.log_lines = 30;
+  s.deferred_vmem_threshold_mb = 32;
   longan::settings_store(s, root);
   CHECK(read_file(root + "/settings.ini").find("mouse_speed=88") !=
             std::string::npos,
@@ -84,7 +86,7 @@ int main() {
   CHECK(r.default_input == "pad2kbm" && r.mouse_speed == 88 &&
             r.wheel_speed == 12 && !r.pad_vibration && !r.write_watch &&
             !r.steam_auth && !r.show_qr && r.log_lines == 30 &&
-            r.win11_personality,
+            r.win11_personality && r.deferred_vmem_threshold_mb == 32,
         "round-trip restores every field");
 
   // 3. bridge getters see the same values
@@ -96,6 +98,8 @@ int main() {
         "trt_settings_write_watch reports stored false");
   CHECK(longan::trt_settings_pad_vibration() == false,
         "trt_settings_pad_vibration reports stored false");
+  CHECK(longan::trt_settings_deferred_vmem_threshold_mb() == 32,
+        "trt_settings_deferred_vmem_threshold_mb reports stored value");
 
   // 4. partial INI: unknown keys ignored, missing keys keep defaults
   {
@@ -292,6 +296,99 @@ int main() {
           "changing the tier reaches the bridge getter");
     sq.texture_quality = 2;
     longan::settings_store(sq, root);
+  }
+
+  // ---- 13. built-in title preset database & profile layering ------------
+  {
+    printf("13. built-in title preset database & profile layering\n");
+    // Verify title preset resolution
+    std::string hl2_ini = longan::settings_title_preset_ini(220, "Half-Life 2");
+    CHECK(hl2_ini.find("default_input=pad2kbm") != std::string::npos, "HL2 preset sets pad2kbm");
+    CHECK(hl2_ini.find("launch_args=\"-game hl2 -condebug -novid\"") != std::string::npos, "HL2 preset sets launch_args");
+
+    std::string fac_ini = longan::settings_title_preset_ini(427520, "Factorio");
+    CHECK(fac_ini.find("frame_rate_cap=60") != std::string::npos, "Factorio preset sets 60 fps cap");
+    CHECK(fac_ini.find("default_input=controller") != std::string::npos, "Factorio preset sets controller");
+
+    std::string got_ini = longan::settings_title_preset_ini(2215430, "Ghost of Tsushima");
+    CHECK(got_ini.find("launch_args=\"-nolauncher\"") != std::string::npos, "Ghost of Tsushima preset sets -nolauncher");
+    CHECK(got_ini.find("texture_quality=2") != std::string::npos, "Ghost of Tsushima preset sets texture_quality=2");
+
+    std::string gmod_ini = longan::settings_title_preset_ini(4000, "Garry's Mod");
+    CHECK(gmod_ini.find("launch_args=\"-condebug --single-process --no-sandbox\"") != std::string::npos, "Garry's Mod preset sets args");
+
+    std::string sfpa_ini = longan::settings_title_preset_ini(668210, "Super Fancy Pants Adventure");
+    CHECK(sfpa_ini.find("default_input=controller") != std::string::npos, "SFPA preset sets controller");
+
+    // Test automatic profile layering for a title directory
+    std::string title_dir = root + "/FactorioGame";
+#ifdef _WIN32
+    CreateDirectoryA(title_dir.c_str(), nullptr);
+#else
+    mkdir(title_dir.c_str(), 0777);
+#endif
+    longan::settings_load_profile(title_dir, "");
+    longan::host_settings s_fac = longan::settings_get();
+    CHECK(s_fac.frame_rate_cap == 60, "Factorio automatic preset applies frame_rate_cap=60");
+    CHECK(s_fac.default_input == "controller", "Factorio automatic preset applies default_input=controller");
+
+    // Test user profile overriding title preset
+    std::string user_prof_ini = "frame_rate_cap=120\n";
+    longan::settings_write_user_profile(title_dir, user_prof_ini);
+    longan::settings_load_profile(title_dir, "");
+    longan::host_settings s_user = longan::settings_get();
+    CHECK(s_user.frame_rate_cap == 120, "User profile cleanly overrides title preset frame_rate_cap");
+    CHECK(s_user.default_input == "controller", "User profile inherits unoverridden preset default_input");
+
+    // Test starter profile generation writing out preset
+    std::string starter_dir = root + "/HalfLife2Profile";
+    CHECK(longan::settings_write_profile_stub(starter_dir, "Half-Life 2") == 1, "starter profile written");
+    std::string starter_text = longan::settings_read_user_profile(starter_dir);
+    CHECK(starter_text.find("launch_args=\"-game hl2 -condebug -novid\"") != std::string::npos,
+          "starter profile includes verified title preset");
+
+    // Test JSON title override (title.json)
+    std::string json_title_dir = root + "/JsonTestGame";
+#ifdef _WIN32
+    CreateDirectoryA(json_title_dir.c_str(), nullptr);
+#else
+    mkdir(json_title_dir.c_str(), 0777);
+#endif
+    {
+      FILE* fj = fopen((json_title_dir + "/title.json").c_str(), "wb");
+      fputs("{\n  \"args\": \"-skipintro -dx11\",\n  \"resolution_scale\": 85,\n  \"vsync\": false\n}\n", fj);
+      fclose(fj);
+    }
+    longan::settings_load_profile(json_title_dir, "");
+    longan::host_settings s_json = longan::settings_get();
+    CHECK(s_json.launch_args == "-skipintro -dx11", "title.json overrides launch_args (via args alias)");
+    CHECK(s_json.resolution_scale == 85, "title.json overrides resolution_scale");
+    CHECK(s_json.vsync == false, "title.json overrides vsync boolean");
+    longan::settings_clear_profile();
+
+    // Test mod support in JSON and INI
+    std::string mod_test_dir = root + "/ModTestGame";
+#ifdef _WIN32
+    CreateDirectoryA(mod_test_dir.c_str(), nullptr);
+#else
+    mkdir(mod_test_dir.c_str(), 0777);
+#endif
+    {
+      FILE* fm = fopen((mod_test_dir + "/title.json").c_str(), "wb");
+      fputs("{\n  \"mod\": \"chaos_mode\",\n  \"mod_path\": \"/mods/chaos\"\n}\n", fm);
+      fclose(fm);
+    }
+    longan::settings_load_profile(mod_test_dir, "");
+    longan::host_settings s_mod = longan::settings_get();
+    CHECK(s_mod.mod_profile == "chaos_mode", "title.json sets mod_profile via mod alias");
+    CHECK(s_mod.mod_path == "/mods/chaos", "title.json sets mod_path");
+    CHECK(longan::trt_settings_mod_profile() == "chaos_mode", "trt_settings_mod_profile returns chaos_mode");
+    CHECK(longan::trt_settings_mod_path() == "/mods/chaos", "trt_settings_mod_path returns /mods/chaos");
+    CHECK(longan::trt_settings_mods_enabled() == true, "trt_settings_mods_enabled default true");
+    longan::settings_clear_profile();
+
+    // Cleanup title_dir
+    longan::settings_clear_profile();
   }
 
 #ifdef _WIN32

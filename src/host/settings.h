@@ -9,6 +9,7 @@
 #ifndef TIRAMISU_SETTINGS_H
 #define TIRAMISU_SETTINGS_H
 
+#include <cstdint>
 #include <string>
 #include <string_view>
 
@@ -65,11 +66,17 @@ struct host_settings {
   int resolution_scale = 100;          // render resolution %, 50..200
   int frame_rate_cap = 60;             // 0=unlimited, 30, 60, 120
   int memory_budget_mb = 4096;         // guest heap cap, 1024..8192
+  int deferred_vmem_threshold_mb = 16; // deferred virtual commit threshold, 1..512
   bool vsync = true;                   // present with VSync
   bool shader_cache = true;             // cache compiled SPIR-V->HLSL
   int audio_buffer_ms = 20;            // WASAPI buffer, 10..50
   int input_deadzone = 15;             // gamepad deadzone %, 0..50
   int texture_quality = 2;             // 0=low, 1=med, 2=high, 3=ultra
+
+  // ---- mod support ----
+  std::string mod_profile;             // active mod profile name (e.g. "default")
+  std::string mod_path;                // optional explicit host path for mods
+  bool mods_enabled = true;            // master toggle for mod overlays
 
   std::string to_ini() const;
   // Apply parsed ini on top of the current values (missing keys keep
@@ -85,11 +92,17 @@ int settings_load(const std::string& local_state);
 // number of overrides applied. Values go through the same validation as the
 // ini, so a bad env value clamps instead of poisoning the session.
 int settings_apply_env();
+// Returns verified title-specific profile INI text for known titles
+// by Steam AppID or title name, or empty string if none.
+std::string settings_title_preset_ini(uint32_t app_id, const std::string& title_name);
+
 // Apply the game's profile, then its writable override, over global
 // settings. Environment overrides have final precedence. Returns the
 // number of profile and environment keys applied.
 int settings_load_profile(const std::string& game_dir,
                           const std::string& user_profile_dir = "");
+// Read user JSON profile overrides (title.json or tiramisu.title.json).
+std::string settings_read_user_json_profile(const std::string& dir);
 // Write a commented starter profile to <dir>/tiramisu.profile.ini, creating
 // <dir> if needed. An existing file is never touched. Returns 1 when written,
 // 0 when one was already there, -1 on I/O failure.
@@ -139,6 +152,10 @@ bool trt_settings_shader_cache();
 int trt_settings_audio_buffer_ms();
 int trt_settings_input_deadzone();
 int trt_settings_texture_quality();
+int trt_settings_deferred_vmem_threshold_mb();
+std::string trt_settings_mod_profile();
+std::string trt_settings_mod_path();
+bool trt_settings_mods_enabled();
 // Directory for the persistent SPIR-V->HLSL cache (<LocalState>\cache\shaders).
 // C linkage so the bridge can take it as a weak symbol.
 extern "C" const char* trt_settings_shader_cache_dir();

@@ -127,7 +127,17 @@ int TRT_GUEST_ABI imm_ImmSetCompositionFontW(void* ctx, const void* lplf) {
   return 0;
 }
 
+int TRT_GUEST_ABI imm_ImmSetCompositionFontA(void* ctx, const void* lplf) {
+  (void)ctx; (void)lplf;
+  return 0;
+}
+
 int TRT_GUEST_ABI imm_ImmGetCompositionFontW(void* ctx, void* lplf) {
+  (void)ctx; (void)lplf;
+  return 0;
+}
+
+int TRT_GUEST_ABI imm_ImmGetCompositionFontA(void* ctx, void* lplf) {
   (void)ctx; (void)lplf;
   return 0;
 }
@@ -187,7 +197,9 @@ int trt_bridge_register_imm32(void) {
       {"ImmGetCandidateListW", (void*)&imm_ImmGetCandidateListW},
       {"ImmGetCandidateListCountW", (void*)&imm_ImmGetCandidateListCountW},
       {"ImmSetCompositionFontW", (void*)&imm_ImmSetCompositionFontW},
+      {"ImmSetCompositionFontA", (void*)&imm_ImmSetCompositionFontA},
       {"ImmGetCompositionFontW", (void*)&imm_ImmGetCompositionFontW},
+      {"ImmGetCompositionFontA", (void*)&imm_ImmGetCompositionFontA},
       {"ImmGetVirtualKey", (void*)&imm_ImmGetVirtualKey},
       {"ImmIsIME", (void*)&imm_ImmIsIME},
       {"ImmDisableIME", (void*)&imm_ImmDisableIME},

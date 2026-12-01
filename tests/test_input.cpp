@@ -622,6 +622,17 @@ int main() {
           "explicit keyboard and mouse modes do not double-report controller input");
     CHECK(cursor_height(720) == 12 && cursor_height(1080) == 18 && cursor_height(2160) == 32,
           "cursor renderers share compact output-pixel sizes");
+    const auto idle = gamepad_activity_mask(0, 800, -900, 0, 0, 12, 3);
+    const auto held = gamepad_activity_mask(0x1000, 24000, 0, 0, 0, 0, 0);
+    const auto held_moved = gamepad_activity_mask(0x1000, 25000, 0, 0, 0, 0, 0);
+    const auto reversed = gamepad_activity_mask(0x1000, -24000, 0, 0, 0, 0, 0);
+    const auto trigger = gamepad_activity_mask(0, 0, 0, 0, 0, 0, 255);
+    CHECK(idle == 0 && new_gamepad_activity(idle, held),
+          "controller activity ignores drift and recognizes a new press");
+    CHECK(!new_gamepad_activity(held, held_moved) && !new_gamepad_activity(held, idle),
+          "holding or releasing controller input leaves the latest KBM mode in place");
+    CHECK(new_gamepad_activity(held, reversed) && new_gamepad_activity(idle, trigger),
+          "a changed stick direction or newly pressed trigger selects controller mode");
   }
   {
     struct {

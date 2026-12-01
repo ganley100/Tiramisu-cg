@@ -1879,6 +1879,9 @@ void TRT_GUEST_ABI trt_glViewport(int x, int y, int w, int h) {
   if (wgl_ctx* c = cur_ctx()) {
     c->rs.vp[0] = x; c->rs.vp[1] = y; c->rs.vp[2] = w; c->rs.vp[3] = h;
   }
+  if (g_gl_hooks_set && g_gl_hooks.viewport) {
+    g_gl_hooks.viewport(x, y, w, h, g_gl_hooks.user);
+  }
 }
 void TRT_GUEST_ABI trt_glScissor(int x, int y, int w, int h) {
   std::lock_guard<std::mutex> lk(g_gl_mu);

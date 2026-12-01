@@ -125,6 +125,32 @@ void test_mfplat() {
   CHECK(p_startup && p_shutdown && p_mt && p_buf && p_smp,
         "mfplat resolves MFStartup/MFShutdown and the three object creators");
 
+  // ---- MFGetStrideForBitmapInfoHeader: real per-format strides -----------
+  // RGB rows pad to a DWORD and are bottom-up (negative stride); planar YUV
+  // reports the unrounded Y-plane width. `w * 4` for everything was wrong for
+  // every one of these except ARGB32.
+  using stride_fn = i32(TRT_GUEST_ABI*)(u32, u32, i32*);
+  auto p_stride = (stride_fn)resolve("mfplat.dll", "MFGetStrideForBitmapInfoHeader");
+  CHECK(p_stride != nullptr, "mfplat resolves MFGetStrideForBitmapInfoHeader");
+  if (p_stride) {
+    i32 s = 0;
+    CHECK(p_stride(22 /*D3DFMT_X8R8G8B8*/, 640, &s) == 0 && s == -2560,
+          "RGB32 640 -> -2560 (DWORD-padded, bottom-up)");
+    CHECK(p_stride(20 /*D3DFMT_R8G8B8*/, 641, &s) == 0 && s == -1924,
+          "RGB24 641 -> -1924 (24 bpp row padded to 4 bytes)");
+    CHECK(p_stride(23 /*D3DFMT_R5G6B5*/, 640, &s) == 0 && s == -1280,
+          "RGB565 640 -> -1280");
+    CHECK(p_stride(0x32595559u /*YUY2*/, 640, &s) == 0 && s == 1280,
+          "YUY2 640 -> +1280 (two bytes a pixel, no padding)");
+    CHECK(p_stride(0x3231564eu /*NV12*/, 640, &s) == 0 && s == 640,
+          "NV12 640 -> +640 (Y-plane stride)");
+    CHECK(p_stride(0x3231564eu /*NV12*/, 642, &s) == 0 && s == 642,
+          "NV12 642 -> +642 (planar stride is not padded)");
+    CHECK(p_stride(0x34363248u /*'H264'*/, 640, &s) != 0 && s == 0,
+          "a compressed subtype is refused, not answered with a number");
+    CHECK(p_stride(22, 640, nullptr) != 0, "a null stride pointer is a named error");
+  }
+
   // MFStartup is refcounted: two startups need two shutdowns, and the second
   // shutdown is the one that leaves the platform closed. Both answer S_OK.
   CHECK(p_startup && p_startup(0x00020070u, 0) == 0,
@@ -176,6 +202,47 @@ void test_mfplat() {
           "IMFMediaType::DeleteItem really removes one");
     CHECK(slot<release_fn>(mt, k_release)(mt) == 0,
           "IMFMediaType::Release drops the last reference");
+  }
+
+  // ---- MFCreateAttributes / MFCreateAsyncResult: real objects, not shells --
+  // Both back real API surface a title drives directly: an attribute store and
+  // the async-result an IMFAsyncCallback is invoked with.
+  using attrs_fn = i32(TRT_GUEST_ABI*)(void**, u32);
+  using ar_fn = i32(TRT_GUEST_ABI*)(void*, void*, void*, void**);
+  auto p_attrs = (attrs_fn)resolve("mfplat.dll", "MFCreateAttributes");
+  auto p_ar = (ar_fn)resolve("mfplat.dll", "MFCreateAsyncResult");
+  void* attrs = nullptr;
+  CHECK(p_attrs && p_attrs(&attrs, 4) == 0 && attrs != nullptr,
+        "MFCreateAttributes -> live attribute store");
+  if (attrs) {
+    u32 count = 0;
+    u64 back = 0;
+    CHECK(slot<set_u64_fn>(attrs, k_set_u64)(attrs, k_frame_size_guid, 0x123456789ull) == 0 &&
+              slot<get_u64_fn>(attrs, k_get_u64)(attrs, k_frame_size_guid, &back) == 0 &&
+              back == 0x123456789ull,
+          "IMFAttributes on a raw store round-trips a UINT64");
+    CHECK(slot<get_count_fn>(attrs, k_get_count)(attrs, &count) == 0 && count == 1,
+          "IMFAttributes counts the item that was set");
+    void* ar = nullptr;
+    CHECK(p_ar && p_ar(attrs, nullptr, nullptr, &ar) == 0 && ar != nullptr,
+          "MFCreateAsyncResult -> live IMFAsyncResult");
+    if (ar) {
+      using get_obj_fn = i32(TRT_GUEST_ABI*)(void*, void**);
+      using set_status_fn = i32(TRT_GUEST_ABI*)(void*, i32);
+      void* obj = nullptr;
+      CHECK(slot<get_obj_fn>(ar, 6)(ar, &obj) == 0 && obj == attrs,
+            "IMFAsyncResult::GetObject returns the object it was created with");
+      // GetObject hands out an owned reference; drop it so the store's final
+      // Release below is the last one.
+      if (obj) slot<release_fn>(obj, k_release)(obj);
+      CHECK(slot<plain_fn>(ar, 4)(ar) == 0 && slot<set_status_fn>(ar, 5)(ar, 1) == 0 &&
+                slot<plain_fn>(ar, 4)(ar) == 1,
+            "IMFAsyncResult::GetStatus/SetStatus round-trip");
+      CHECK(slot<release_fn>(ar, k_release)(ar) == 0,
+            "IMFAsyncResult::Release drops the last reference");
+    }
+    CHECK(slot<release_fn>(attrs, k_release)(attrs) == 0,
+          "IMFAttributes::Release drops the last reference");
   }
 
   // ---- IMFMediaBuffer: real storage, real length --------------------------
@@ -235,6 +302,84 @@ void test_mfplat() {
           "IMFSample::Release drops the last reference");
   }
   if (buf) slot<release_fn>(buf, k_release)(buf);
+
+  // ---- IMFSourceResolver & IMFByteStream ----------------------------------
+  using create_resolver_fn = int(TRT_GUEST_ABI*)(void**);
+  using create_file_fn = int(TRT_GUEST_ABI*)(u32, u32, u32, const u16*, void*, void**);
+  auto p_res = (create_resolver_fn)resolve("mfplat.dll", "MFCreateSourceResolver");
+  auto p_file = (create_file_fn)resolve("mfplat.dll", "MFCreateFile");
+  CHECK(p_res && p_file, "mfplat resolves MFCreateSourceResolver and MFCreateFile");
+  if (p_res) {
+    void* sr = nullptr;
+    CHECK(p_res(&sr) == 0 && sr != nullptr, "MFCreateSourceResolver -> object");
+    if (sr) {
+      using create_obj_fn = int(TRT_GUEST_ABI*)(void*, const u16*, u32, void*, u32*, void**);
+      void* obj = nullptr;
+      u32 obj_type = 0;
+      CHECK(slot<create_obj_fn>(sr, 3)(sr, nullptr, 1, nullptr, &obj_type, &obj) == 0 &&
+            obj != nullptr && obj_type == 1, "IMFSourceResolver::CreateObjectFromURL -> media source");
+      if (obj) slot<release_fn>(obj, k_release)(obj);
+      CHECK(slot<release_fn>(sr, k_release)(sr) == 0, "IMFSourceResolver::Release");
+    }
+  }
+  if (p_file) {
+    void* bs = nullptr;
+    // MFCreateFile takes SIX arguments: url, attributes, out. A five-argument
+    // bridge would write the object into the caller's attributes slot.
+    CHECK(p_file(1, 0, 0, nullptr, nullptr, &bs) == 0 && bs != nullptr,
+          "MFCreateFile(access, open, flags, url, attributes, out) -> byte stream");
+    if (bs) slot<release_fn>(bs, k_release)(bs);
+
+    // A real file: the stream reports its length and hands back its bytes.
+    const char* probe = "/tmp/trt_mf_probe.bin";
+    FILE* pf = fopen(probe, "wb");
+    const char payload[] = "sixteen bytes!!!";
+    if (pf) {
+      fwrite(payload, 1, sizeof(payload) - 1, pf);
+      fclose(pf);
+    }
+    u16 wurl[512] = {};
+    for (size_t i = 0; i < sizeof(wurl) / sizeof(wurl[0]) - 1 && probe[i]; ++i)
+      wurl[i] = (u16)(unsigned char)probe[i];
+    void* fbs = nullptr;
+    CHECK(pf && p_file(1, 0, 0, wurl, nullptr, &fbs) == 0 && fbs != nullptr,
+          "MFCreateFile opens the file the URL names");
+    if (fbs) {
+      using get_len_fn = int(TRT_GUEST_ABI*)(void*, u64*);
+      using get_pos_fn = int(TRT_GUEST_ABI*)(void*, u64*);
+      using read_fn = int(TRT_GUEST_ABI*)(void*, u8*, u32, u32*);
+      using set_pos_fn = int(TRT_GUEST_ABI*)(void*, u64);
+      using eos_fn = int(TRT_GUEST_ABI*)(void*, int*);
+      const void** vt = *(const void***)fbs;
+      u64 len = 0;
+      CHECK(vt && ((get_len_fn)vt[4])(fbs, &len) == 0 && len == sizeof(payload) - 1,
+            "IMFByteStream::GetLength -> the file's real length");
+      u8 first[8] = {};
+      u32 got = 0;
+      CHECK(vt && ((read_fn)vt[9])(fbs, first, 8, &got) == 0 && got == 8 &&
+                memcmp(first, "sixteen ", 8) == 0,
+            "IMFByteStream::Read -> the first eight real bytes");
+      u64 pos = 0;
+      CHECK(vt && ((get_pos_fn)vt[6])(fbs, &pos) == 0 && pos == 8,
+            "the read advanced the stream position to 8");
+      int eos = -1;
+      CHECK(vt && ((eos_fn)vt[8])(fbs, &eos) == 0 && eos == 0,
+            "IsEndOfStream is false mid-file");
+      CHECK(vt && ((set_pos_fn)vt[7])(fbs, len) == 0 &&
+                ((eos_fn)vt[8])(fbs, &eos) == 0 && eos == 1,
+            "seeking to the length makes IsEndOfStream true");
+      slot<release_fn>(fbs, k_release)(fbs);
+    }
+    // A missing file is a named failure, not an empty stream that reads 0 bytes.
+    u16 missing[512] = {};
+    const char* nope = "/tmp/trt_mf_missing_file.bin";
+    for (size_t i = 0; i < sizeof(missing) / sizeof(missing[0]) - 1 && nope[i]; ++i)
+      missing[i] = (u16)(unsigned char)nope[i];
+    void* none = nullptr;
+    CHECK(p_file(1, 0, 0, missing, nullptr, &none) != 0 && none == nullptr,
+          "MFCreateFile on a missing file returns a failure and a null stream");
+    remove(probe);
+  }
 }
 
 // --------------------------------------------------------------------------
@@ -363,6 +508,55 @@ void test_steam() {
   auto p_client_v020 = (iface_fn)resolve("steam_api64.dll", "SteamAPI_SteamClient_v020");
   CHECK(client != nullptr && p_client_v020 && p_client_v020() == client,
         "SteamClient() is the same object the v020 accessor returns");
+  auto p_gs_client = (void**)resolve("steam_api64.dll", "g_pSteamClientGameServer");
+  CHECK(p_gs_client != nullptr && *p_gs_client == nullptr,
+        "g_pSteamClientGameServer is null until the game-server role initialises");
+  auto p_gs_client_fn = (iface_fn)resolve("steam_api64.dll", "SteamGameServerClient");
+  CHECK(p_gs_client_fn != nullptr && p_gs_client_fn() == client,
+        "SteamGameServerClient() returns the SteamClient interface object");
+
+  // ---- the dedicated-server role: own handles, CSteamID and VAC flag ------
+  {
+    using gs_init_fn = int(TRT_GUEST_ABI*)(u32, u16, u16, u16, int, const char*);
+    using gs_id_fn = u64(TRT_GUEST_ABI*)(void);
+    using gs_int_fn = int(TRT_GUEST_ABI*)(void);
+    using gs_void_fn = void(TRT_GUEST_ABI*)(void);
+    auto p_gs_init = (gs_init_fn)resolve("steam_api64.dll", "SteamGameServer_InitSafe");
+    auto p_gs_init2 = (gs_init_fn)resolve("steam_api64.dll", "SteamGameServer_Init");
+    auto p_gs_shutdown = (gs_void_fn)resolve("steam_api64.dll", "SteamGameServer_Shutdown");
+    auto p_gs_id = (gs_id_fn)resolve("steam_api64.dll", "SteamGameServer_GetSteamID");
+    auto p_gs_secure = (gs_int_fn)resolve("steam_api64.dll", "SteamGameServer_BSecure");
+    auto p_gs_pipe = (gs_int_fn)resolve("steam_api64.dll", "SteamGameServer_GetHSteamPipe");
+    auto p_gs_user = (gs_int_fn)resolve("steam_api64.dll", "SteamGameServer_GetHSteamUser");
+    auto p_gs_run = (gs_int_fn)resolve("steam_api64.dll", "SteamGameServer_RunCallbacks");
+    CHECK(p_gs_init && p_gs_init2 && p_gs_shutdown && p_gs_id && p_gs_secure &&
+              p_gs_pipe && p_gs_user && p_gs_run,
+          "steam_api64 resolves the whole SteamGameServer_* role");
+    CHECK(p_gs_id && p_gs_id() == 0 && p_gs_secure && p_gs_secure() == 0,
+          "before Init the server has no CSteamID and is not VAC-secure");
+    CHECK(p_gs_init && p_gs_init(0, 27015, 27015, 27016, 3, "1.0.0.0") == 1,
+          "SteamGameServer_InitSafe(auth+secure) -> 1");
+    const u64 gsid = p_gs_id ? p_gs_id() : 0;
+    CHECK((gsid & 0xFFFF000000000000ull) == 0x0140000000000000ull,
+          "the server CSteamID has universe 1 / type AnonGameServer");
+    CHECK((gsid & 0xFFFFFFFFull) == 480u,
+          "the server CSteamID carries the AppID the title declared");
+    CHECK(p_gs_secure && p_gs_secure() == 1,
+          "eServerMode AuthenticationAndSecure reports BSecure -> 1");
+    CHECK(p_gs_pipe && p_gs_pipe() == 2 && p_gs_user && p_gs_user() == 2,
+          "the server role has its own pipe/user handles, not the client's 1");
+    CHECK(p_gs_client && *p_gs_client == client,
+          "g_pSteamClientGameServer publishes the client object once the server role is up");
+    CHECK(p_gs_run && p_gs_run() == 0, "SteamGameServer_RunCallbacks pumps the table");
+    if (p_gs_shutdown) p_gs_shutdown();
+    CHECK(p_gs_id && p_gs_id() == 0 && p_gs_secure && p_gs_secure() == 0 &&
+              p_gs_client && *p_gs_client == nullptr,
+          "Shutdown clears the CSteamID, the VAC flag and the published pointer");
+    CHECK(p_gs_init2 && p_gs_init2(0, 27015, 27015, 27016, 1, "1.0.0.0") == 1 &&
+              p_gs_secure && p_gs_secure() == 0,
+          "NoAuthentication mode reports BSecure -> 0");
+    if (p_gs_shutdown) p_gs_shutdown();
+  }
 
   if (p_shutdown) p_shutdown();
   CHECK(p_init && p_init() == 1, "SteamAPI_Init after Shutdown -> 1 (re-init works)");
@@ -441,6 +635,11 @@ void test_classification() {
       {"mfplat.dll", "MFCreateMediaType"},
       {"mfplat.dll", "MFCreateMemoryBuffer"},
       {"mfplat.dll", "MFCreateSample"},
+      {"mfplat.dll", "MFGetStrideForBitmapInfoHeader"},
+      {"mfplat.dll", "MFCreateAttributes"},
+      {"mfplat.dll", "MFCreateAsyncResult"},
+      {"mfplat.dll", "MFCreateFile"},
+      {"mfplat.dll", "MFCreateSourceResolver"},
       {"steam_api64.dll", "SteamAPI_Init"},
       {"steam_api64.dll", "SteamAPI_Shutdown"},
       {"steam_api64.dll", "SteamAPI_RunCallbacks"},
@@ -457,6 +656,25 @@ void test_classification() {
       {"steam_api64.dll", "SteamUser"},
       {"steam_api64.dll", "SteamUserStats"},
       {"steam_api64.dll", "SteamUtils"},
+      {"steam_api64.dll", "SteamAPI_GetHSteamPipe"},
+      {"steam_api64.dll", "SteamAPI_GetHSteamUser"},
+      {"steam_api64.dll", "SteamAPI_GetSteamInstallPath"},
+      {"steam_api64.dll", "SteamAPI_InitSafe"},
+      {"steam_api64.dll", "SteamAPI_IsSteamRunning"},
+      {"steam_api64.dll", "SteamAPI_SetBreakpadAppID"},
+      {"steam_api64.dll", "SteamAPI_SetMiniDumpComment"},
+      {"steam_api64.dll", "SteamGameServer_Init"},
+      {"steam_api64.dll", "SteamGameServer_InitSafe"},
+      {"steam_api64.dll", "SteamGameServer_Shutdown"},
+      {"steam_api64.dll", "SteamGameServer_RunCallbacks"},
+      {"steam_api64.dll", "SteamGameServer_GetSteamID"},
+      {"steam_api64.dll", "SteamGameServer_BSecure"},
+      {"steam_api64.dll", "SteamGameServer_GetHSteamPipe"},
+      {"steam_api64.dll", "SteamGameServer_GetHSteamUser"},
+      {"steam_api64.dll", "Steam_GetHSteamUserCurrent"},
+      {"steam_api64.dll", "Steam_RegisterInterfaceFuncs"},
+      {"steam_api64.dll", "Steam_RunCallbacks"},
+      {"steam_api64.dll", "g_pSteamClientGameServer"},
       {"shell32.dll", "ExtractIconExW"},
   };
   int good = 0;
@@ -473,6 +691,12 @@ void test_classification() {
   const char* silent_syms[][2] = {
       {"mfplat.dll", "MFShutdown"},
       {"mfreadwrite.dll", "MFCreateSourceReaderFromURL"},
+      {"mfreadwrite.dll", "MFCreateSourceReaderFromMediaSource"},
+      // A minidump writer needs storage to write into, and the try/catch hooks
+      // only wrap a real breakpad handler: both stay named-silent.
+      {"steam_api64.dll", "SteamAPI_WriteMiniDump"},
+      {"steam_api64.dll", "SteamAPI_UseBreakpadCrashHandler"},
+      {"steam_api64.dll", "SteamAPI_SetTryCatchCallbacks"},
   };
   int silent_ok = 0;
   const int silent_total = (int)(sizeof(silent_syms) / sizeof(silent_syms[0]));

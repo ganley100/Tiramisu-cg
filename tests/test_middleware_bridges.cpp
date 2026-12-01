@@ -80,6 +80,18 @@ int TRT_GUEST_ABI bink_BinkShouldSkip(void* bnk);
 unsigned TRT_GUEST_ABI bink_BinkGetFrameNum(void* bnk);
 int TRT_GUEST_ABI bink_BinkGoto(void* bnk, unsigned frame, int flags);
 int TRT_GUEST_ABI bink_BinkCopyToBuffer(void* bnk, void* buf, int pitch, int desth, int destx, int desty, unsigned flags);
+int TRT_GUEST_ABI bink_BinkPause(void* bnk, int pause);
+int TRT_GUEST_ABI bink_BinkSetVolume(void* bnk, int track, int volume);
+int TRT_GUEST_ABI bink_BinkSetSoundTrack(void* bnk, int track);
+void* TRT_GUEST_ABI bink_BinkAllocateFrameBuffers(void* bnk, void* fb);
+void TRT_GUEST_ABI bink_BinkFreeFrameBuffers(void* bnk);
+void TRT_GUEST_ABI bink_BinkRegisterFrameBuffers(void* bnk, void* fb);
+int TRT_GUEST_ABI bink_BinkControlBackgroundIO(void* bnk, unsigned control);
+unsigned int TRT_GUEST_ABI bink_BinkSetIOSize(unsigned int size);
+int TRT_GUEST_ABI bink_BinkStartAsyncThread(int thread_num, void* param);
+int TRT_GUEST_ABI bink_BinkWaitStopAsyncThread(int thread_num);
+int TRT_GUEST_ABI bink_BinkDoFrameAsyncMulti(void* bnk, unsigned int flags, void* out);
+int TRT_GUEST_ABI bink_BinkDoFrameAsyncWait(void* bnk, unsigned int max_wait);
 
 int TRT_GUEST_ABI miles_AIL_startup(void);
 int TRT_GUEST_ABI miles_AIL_shutdown(void);
@@ -89,6 +101,20 @@ void* TRT_GUEST_ABI miles_AIL_open_stream(void* dig, const char* filename, int s
 int TRT_GUEST_ABI miles_AIL_sample_status(void* sam);
 int TRT_GUEST_ABI miles_AIL_load_sample_buffer(void* sam, unsigned index, const void* data, unsigned len);
 int TRT_GUEST_ABI miles_AIL_start_sample(void* sam);
+int TRT_GUEST_ABI miles_AIL_init_sample(void* sam, int format);
+int TRT_GUEST_ABI miles_AIL_end_sample(void* sam);
+int TRT_GUEST_ABI miles_AIL_set_sample_buffer_count(void* sam, int count);
+int TRT_GUEST_ABI miles_AIL_sample_buffer_available(void* sam);
+int TRT_GUEST_ABI miles_AIL_sample_buffer_info(void* sam, void* pos, void* len,
+                                               void* max_len, void* pool_len,
+                                               void* buffer);
+unsigned TRT_GUEST_ABI miles_AIL_sample_user_data(void* sam, int idx);
+int TRT_GUEST_ABI miles_AIL_set_sample_user_data(void* sam, int idx, unsigned val);
+int TRT_GUEST_ABI miles_AIL_set_sample_channel_levels(void* sam, float l1,
+                                                       float l2, float l3, float l4);
+int TRT_GUEST_ABI miles_AIL_set_sample_playback_rate(void* sam, int rate);
+int TRT_GUEST_ABI miles_AIL_minimum_sample_buffer_size(void* dig, int rate, int format);
+int TRT_GUEST_ABI miles_AIL_register_EOB_callback(void* sam, void* cb);
 
 int TRT_GUEST_ABI cri_CriAtom_Initialize(const void* config);
 int TRT_GUEST_ABI cri_CriAtom_Finalize(void);
@@ -258,12 +284,18 @@ int main() {
   printf("-- Bink 2 Video\n");
   CHECK(trt_bridge_register_bink() == 0, "trt_bridge_register_bink succeeds");
   void* bnk = bink_BinkOpen("fake.bik", 0);
-  CHECK(bnk != nullptr, "BinkOpen returns non-null dummy structure");
+  CHECK(bnk != nullptr, "BinkOpen returns a handle even for an unreadable movie");
   BinkHeader* hdr = (BinkHeader*)bnk;
-  CHECK(hdr->Width == 1920 && hdr->Height == 1080, "Bink dummy header has 1080p resolution");
-  CHECK(hdr->Frames >= 1 && hdr->FrameNum == 1, "Bink dummy header indicates frame ready");
+  CHECK(hdr->Width == 0 && hdr->Height == 0,
+        "an unreadable .bik reports no geometry instead of inventing 1080p");
+  CHECK(hdr->Frames == 1 && hdr->FrameNum == 1,
+        "the unreadable movie still has one frame ready so a cutscene cannot hang");
 
   CHECK(bink_BinkShouldSkip(bnk) == 1, "BinkShouldSkip indicates skip to main menu");
+  CHECK(bink_BinkPause(bnk, 1) == 1 && bink_BinkShouldSkip(bnk) == 0,
+        "a paused movie is not skipped (BinkShouldSkip reads the pause state)");
+  CHECK(bink_BinkPause(bnk, 0) == 0 && bink_BinkShouldSkip(bnk) == 1,
+        "unpausing makes the movie skippable again");
   CHECK(bink_BinkDoFrame(bnk) == 0, "BinkDoFrame succeeds");
   CHECK(bink_BinkNextFrame(bnk) == 0, "BinkNextFrame succeeds");
   CHECK(bink_BinkWait(bnk) == 0, "BinkWait returns ready (0)");
@@ -277,7 +309,79 @@ int main() {
   memset(bink_fb, 0xAA, sizeof(bink_fb));
   bink_BinkCopyToBuffer(bnk, bink_fb, 16, 4, 0, 0, 0);
   CHECK(bink_fb[0] == 0 && bink_fb[63] == 0, "BinkCopyToBuffer clears target buffer cleanly to black");
+
+  // Per-handle audio/IO state really lives on the handle.
+  trt_bink_snapshot snap;
+  CHECK(trt_bink_snapshot_state(bnk, &snap) == 1 && !snap.has_file,
+        "snapshot of the unreadable handle reports no backing file");
+  CHECK(bink_BinkSetSoundTrack(bnk, 1) == 1 && bink_BinkSetVolume(bnk, 1, 12345) == 1,
+        "BinkSetSoundTrack/BinkSetVolume accept a valid track");
+  CHECK(bink_BinkSetVolume(bnk, 99, 1) == 0, "an out-of-range track is refused");
+  bink_BinkRegisterFrameBuffers(bnk, bink_fb);
+  void* fb_set = bink_BinkAllocateFrameBuffers(bnk, nullptr);
+  CHECK(bink_BinkControlBackgroundIO(bnk, 1) == 1, "BinkControlBackgroundIO stores the mode");
+  CHECK(bink_BinkDoFrameAsyncMulti(bnk, 0, nullptr) == 0, "BinkDoFrameAsyncMulti starts a frame");
+  CHECK(trt_bink_snapshot_state(bnk, &snap) == 1 && snap.track == 1 &&
+            snap.volume == 12345 && snap.registered_buffers &&
+            snap.has_frame_buffers && fb_set != nullptr &&
+            snap.background_io == 1 && snap.async_frame_pending == 1,
+        "the snapshot reports the track, volume, buffers, IO mode and pending frame");
+  CHECK(bink_BinkDoFrameAsyncWait(bnk, 0) == 0 &&
+            trt_bink_snapshot_state(bnk, &snap) == 1 && !snap.async_frame_pending,
+        "BinkDoFrameAsyncWait completes the pending frame");
+  CHECK(bink_BinkStartAsyncThread(0, nullptr) == 1 &&
+            trt_bink_snapshot_state(bnk, &snap) == 1 && snap.async_threads == 1,
+        "BinkStartAsyncThread records a running decode thread");
+  CHECK(bink_BinkWaitStopAsyncThread(0) == 0 &&
+            trt_bink_snapshot_state(bnk, &snap) == 1 && snap.async_threads == 0,
+        "BinkWaitStopAsyncThread joins it again");
+  CHECK(bink_BinkSetIOSize(32u * 1024u) == 32u * 1024u,
+        "BinkSetIOSize returns the IO size it will now use");
+  bink_BinkFreeFrameBuffers(bnk);
+  CHECK(trt_bink_snapshot_state(bnk, &snap) == 1 && !snap.has_frame_buffers,
+        "BinkFreeFrameBuffers releases the handle's buffer set");
   CHECK(bink_BinkClose(bnk) == 0, "BinkClose succeeds");
+
+  // A real .bik: BinkOpen parses the container header instead of guessing.
+  const char* bik_path = "/tmp/trt_bink_probe.bik";
+  FILE* bf = fopen(bik_path, "wb");
+  CHECK(bf != nullptr, "created a probe .bik on disk");
+  if (bf) {
+    unsigned char bh[44] = {};
+    memcpy(bh, "BIK", 3);
+    auto put = [&](size_t off, unsigned v) { memcpy(bh + off, &v, 4); };
+    put(4, 44u + 1024u);
+    put(8, 120u);   // frames
+    put(12, 4096u);
+    put(16, 120u);
+    put(20, 1280u);
+    put(24, 720u);
+    put(28, 30000u);
+    put(32, 1001u);
+    put(36, 0x8u);
+    put(40, 2u);
+    fwrite(bh, 1, sizeof(bh), bf);
+    unsigned char pad[1024] = {};
+    fwrite(pad, 1, sizeof(pad), bf);
+    fclose(bf);
+  }
+  void* real_bnk = bink_BinkOpen(bik_path, 0);
+  CHECK(real_bnk != nullptr, "BinkOpen on a real .bik returns a handle");
+  if (real_bnk) {
+    BinkHeader* rh = (BinkHeader*)real_bnk;
+    CHECK(rh->Width == 1280 && rh->Height == 720,
+          "the parsed header carries the file's 1280x720 geometry");
+    CHECK(rh->Frames == 120 && rh->FrameNum == 1,
+          "the parsed header carries the file's 120 frames");
+    CHECK(rh->FrameRate == 29 && rh->FrameRateDiv == 1001,
+          "the parsed header carries 30000/1001 fps");
+    CHECK(rh->NumTracks == 2, "the parsed header carries the two audio tracks");
+    CHECK(trt_bink_snapshot_state(real_bnk, &snap) == 1 && snap.has_file &&
+              snap.file_size == 44u + 1024u && snap.bink_type == 1,
+          "the handle keeps the open file and the Bink 1 container type");
+    CHECK(bink_BinkClose(real_bnk) == 0, "BinkClose releases the parsed movie");
+  }
+  remove(bik_path);
 
   void* bnk_dir = bink_BinkOpenDirect("intro.bik", 0);
   CHECK(bnk_dir != nullptr, "BinkOpenDirect returns non-null dummy structure");
@@ -308,6 +412,57 @@ int main() {
           "Miles AIL_load_sample_buffer + AIL_start_sample submits PCM and marks SMP_DONE");
     trt_audio_set_voice_hook(nullptr, nullptr);
   }
+  // ---- sample-buffer surface: per-handle state, not constants -------------
+  short pcm2[128];
+  for (int i = 0; i < 128; ++i) pcm2[i] = (short)(i * 50);
+  CHECK(miles_AIL_init_sample(sample, 3) == 1, "AIL_init_sample(STEREO_16) succeeds");
+  CHECK(miles_AIL_set_sample_buffer_count(sample, 4) == 1,
+        "AIL_set_sample_buffer_count(4) succeeds");
+  CHECK(miles_AIL_sample_buffer_available(sample) == 1,
+        "an unsized handle accepts its first buffer");
+  {
+    int pos = -1, len = -1, max_len = -1, pool_len = -1;
+    void* buf_ptr = nullptr;
+    miles_AIL_load_sample_buffer(sample, 0, pcm2, sizeof(pcm2));
+    CHECK(miles_AIL_sample_buffer_info(sample, &pos, &len, &max_len, &pool_len,
+                                       &buf_ptr) == 1 &&
+              pos == 0 && len == (int)sizeof(pcm2) &&
+              max_len == (int)sizeof(pcm2) &&
+              pool_len == 4 * (int)sizeof(pcm2) && buf_ptr == (void*)pcm2,
+          "AIL_sample_buffer_info reports the open buffer, its size and the ring");
+    CHECK(miles_AIL_sample_buffer_available(sample) == 0,
+          "a filled open buffer reports no space until it is submitted");
+  }
+  CHECK(miles_AIL_set_sample_user_data(sample, 2, 0xCAFEu) == 1 &&
+            miles_AIL_sample_user_data(sample, 2) == 0xCAFEu,
+        "AIL_sample_user_data slot round-trips");
+  CHECK(miles_AIL_sample_user_data(sample, 9) == 0,
+        "an out-of-range user-data slot reads 0");
+  CHECK(miles_AIL_minimum_sample_buffer_size(nullptr, 48000, 3) == 19200,
+        "AIL_minimum_sample_buffer_size(48000, STEREO_16) = 1/10 s = 19200 bytes");
+  {
+    static u32 miles_rate = 0;
+    static float miles_gain = -1.0f;
+    trt_audio_set_voice_hook(
+        [](u64, const void*, u32, u32 rate, u32, u32, u32, float gain, void*) -> int {
+          miles_rate = rate;
+          miles_gain = gain;
+          return 0;
+        },
+        nullptr);
+    miles_AIL_set_sample_playback_rate(sample, 22050);
+    // STEREO_16 handle: the mean of the two channel levels is the voice gain.
+    miles_AIL_set_sample_channel_levels(sample, 1.0f, 0.5f, 0.0f, 0.0f);
+    miles_AIL_start_sample(sample);
+    CHECK(miles_rate == 22050 && miles_gain > 0.749f && miles_gain < 0.751f,
+          "playback rate and channel levels reach the mixer voice (mean 0.75)");
+    trt_audio_set_voice_hook(nullptr, nullptr);
+  }
+  CHECK(miles_AIL_sample_buffer_available(sample) == 1,
+        "a submitted buffer is free again");
+  CHECK(miles_AIL_register_EOB_callback(sample, nullptr) == 1 &&
+            miles_AIL_end_sample(sample) == 1,
+        "AIL_end_sample completes with no EOB callback registered");
   CHECK(miles_AIL_free_sample_handle(sample) == 1, "AIL_free_sample_handle succeeds");
 
   void* stream = miles_AIL_open_stream(nullptr, "music.wav", 0);
@@ -422,6 +577,63 @@ int main() {
           "IDStorageQueue async read completed with S_OK");
     CHECK(memcmp(dst, payload, sizeof(payload) - 1) == 0,
           "DirectStorage read transferred exact file bytes into memory");
+
+    // Compressed (GDeflate/zlib) DirectStorage read.
+    {
+      static const unsigned char zpayload[] = {120, 156, 115, 241, 12, 114, 117, 14, 9, 14, 241, 15, 114, 116, 119, 141, 15, 241, 12, 114, 244, 245, 12, 14, 141, 15, 112, 140, 244, 241, 119, 116, 137, 55, 52, 50, 54, 49, 53, 3, 0, 209, 128, 10, 155};
+      char ztmpl[] = "/tmp/trt_dstorage_z_XXXXXX";
+      int zfd = mkstemp(ztmpl);
+      CHECK(zfd >= 0, "created temp compressed payload");
+      CHECK(write(zfd, zpayload, sizeof(zpayload)) == (ssize_t)sizeof(zpayload), "wrote compressed payload");
+      close(zfd);
+      u16 zwpath[256] = {};
+      for (size_t i = 0; ztmpl[i] && i + 1 < 256; ++i) zwpath[i] = (u16)(unsigned char)ztmpl[i];
+      void* zfile = nullptr;
+      CHECK(((open_file_fn)fvt[4])(factory, zwpath, &k_file_iid, &zfile) == 0 && zfile != nullptr, "OpenFile compressed");
+      u8 zdst[64] = {};
+      struct {
+        u8 options[16];
+        u8 source[24];
+        u8 destination[40];
+        u32 uncompressed_size;
+        u64 cancellation_tag;
+        const char* name;
+      } zreq = {};
+      zreq.options[0] = 1; // compression format non-zero
+      u32 zcomp_sz = (u32)sizeof(zpayload);
+      memcpy(zreq.source + 0, &zfile, 8);
+      u64 zoff0 = 0;
+      memcpy(zreq.source + 8, &zoff0, 8);
+      memcpy(zreq.source + 16, &zcomp_sz, 4);
+      void* zdst_ptr = zdst;
+      memcpy(zreq.destination + 0, &zdst_ptr, 8);
+      u32 zunc = 37;
+      memcpy(zreq.destination + 8, &zunc, 4);
+      zreq.uncompressed_size = zunc;
+      void* zstatus = nullptr;
+      CHECK(((create_status_fn)fvt[5])(factory, 4, "z_status", &k_status_iid, &zstatus) == 0 && zstatus != nullptr, "status array compressed");
+      void* zqueue = nullptr;
+      struct { u64 source_type; u16 capacity; int8_t priority; const char* name; void* device; } zqdesc = {0, 0x80u, 0, "z_q", nullptr};
+      CHECK(((create_queue_fn)fvt[3])(factory, &zqdesc, &k_queue1_iid, &zqueue) == 0 && zqueue != nullptr, "queue compressed");
+      auto** zqvt = *(void***)zqueue;
+      auto** zsvt = *(void***)zstatus;
+      ((enqueue_req_fn)zqvt[3])(zqueue, &zreq);
+      ((enqueue_stat_fn)zqvt[4])(zqueue, zstatus, 0);
+      ((submit_fn)zqvt[6])(zqueue);
+      bool zdone = false;
+      for (int i = 0; i < 200; ++i) {
+        if (((is_complete_fn)zsvt[3])(zstatus, 0)) { zdone = true; break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      CHECK(zdone && ((get_hr_fn)zsvt[4])(zstatus, 0) == 0, "compressed read completed with S_OK");
+      CHECK(memcmp(zdst, "DIRECTSTORAGE_TIRAMISU_PAYLOAD_123456", 37) == 0, "DirectStorage decompressed exact bytes");
+      ((close_fn)zqvt[8])(zqueue);
+      ((release_fn)zqvt[2])(zqueue);
+      ((release_fn)zsvt[2])(zstatus);
+      auto** zfilevt = *(void***)zfile;
+      ((close_fn)zfilevt[3])(zfile);
+      unlink(ztmpl);
+    }
 
     ((close_fn)qvt[8])(queue);
     ((release_fn)qvt[2])(queue);

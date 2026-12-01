@@ -848,6 +848,40 @@ int main(int argc, char** argv) {
     CHECK(r1ok && nread == 4 && memcmp(buf, "over", 4) == 0,
           "re-reading Z:\\ro.txt observes overlaid bytes");
 
+    char ddir[512], dfile[600], dovfile[600];
+    snprintf(ddir, sizeof(ddir), "%s_d_test", argv[2]);
+    snprintf(dfile, sizeof(dfile), "%s/ro.txt", ddir);
+    snprintf(dovfile, sizeof(dovfile), "%s/_d_write/ro.txt", argv[2]);
+    mkdir(ddir, 0755);
+    FILE* fd0 = fopen(dfile, "wb");
+    if (fd0) { fwrite("orig", 1, 4, fd0); fclose(fd0); }
+    trt_vfs_mount("d:", ddir);
+
+    w16(wpath, "D:\\ro.txt");
+    void* hdw = trt_CreateFileW(wpath, 0x40000000u, 0u, nullptr, 2u, 0x80u, nullptr);
+    u32 dnwr = 0;
+    int dwok = (hdw != (void*)(uintptr_t)-1) &&
+               trt_WriteFile(hdw, "dover", 5, &dnwr, nullptr) == 1 && dnwr == 5;
+    if (hdw != (void*)(uintptr_t)-1) trt_CloseHandle(hdw);
+    CHECK(dwok, "D:\\ro.txt write succeeds via _d_write overlay");
+
+    char d_orig_chk[8] = {}, d_ov_chk[8] = {};
+    FILE* fdo = fopen(dfile, "rb");
+    if (fdo) { fread(d_orig_chk, 1, 4, fdo); fclose(fdo); }
+    FILE* fdv = fopen(dovfile, "rb");
+    if (fdv) { fread(d_ov_chk, 1, 5, fdv); fclose(fdv); }
+    CHECK(memcmp(d_orig_chk, "orig", 4) == 0 && memcmp(d_ov_chk, "dover", 5) == 0,
+          "D: write leaves read-only source untouched and writes C:\\_d_write\\ro.txt");
+
+    memset(buf, 0, sizeof(buf));
+    nread = 0;
+    void* hdr1 = trt_CreateFileW(wpath, 0x80000000u, 1u, nullptr, 3u, 0x80u, nullptr);
+    int dr1ok = (hdr1 != (void*)(uintptr_t)-1) &&
+                trt_ReadFile(hdr1, buf, 5, &nread, nullptr) == 1;
+    if (hdr1 != (void*)(uintptr_t)-1) trt_CloseHandle(hdr1);
+    CHECK(dr1ok && nread == 5 && memcmp(buf, "dover", 5) == 0,
+          "re-reading D:\\ro.txt observes overlaid bytes");
+
     w16(wpath, "Z:\\sub\\deep");
     CHECK(trt_CreateDirectoryW(wpath, nullptr) == 1,
           "CreateDirectoryW(Z:\\sub\\deep) creates overlay parents");
