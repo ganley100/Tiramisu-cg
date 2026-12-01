@@ -1482,6 +1482,12 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
       const u64 lo = (u64)(uintptr_t)im->base, hi = lo + im->size_of_image;
       if (a < lo || a >= hi) continue;
       const u32 rva = (u32)(a - lo);
+      {
+        MEMORY_BASIC_INFORMATION q{};
+        if (!::VirtualQuery(im->base, &q, sizeof(q)) || q.State != MEM_COMMIT ||
+            (q.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+          return out + " (headers unreadable)";
+      }
       const trt_dos_header* dos = (const trt_dos_header*)im->base;
       const trt_nt_headers64* nt = (const trt_nt_headers64*)(im->base + dos->e_lfanew);
       const trt_section_header* sec = (const trt_section_header*)(
@@ -1499,7 +1505,11 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
       // nearest named export at or below the address
       const trt_data_directory& dd =
           trt_pe_directories(&nt->optional_header, nt->optional_header.magic)[TRT_PE_DIR_EXPORT];
-      if (dd.virtual_address && dd.size) {
+      MEMORY_BASIC_INFORMATION eq{};
+      const bool exports_ok = dd.virtual_address && dd.size &&
+          ::VirtualQuery(im->base + dd.virtual_address, &eq, sizeof(eq)) &&
+          eq.State == MEM_COMMIT && !(eq.Protect & (PAGE_NOACCESS | PAGE_GUARD));
+      if (exports_ok) {
         const u8* ed = im->base + dd.virtual_address;
         const u32 nnames = *(const u32*)(ed + 24);
         const u32* fns = (const u32*)(im->base + *(const u32*)(ed + 28));
@@ -1528,7 +1538,25 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
       snprintf(b, sizeof(b), " bytes@-0x%llx=", (unsigned long long)(a - s0));
       out += b;
       static const char* hx = "0123456789abcdef";
+      // Read only committed, readable pages: the stuck spot may sit in
+      // memory the game made inaccessible (reading it crashed 0.2.9.7).
+      auto readable = [](u64 p) {
+        MEMORY_BASIC_INFORMATION q{};
+        if (!::VirtualQuery((LPCVOID)(uintptr_t)p, &q, sizeof(q))) return false;
+        if (q.State != MEM_COMMIT) return false;
+        const DWORD pr = q.Protect & 0xFF;
+        if (q.Protect & (PAGE_GUARD | PAGE_NOACCESS)) return false;
+        return pr == PAGE_READONLY || pr == PAGE_READWRITE || pr == PAGE_WRITECOPY ||
+               pr == PAGE_EXECUTE_READ || pr == PAGE_EXECUTE_READWRITE ||
+               pr == PAGE_EXECUTE_WRITECOPY;
+      };
+      u64 ok_page = 0, bad_page = 0;
       for (u64 p = s0; p < s1; ++p) {
+        const u64 pg = p & ~0xFFFull;
+        if (pg != ok_page && pg != bad_page) {
+          if (readable(pg)) ok_page = pg; else bad_page = pg;
+        }
+        if (pg == bad_page) { out += "??"; continue; }
         const u8 v = *(const u8*)(uintptr_t)p;
         out += hx[v >> 4];
         out += hx[v & 15];
@@ -1538,12 +1566,17 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
     return out;
   };
   auto dump_stuck_thread = [where_is, describe_code](HANDLE th, const char* why) {
+    // Lines are collected while the game thread is paused and written to
+    // the log only after it resumes: logging while it is paused can wait
+    // forever on a lock the paused thread holds.
+    std::vector<std::string> lines;
+    lines.reserve(64);
     const DWORD prev_suspend = ::SuspendThread(th);
     if (prev_suspend != (DWORD)-1 && prev_suspend > 0) {
       char sl[128];
       snprintf(sl, sizeof(sl), "hang-dump: the game thread was ALREADY paused (count %lu)",
                (unsigned long)prev_suspend);
-      longan::log_line(sl);
+      lines.push_back(sl);
     }
     if (prev_suspend == (DWORD)-1) {
       longan::log_line(("hang-dump: cannot pause the game thread (" + std::string(why) + ")").c_str());
@@ -1556,13 +1589,13 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
       snprintf(l, sizeof(l), "hang-dump: %s - game thread at %s rcx=%llx rdx=%llx r8=%llx",
                why, where_is(c.Rip).c_str(), (unsigned long long)c.Rcx,
                (unsigned long long)c.Rdx, (unsigned long long)c.R8);
-      longan::log_line(l);
-      longan::log_line(("hang-dump:   at" + describe_code(c.Rip, 96, 96)).c_str());
+      lines.push_back(l);
+      lines.push_back(("hang-dump:   at" + describe_code(c.Rip, 96, 96)).c_str());
       snprintf(l, sizeof(l), "hang-dump:   regs rax=%llx rbx=%llx rsi=%llx rdi=%llx r9=%llx rsp=%llx eflags=%lx",
                (unsigned long long)c.Rax, (unsigned long long)c.Rbx, (unsigned long long)c.Rsi,
                (unsigned long long)c.Rdi, (unsigned long long)c.R9, (unsigned long long)c.Rsp,
                (unsigned long)c.EFlags);
-      longan::log_line(l);
+      lines.push_back(l);
       // unwind through .pdata (host and guest images register theirs)
       CONTEXT u = c;
       for (int f = 0; f < 32 && u.Rip; ++f) {
@@ -1578,9 +1611,9 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
         }
         if (!u.Rip) break;
         snprintf(l, sizeof(l), "hang-dump:   frame %d %s", f + 1, where_is(u.Rip).c_str());
-        longan::log_line(l);
+        lines.push_back(l);
         if (f < 4)  // the call sites just above the stuck spot
-          longan::log_line(("hang-dump:     call" + describe_code(u.Rip, 64, 16)).c_str());
+          lines.push_back(("hang-dump:     call" + describe_code(u.Rip, 64, 16)).c_str());
       }
       // raw stack words that point into code, for frames the unwinder lost
       std::string raw = "hang-dump:   stack refs:";
@@ -1590,9 +1623,10 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
         const std::string w = where_is(v);
         if (w[0] != '0') { raw += " " + w; ++shown; }
       }
-      longan::log_line(raw.c_str());
+      lines.push_back(raw.c_str());
     }
     ::ResumeThread(th);
+    for (const auto& ln : lines) longan::log_line(ln.c_str());
   };
   std::atomic<bool> wd_stop{false};
   std::thread wd_thread([&wd_stop, dump_stuck_thread] {
