@@ -214,9 +214,35 @@ float4 main(VSOut i) : SV_Target {
 int TRT_GUEST_ABI host_d3d12_create_device(void* adapter, u32 min_fl,
                                            const void* riid, void** out_dev) {
   static const IID k_dev_iid = __uuidof(ID3D12Device);
+  // The guest's adapter is the bridge's DXGI stand-in, not a real
+  // IDXGIAdapter: the console's D3D12 rejects it (Unity's -force-d3d12
+  // quit at device creation). The console has one GPU: always take the
+  // default adapter.
+  (void)adapter;
   const HRESULT hr = ::D3D12CreateDevice(
-      (IUnknown*)adapter, (D3D_FEATURE_LEVEL)min_fl,
+      nullptr, (D3D_FEATURE_LEVEL)min_fl,
       riid ? *(const IID*)riid : k_dev_iid, out_dev);
+  {
+    D3D_FEATURE_LEVEL top = (D3D_FEATURE_LEVEL)0;
+    if (SUCCEEDED(hr) && out_dev && *out_dev) {
+      winrt::com_ptr<ID3D12Device> d;
+      ((IUnknown*)(*out_dev))->QueryInterface(__uuidof(ID3D12Device), d.put_void());
+      if (d) {
+        static const D3D_FEATURE_LEVEL asked[] = {D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_0,
+                                                  D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+        D3D12_FEATURE_DATA_FEATURE_LEVELS fl{};
+        fl.NumFeatureLevels = 4;
+        fl.pFeatureLevelsRequested = asked;
+        if (SUCCEEDED(d->CheckFeatureSupport(D3D12_FEATURE_FEATURE_LEVELS, &fl, sizeof(fl))))
+          top = fl.MaxSupportedFeatureLevel;
+      }
+    }
+    char line[200];
+    snprintf(line, sizeof(line),
+             "d3d12: D3D12CreateDevice(min 0x%x, default adapter) -> hr=0x%08x max level 0x%x%s",
+             min_fl, (unsigned)hr, (unsigned)top, out_dev ? "" : " (probe)");
+    longan::log_line(line);
+  }
   if (SUCCEEDED(hr) && out_dev && *out_dev && !g_d3d12_device) {
     ((IUnknown*)(*out_dev))->QueryInterface(__uuidof(ID3D12Device),
                                             g_d3d12_device.put_void());

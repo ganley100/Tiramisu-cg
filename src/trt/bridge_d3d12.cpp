@@ -4310,9 +4310,19 @@ int trt_d3d12_offline_backbuffer(u32 buffer_idx, u32 width, u32 height,
 
 int TRT_GUEST_ABI trt_D3D12CreateDevice(void* adapter, u32 min_fl,
                                       const void* riid, void** out_dev) {
-  if (!is_valid_fl(min_fl)) return k_e_invalidarg;
+  if (!is_valid_fl(min_fl)) {
+    char l[96];
+    snprintf(l, sizeof(l), "d3d12: D3D12CreateDevice min level 0x%x is not a valid level", min_fl);
+    trt_core_log(l);
+    return k_e_invalidarg;
+  }
   if (g_hooks.create_device) {
-    return g_hooks.create_device(adapter, min_fl, riid, out_dev);
+    const int hr = g_hooks.create_device(adapter, min_fl, riid, out_dev);
+    char l[128];
+    snprintf(l, sizeof(l), "d3d12: guest D3D12CreateDevice(min 0x%x) -> 0x%08x dev=%p", min_fl,
+             (unsigned)hr, out_dev ? *out_dev : nullptr);
+    trt_core_log(l);
+    return hr;
   }
   if (!out_dev) return k_s_false;  // probe only
   if (min_fl > k_fl_12_1) {
