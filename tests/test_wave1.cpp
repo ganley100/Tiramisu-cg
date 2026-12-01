@@ -1735,10 +1735,21 @@ int main() {
       CHECK(need == 13 /*strlen("gap_batch_ok")+1*/,
             "GetEnvironmentVariableW returns a set variable's length");
       const u32 got = pGetEnv(wname, wbuf, 64);
-      bool val_ok = (got == need);
-      for (u32 i = 0; val_ok && i + 1 < got; ++i) val_ok = (wbuf[i] == wval[i]);
-      CHECK(val_ok, "GetEnvironmentVariableW reads the value back");
+      // Windows: success returns the characters copied, without the
+      // terminator; a too-small buffer returns the size needed with it.
+      bool val_ok = (got == need - 1);
+      for (u32 i = 0; val_ok && i < got; ++i) val_ok = (wbuf[i] == wval[i]);
+      CHECK(val_ok && wbuf[got] == 0,
+            "GetEnvironmentVariableW reads the value back (length without terminator)");
       pSetEnv(wname, nullptr);  // clean the store
+      // A missing variable sets ERROR_ENVVAR_NOT_FOUND (203): Mono's
+      // g_getenv reads any other error as "set, empty" (Skater XL).
+      u16 wmiss[48];
+      make_u16("TRT_SURELY_UNSET_VARIABLE_42", wmiss, 48);
+      trt_SetLastError(0);
+      const u32 miss = pGetEnv(wmiss, wbuf, 64);
+      CHECK(miss == 0 && trt_GetLastError() == 203,
+            "GetEnvironmentVariableW: a missing variable sets ERROR_ENVVAR_NOT_FOUND");
     }
 
     // (f) VirtualAllocEx/VirtualFreeEx accept the pseudo current-process

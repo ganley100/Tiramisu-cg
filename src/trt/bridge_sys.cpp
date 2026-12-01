@@ -208,7 +208,7 @@ int TRT_STDCALL trt_GetSystemTimes(u64* idle, u64* kernel, u64* user) {
 
 u32 TRT_STDCALL trt_GetEnvironmentVariableW(const u16* name, u16* buf,
                                                u32 size) {
-  if (!name) { trt_core_log("strtrace: GetEnvironmentVariableW -> name=NULL value=NULL"); return 0; }
+  if (!name) { trt_core_log("strtrace: GetEnvironmentVariableW -> name=NULL value=NULL"); trt_SetLastError(87); return 0; }
   char n[256];
   utf16_to_utf8(name, n, sizeof(n));
   // the SetEnvironmentVariableW store first (cross-call consistency: a
@@ -224,15 +224,20 @@ u32 TRT_STDCALL trt_GetEnvironmentVariableW(const u16* name, u16* buf,
   const bool do_log = (++s_gev_log <= 64);
   if (!v) {
     if (do_log) { char st_line[256]; snprintf(st_line, sizeof(st_line), "strtrace: GetEnvironmentVariableW -> name=\"%.64s\" value=NULL", n); trt_core_log(st_line); }
+    // ERROR_ENVVAR_NOT_FOUND: callers tell "unset" from "set but empty"
+    // by it. Mono's g_getenv treats any other error as an empty value, so
+    // without it MONO_ENABLE_COOP read as set and Unity's Mono aborted in
+    // mono-threads-coop.c (Skater XL froze on start).
+    trt_SetLastError(203);
     return 0;
   }
   const u32 need = (u32)strlen(v) + 1;
   if (do_log) { char st_line[256]; snprintf(st_line, sizeof(st_line), "strtrace: GetEnvironmentVariableW -> name=\"%.64s\" buf=%p value=\"%.128s\"", n, (void*)buf, v); trt_core_log(st_line); }
   if (buf && size >= need) {
     for (u32 i = 0; i < need; ++i) buf[i] = (u16)(u8)v[i];
-    return need;
+    return need - 1;  // characters copied, not counting the terminator
   }
-  return need;
+  return need;  // buffer too small: the size needed, terminator included
 }
 
 u32 TRT_STDCALL trt_ExpandEnvironmentStringsW(const u16* in, u16* out,
