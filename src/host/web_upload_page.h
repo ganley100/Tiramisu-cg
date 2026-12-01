@@ -320,6 +320,7 @@ static const char* k_upload_page =
   "+'<button class=\"btn btn-sec\" onclick=\"E(\\'cov'+i+'\\').click()\">Cover</button>'"
   "+'<input type=file id=cov'+i+' accept=\"image/*\" style=\"display:none\" onchange=\"uploadCover(\\''+esc(x.name)+'\\',this)\">'"
   "+'<button class=\"btn btn-sec\" data-game=\"'+esc(x.name)+'\" onclick=\"editGameProfile(this.dataset.game)\">Game settings</button>'"
+  "+'<a class=\"btn btn-sec\" style=\"text-decoration:none\" title=\"The exe, DLLs and startup data (no big asset files) - for reproducing a startup bug\" href=\"/api/game-startup-zip?game='+encodeURIComponent(x.name)+'\">Startup files (.zip)</a>'"
   "+'<button class=\"btn btn-sec\" onclick=\"saveCfg('+i+',\\''+esc(x.name)+'\\')\">Save</button>'"
   "+(canDel?'<button class=\"btn btn-danger\" onclick=\"delGame(\\''+esc(x.name)+'\\')\">Delete</button>':'')+'</div></div>'"
   "+'<div class=game-cfg><select id=exe'+i+'>'+opts+'</select><select id=inp'+i+'>'+inps+'</select>'"

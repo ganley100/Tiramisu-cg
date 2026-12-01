@@ -3114,6 +3114,92 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
     send_temp_zip_download(s, tmp_zip, "tiramisu-debug-bundle.zip");
     return false;
   }
+  // /api/game-startup-zip?game=<name>: the files a game needs to START
+  // (exe + DLLs in its folder, Unity's MonoBleedingEdge, <X>_Data\Managed /
+  // Plugins and Unity's startup data) as one zip, so a startup bug can be
+  // reproduced off the console. The big asset files are left out.
+  if (strcmp(method, "GET") == 0 && url_path == "/api/game-startup-zip") {
+    std::string game;
+    if (!sanitize_game_name(query_param(query, "game"), &game)) {
+      respond(s, "400 Bad Request", "text/plain", "invalid game name");
+      return false;
+    }
+    const std::string gdir = find_game_dir(game);
+    if (gdir.empty()) {
+      respond(s, "404 Not Found", "text/plain", "game not found");
+      return false;
+    }
+    std::vector<file_item> files;
+    collect_files_rec(gdir, "", 0, &files);
+    auto low = [](std::string v) { return xfer_lower(v); };
+    auto wanted = [&](const std::string& rel_in) {
+      std::string rel = rel_in;
+      for (char& c : rel) if (c == '/') c = '\\';
+      const std::string l = low(rel);
+      const size_t sl = l.find('\\');
+      auto ext_is = [&](const char* e) {
+        const size_t n = strlen(e);
+        return l.size() > n && l.compare(l.size() - n, n, e) == 0;
+      };
+      if (sl == std::string::npos)  // the game folder itself
+        return ext_is(".exe") || ext_is(".dll") || ext_is(".json") || ext_is(".ini") ||
+               ext_is(".cfg") || ext_is(".txt") || ext_is(".config");
+      if (l.rfind("monobleedingedge\\", 0) == 0 || l.rfind("mono\\", 0) == 0) return true;
+      const std::string top = l.substr(0, sl);
+      if (top.size() > 5 && top.compare(top.size() - 5, 5, "_data") == 0) {
+        const std::string in = l.substr(sl + 1);
+        if (in.rfind("managed\\", 0) == 0 || in.rfind("plugins\\", 0) == 0 ||
+            in.rfind("mono\\", 0) == 0 || in.rfind("monobleedingedge\\", 0) == 0) return true;
+        if (in.find('\\') == std::string::npos)
+          return in == "boot.config" || in == "app.info" || in == "data.unity3d" ||
+                 in.rfind("globalgamemanagers", 0) == 0 || in.rfind("unity_builtin", 0) == 0 ||
+                 in == "scriptingassemblies.json" || in == "runtimeinitializeonloads.json" ||
+                 in == "level0" || in == "sharedassets0.assets";
+        if (in.rfind("resources\\", 0) == 0)
+          return in.find("unity default resources") != std::string::npos ||
+                 in.find("unity_builtin_extra") != std::string::npos;
+      }
+      return false;
+    };
+    const std::string sep(1, XFER_SEP);
+    mkdirs(g_incoming);
+    const std::string tmp_zip = g_incoming + sep + "startup-" +
+        std::to_string((long long)std::chrono::steady_clock::now().time_since_epoch().count()) + ".zip";
+    mz_zip_archive zip{};
+    if (!mz_zip_writer_init_file(&zip, tmp_zip.c_str(), 0)) {
+      respond(s, "500 Server Error", "text/plain", "cannot create the zip");
+      return false;
+    }
+    std::string manifest;
+    uint64_t total = 0;
+    const uint64_t cap = 3ull << 30;  // 3 GB
+    for (const auto& it : files) {
+      if (!wanted(it.rel)) continue;
+      std::string arc = it.rel;
+      for (char& c : arc) if (c == '\\') c = '/';
+      if (total + it.size > cap) { manifest += "SKIP " + arc + "\n"; continue; }
+      if (mz_zip_writer_add_file(&zip, arc.c_str(), (gdir + sep + it.rel).c_str(), nullptr, 0,
+                                 MZ_BEST_SPEED)) {
+        total += it.size;
+        manifest += "OK   " + arc + "\n";
+      } else {
+        manifest += "FAIL " + arc + "\n";
+      }
+    }
+    mz_zip_writer_add_mem(&zip, "startup-files-manifest.txt", manifest.data(), manifest.size(),
+                          MZ_DEFAULT_COMPRESSION);
+    const bool ok = mz_zip_writer_finalize_archive(&zip);
+    mz_zip_writer_end(&zip);
+    if (!ok) {
+      remove(tmp_zip.c_str());
+      respond(s, "500 Server Error", "text/plain", "zip finalize failed");
+      return false;
+    }
+    std::string fname = game + "-startup-files.zip";
+    for (char& c : fname) if (c == ' ' || c == '"' || c == '\\' || c == '/') c = '_';
+    send_temp_zip_download(s, tmp_zip, fname.c_str());
+    return false;
+  }
   if (strcmp(method, "GET") == 0 && url_path == "/api/list-files") {
     std::string game;
     if (!sanitize_game_name(query_param(query, "game"), &game)) {
