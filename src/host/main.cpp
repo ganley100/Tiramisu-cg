@@ -39,6 +39,7 @@
 #include "../trt/iso.h"
 #include "../trt/input.h"
 #include "../trt/images.h"
+#include "../trt/pe.h"
 #include "../trt/bridge_mem.h"
 #include "../trt/bridge_d3d.h"
 #include "../trt/bridge_openal.h"
@@ -1470,8 +1471,81 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
     snprintf(b, sizeof(b), "0x%llx", (unsigned long long)a);
     return b;
   };
-  auto dump_stuck_thread = [where_is](HANDLE th, const char* why) {
-    if (::SuspendThread(th) == (DWORD)-1) {
+  // Guest module detail for an address: section, nearest export, and the
+  // code bytes around it (enough to disassemble the spot offline).
+  auto describe_code = [](u64 a, int before, int after) -> std::string {
+    std::string out;
+    const int n = trt_images_count();
+    for (int i = 0; i < n; ++i) {
+      const trt_image* im = trt_images_nth(i);
+      if (!im || !im->base) continue;
+      const u64 lo = (u64)(uintptr_t)im->base, hi = lo + im->size_of_image;
+      if (a < lo || a >= hi) continue;
+      const u32 rva = (u32)(a - lo);
+      const trt_dos_header* dos = (const trt_dos_header*)im->base;
+      const trt_nt_headers64* nt = (const trt_nt_headers64*)(im->base + dos->e_lfanew);
+      const trt_section_header* sec = (const trt_section_header*)(
+          (const u8*)&nt->optional_header + nt->file_header.size_of_optional_header);
+      char b[96];
+      for (u16 k = 0; k < nt->file_header.number_of_sections; ++k) {
+        const u32 sz = sec[k].virtual_size ? sec[k].virtual_size : sec[k].size_of_raw_data;
+        if (rva >= sec[k].virtual_address && rva < sec[k].virtual_address + sz) {
+          char nm[9] = {};
+          memcpy(nm, sec[k].name, 8);
+          snprintf(b, sizeof(b), " section=%s chars=%08x", nm, sec[k].characteristics);
+          out += b;
+        }
+      }
+      // nearest named export at or below the address
+      const trt_data_directory& dd =
+          trt_pe_directories(&nt->optional_header, nt->optional_header.magic)[TRT_PE_DIR_EXPORT];
+      if (dd.virtual_address && dd.size) {
+        const u8* ed = im->base + dd.virtual_address;
+        const u32 nnames = *(const u32*)(ed + 24);
+        const u32* fns = (const u32*)(im->base + *(const u32*)(ed + 28));
+        const u32* names = (const u32*)(im->base + *(const u32*)(ed + 32));
+        const u16* ords = (const u16*)(im->base + *(const u32*)(ed + 36));
+        u32 best = 0;
+        const char* best_nm = nullptr;
+        for (u32 k = 0; k < nnames; ++k) {
+          const u32 f = fns[ords[k]];
+          if (f <= rva && f >= best) { best = f; best_nm = (const char*)(im->base + names[k]); }
+        }
+        if (best_nm) {
+          snprintf(b, sizeof(b), " near=%.60s+0x%x", best_nm, rva - best);
+          out += b;
+        }
+      }
+      MEMORY_BASIC_INFORMATION mbi{};
+      if (::VirtualQuery((LPCVOID)(uintptr_t)a, &mbi, sizeof(mbi))) {
+        snprintf(b, sizeof(b), " prot=%lx state=%lx", (unsigned long)mbi.Protect,
+                 (unsigned long)mbi.State);
+        out += b;
+      }
+      // code bytes [a-before, a+after) clipped to the image
+      u64 s0 = a - (u64)before < lo ? lo : a - (u64)before;
+      u64 s1 = a + (u64)after > hi ? hi : a + (u64)after;
+      snprintf(b, sizeof(b), " bytes@-0x%llx=", (unsigned long long)(a - s0));
+      out += b;
+      static const char* hx = "0123456789abcdef";
+      for (u64 p = s0; p < s1; ++p) {
+        const u8 v = *(const u8*)(uintptr_t)p;
+        out += hx[v >> 4];
+        out += hx[v & 15];
+      }
+      return out;
+    }
+    return out;
+  };
+  auto dump_stuck_thread = [where_is, describe_code](HANDLE th, const char* why) {
+    const DWORD prev_suspend = ::SuspendThread(th);
+    if (prev_suspend != (DWORD)-1 && prev_suspend > 0) {
+      char sl[128];
+      snprintf(sl, sizeof(sl), "hang-dump: the game thread was ALREADY paused (count %lu)",
+               (unsigned long)prev_suspend);
+      longan::log_line(sl);
+    }
+    if (prev_suspend == (DWORD)-1) {
       longan::log_line(("hang-dump: cannot pause the game thread (" + std::string(why) + ")").c_str());
       return;
     }
@@ -1482,6 +1556,12 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
       snprintf(l, sizeof(l), "hang-dump: %s - game thread at %s rcx=%llx rdx=%llx r8=%llx",
                why, where_is(c.Rip).c_str(), (unsigned long long)c.Rcx,
                (unsigned long long)c.Rdx, (unsigned long long)c.R8);
+      longan::log_line(l);
+      longan::log_line(("hang-dump:   at" + describe_code(c.Rip, 96, 96)).c_str());
+      snprintf(l, sizeof(l), "hang-dump:   regs rax=%llx rbx=%llx rsi=%llx rdi=%llx r9=%llx rsp=%llx eflags=%lx",
+               (unsigned long long)c.Rax, (unsigned long long)c.Rbx, (unsigned long long)c.Rsi,
+               (unsigned long long)c.Rdi, (unsigned long long)c.R9, (unsigned long long)c.Rsp,
+               (unsigned long)c.EFlags);
       longan::log_line(l);
       // unwind through .pdata (host and guest images register theirs)
       CONTEXT u = c;
@@ -1499,6 +1579,8 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
         if (!u.Rip) break;
         snprintf(l, sizeof(l), "hang-dump:   frame %d %s", f + 1, where_is(u.Rip).c_str());
         longan::log_line(l);
+        if (f < 4)  // the call sites just above the stuck spot
+          longan::log_line(("hang-dump:     call" + describe_code(u.Rip, 64, 16)).c_str());
       }
       // raw stack words that point into code, for frames the unwinder lost
       std::string raw = "hang-dump:   stack refs:";
