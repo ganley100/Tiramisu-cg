@@ -148,6 +148,7 @@ std::atomic<bool> g_shutdown{false};
 std::atomic<bool> g_guest_running{false};
 DWORD g_ui_tid = 0;
 std::thread g_guest_thread;
+extern "C" u64 gap_trace_seq(void);
 std::string g_running_game_name;  // guest currently running ("" when idle) — heartbeat + logs
 ULONGLONG g_boot_ms = 0;          // GetTickCount64 at Run() start — heartbeat uptime
 ULONGLONG g_last_rescan_ms = 0;   // GetTickCount64 of the last shelf rescan — debounce clock
@@ -1438,8 +1439,81 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
   // ceiling), the last watchdog lines show the trajectory right up to death
   // (log_line flushes, so they survive). log_guest_memory reports both the
   // platform AppMemoryUsage and the bridge ledger commit.
+  // Stuck-game dump: where a guest that stopped making calls and using CPU
+  // is parked (Skater XL froze inside Mono's GC start with nothing logged).
+  // Names each frame as module+offset: guest images by the loader's map,
+  // host modules (ntdll, kernelbase...) by Windows.
+  auto where_is = [](u64 a) -> std::string {
+    char b[160];
+    const int n = trt_images_count();
+    for (int i = 0; i < n; ++i) {
+      const trt_image* im = trt_images_nth(i);
+      if (!im || !im->base) continue;
+      const u64 lo = (u64)(uintptr_t)im->base, hi = lo + im->size_of_image;
+      if (a >= lo && a < hi) {
+        const char* nm = trt_images_nth_name(i);
+        snprintf(b, sizeof(b), "%s+0x%llx", nm ? nm : "guest", (unsigned long long)(a - lo));
+        return b;
+      }
+    }
+    HMODULE hm = nullptr;
+    if (::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                 GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                             (LPCWSTR)(uintptr_t)a, &hm) && hm) {
+      wchar_t path[MAX_PATH] = {};
+      ::GetModuleFileNameW(hm, path, MAX_PATH);
+      const wchar_t* base = wcsrchr(path, L'\\');
+      snprintf(b, sizeof(b), "%ls+0x%llx", base ? base + 1 : path,
+               (unsigned long long)(a - (u64)(uintptr_t)hm));
+      return b;
+    }
+    snprintf(b, sizeof(b), "0x%llx", (unsigned long long)a);
+    return b;
+  };
+  auto dump_stuck_thread = [where_is](HANDLE th, const char* why) {
+    if (::SuspendThread(th) == (DWORD)-1) {
+      longan::log_line(("hang-dump: cannot pause the game thread (" + std::string(why) + ")").c_str());
+      return;
+    }
+    CONTEXT c{};
+    c.ContextFlags = CONTEXT_FULL;
+    if (::GetThreadContext(th, &c)) {
+      char l[320];
+      snprintf(l, sizeof(l), "hang-dump: %s - game thread at %s rcx=%llx rdx=%llx r8=%llx",
+               why, where_is(c.Rip).c_str(), (unsigned long long)c.Rcx,
+               (unsigned long long)c.Rdx, (unsigned long long)c.R8);
+      longan::log_line(l);
+      // unwind through .pdata (host and guest images register theirs)
+      CONTEXT u = c;
+      for (int f = 0; f < 32 && u.Rip; ++f) {
+        DWORD64 img = 0;
+        PRUNTIME_FUNCTION fe = ::RtlLookupFunctionEntry(u.Rip, &img, nullptr);
+        if (fe) {
+          PVOID hd = nullptr;
+          DWORD64 est = 0;
+          ::RtlVirtualUnwind(UNW_FLAG_NHANDLER, img, u.Rip, fe, &u, &hd, &est, nullptr);
+        } else {
+          u.Rip = *(const DWORD64*)(uintptr_t)u.Rsp;  // leaf function
+          u.Rsp += 8;
+        }
+        if (!u.Rip) break;
+        snprintf(l, sizeof(l), "hang-dump:   frame %d %s", f + 1, where_is(u.Rip).c_str());
+        longan::log_line(l);
+      }
+      // raw stack words that point into code, for frames the unwinder lost
+      std::string raw = "hang-dump:   stack refs:";
+      int shown = 0;
+      for (int i = 0; i < 256 && shown < 16; ++i) {
+        const u64 v = *(const u64*)(uintptr_t)(c.Rsp + (u64)i * 8);
+        const std::string w = where_is(v);
+        if (w[0] != '0') { raw += " " + w; ++shown; }
+      }
+      longan::log_line(raw.c_str());
+    }
+    ::ResumeThread(th);
+  };
   std::atomic<bool> wd_stop{false};
-  std::thread wd_thread([&wd_stop] {
+  std::thread wd_thread([&wd_stop, dump_stuck_thread] {
     try {
       winrt::init_apartment(winrt::apartment_type::multi_threaded);
     } catch (...) {
@@ -1492,6 +1566,24 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
                         10000ull;
             }
             gap_trace_set_guest_cpu_ms(guest_ms, proc_ms);
+            // Stuck: no CPU and no bridged call for 6s -> dump where
+            // (at most 3 dumps per stall, again when it moves).
+            static u64 st_cpu = ~0ull, st_seq = ~0ull;
+            static auto st_since = std::chrono::steady_clock::now();
+            static int st_dumps = 0;
+            const u64 seq = gap_trace_seq();
+            if (guest_ms != st_cpu || seq != st_seq) {
+              st_cpu = guest_ms;
+              st_seq = seq;
+              st_since = std::chrono::steady_clock::now();
+              st_dumps = 0;
+            } else if (st_dumps < 3 && g_guest_running.load() &&
+                       std::chrono::steady_clock::now() - st_since >
+                           std::chrono::seconds(6 + 10 * st_dumps)) {
+              ++st_dumps;
+              dump_stuck_thread(g_guest_thread.native_handle(),
+                                "no CPU and no calls for 6s+");
+            }
           }
         }
         const auto wd_t2 = std::chrono::steady_clock::now();
