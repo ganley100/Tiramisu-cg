@@ -52,7 +52,7 @@ constexpr int CO_E_CLASSSTRING_ = (int)0x800401F3;
 
 // apartment model: a game passes COINIT_APARTMENTTHREADED (0x2) or
 // COINIT_MULTITHREADED (0x0); either is fine single-threaded
-constexpr u32 COINIT_APARTMENTTHREADED = 0x2;
+constexpr u32 k_coinit_apartmentthreaded = 0x2;
 
 // Apartment state is PER THREAD. CoInitializeEx initializes the calling
 // thread and CoGetApartmentType reports that thread's model, so one global
@@ -147,18 +147,18 @@ int TRT_GUEST_ABI ole_CoInitializeEx(void* reserved, u32 model) {
   gap_trace_record("CoInitializeEx");
   (void)reserved;
   ++t_init_count;
-  t_init_mta = (model & COINIT_APARTMENTTHREADED) ? 0 : 1;
+  t_init_mta = (model & k_coinit_apartmentthreaded) ? 0 : 1;
   char line[128];
   snprintf(line, sizeof(line),
            "ole: CoInitializeEx(model=%s) count=%d tid=%llu",
-           (model & COINIT_APARTMENTTHREADED) ? "STA" : "MTA", t_init_count,
+           (model & k_coinit_apartmentthreaded) ? "STA" : "MTA", t_init_count,
            (unsigned long long)ole_thread_id());
   log_line(line);
   // S_FALSE (1) when this thread was already initialized — games accept both
   return t_init_count > 1 ? S_FALSE_ : S_OK_;
 }
 int TRT_GUEST_ABI ole_CoInitialize(void* reserved) {
-  return ole_CoInitializeEx(reserved, COINIT_APARTMENTTHREADED);
+  return ole_CoInitializeEx(reserved, k_coinit_apartmentthreaded);
 }
 void TRT_GUEST_ABI ole_CoUninitialize(void) {
   if (t_init_count) --t_init_count;
@@ -768,7 +768,7 @@ namespace {
 
 // ---- OleInitialize / DragDrop / ErrorInfo / Marshaling ----
 int TRT_GUEST_ABI ole_OleInitialize(void* reserved) {
-  return ole_CoInitializeEx(reserved, COINIT_APARTMENTTHREADED);
+  return ole_CoInitializeEx(reserved, k_coinit_apartmentthreaded);
 }
 void TRT_GUEST_ABI ole_OleUninitialize(void) { ole_CoUninitialize(); }
 
