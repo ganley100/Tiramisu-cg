@@ -219,6 +219,23 @@ int TRT_GUEST_ABI host_d3d12_create_device(void* adapter, u32 min_fl,
   // quit at device creation). The console has one GPU: always take the
   // default adapter.
   (void)adapter;
+  // One D3D12 device per app session. A second D3D12CreateDevice after a
+  // game quit (its device still referenced) corrupted the heap inside the
+  // console's GPU driver (Skater XL's second launch, 0xC0000374). Hand back
+  // the existing device instead; D3D12 returns the same singleton per
+  // adapter on Windows too.
+  if (g_d3d12_device) {
+    HRESULT hr = S_FALSE;  // probe (out_dev == nullptr): "a device can be created"
+    if (out_dev) {
+      *out_dev = nullptr;
+      hr = g_d3d12_device->QueryInterface(riid ? *(const IID*)riid : k_dev_iid, out_dev);
+    }
+    char line[160];
+    snprintf(line, sizeof(line), "d3d12: D3D12CreateDevice(min 0x%x) -> reused the session device hr=0x%08x",
+             min_fl, (unsigned)hr);
+    longan::log_line(line);
+    return (int)hr;
+  }
   const HRESULT hr = ::D3D12CreateDevice(
       nullptr, (D3D_FEATURE_LEVEL)min_fl,
       riid ? *(const IID*)riid : k_dev_iid, out_dev);
