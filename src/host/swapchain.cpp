@@ -211,6 +211,19 @@ float4 main(VSOut i) : SV_Target {
   return float4(saturate(col), 1.0);
 })";
 
+// HeapValidate is outside the UWP API set at compile time; the console's
+// kernel32 still exports it. -1 = not available.
+static int host_heap_validate() {
+  using fn_t = BOOL(WINAPI*)(HANDLE, DWORD, LPCVOID);
+  static fn_t fn = [] {
+    HMODULE k = ::GetModuleHandleW(L"kernel32.dll");
+    if (!k) k = ::GetModuleHandleW(L"kernelbase.dll");
+    return k ? (fn_t)(void*)::GetProcAddress(k, "HeapValidate") : (fn_t)nullptr;
+  }();
+  if (!fn) return -1;
+  return fn(::GetProcessHeap(), 0, nullptr) ? 1 : 0;
+}
+
 int TRT_GUEST_ABI host_d3d12_create_device(void* adapter, u32 min_fl,
                                            const void* riid, void** out_dev) {
   static const IID k_dev_iid = __uuidof(ID3D12Device);
@@ -223,10 +236,10 @@ int TRT_GUEST_ABI host_d3d12_create_device(void* adapter, u32 min_fl,
   // inside device creation: check whether the process heap is already
   // damaged before the call, to tell an earlier corruption from the call.
   {
-    const BOOL heap_ok = ::HeapValidate(::GetProcessHeap(), 0, nullptr);
+    const int heap_ok = host_heap_validate();
     char hl[128];
     snprintf(hl, sizeof(hl), "d3d12: process heap before D3D12CreateDevice: %s",
-             heap_ok ? "valid" : "CORRUPT (damaged before the call)");
+             heap_ok < 0 ? "not checkable" : heap_ok ? "valid" : "CORRUPT (damaged before the call)");
     longan::log_line(hl);
   }
   // One D3D12 device per app session. A second D3D12CreateDevice after a

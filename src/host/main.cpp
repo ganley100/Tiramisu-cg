@@ -149,6 +149,19 @@ std::atomic<bool> g_steam_needs_rescan{false};
 std::atomic<bool> g_shutdown{false};
 std::atomic<bool> g_guest_running{false};
 DWORD g_ui_tid = 0;
+// HeapValidate is outside the UWP API set at compile time; the console's
+// kernel32 still exports it. -1 = not available.
+static int host_heap_validate() {
+  using fn_t = BOOL(WINAPI*)(HANDLE, DWORD, LPCVOID);
+  static fn_t fn = [] {
+    HMODULE k = ::GetModuleHandleW(L"kernel32.dll");
+    if (!k) k = ::GetModuleHandleW(L"kernelbase.dll");
+    return k ? (fn_t)(void*)::GetProcAddress(k, "HeapValidate") : (fn_t)nullptr;
+  }();
+  if (!fn) return -1;
+  return fn(::GetProcessHeap(), 0, nullptr) ? 1 : 0;
+}
+
 std::thread g_guest_thread;
 extern "C" u64 gap_trace_seq(void);
 std::string g_running_game_name;  // guest currently running ("" when idle) — heartbeat + logs
@@ -1719,7 +1732,7 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
               const auto now = std::chrono::steady_clock::now();
               if (running && !hv_reported && now - hv_last >= std::chrono::seconds(1)) {
                 hv_last = now;
-                if (!::HeapValidate(::GetProcessHeap(), 0, nullptr)) {
+                if (host_heap_validate() == 0) {
                   hv_reported = true;
                   longan::log_line("heap-watch: the process heap is CORRUPT now - recent calls follow");
                   gap_trace_dump_if_changed();
