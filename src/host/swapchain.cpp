@@ -323,6 +323,54 @@ HRESULT STDMETHODCALLTYPE check_feature_hook(ID3D12Device* self, D3D12_FEATURE f
   return hr;
 }
 
+// ---- rejected pipeline states ----------------------------------------------
+// Skater XL: "d3d12: CreateGraphicsPipelineState failed" x4, then null
+// derefs in Unity's renderer. Log each rejected PSO (ID3D12Device vtable
+// slot 10) with its HRESULT and the settings that decide acceptance.
+using create_gpso_fn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_GRAPHICS_PIPELINE_STATE_DESC*,
+                                                   REFIID, void**);
+create_gpso_fn g_create_gpso_orig = nullptr;
+std::atomic<int> g_gpso_fail_logs{0};
+std::atomic<int> g_gpso_ok{0};
+
+HRESULT STDMETHODCALLTYPE create_gpso_hook(ID3D12Device* self, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* d,
+                                           REFIID riid, void** out) {
+  const HRESULT hr = g_create_gpso_orig(self, d, riid, out);
+  if (SUCCEEDED(hr)) {
+    const int ok = g_gpso_ok.fetch_add(1) + 1;
+    if (ok == 1 || ok == 100 || ok == 1000) {
+      char l[96];
+      snprintf(l, sizeof(l), "d3d12: %d graphics pipeline states created", ok);
+      longan::log_line(l);
+    }
+    return hr;
+  }
+  if (d && g_gpso_fail_logs.fetch_add(1) < 24) {
+    char l[700];
+    int o = snprintf(l, sizeof(l),
+                     "d3d12: CreateGraphicsPipelineState FAILED hr=0x%08x VS=%zu PS=%zu DS=%zu HS=%zu GS=%zu "
+                     "rootsig=%p rt=%u [",
+                     (unsigned)hr, (size_t)d->VS.BytecodeLength, (size_t)d->PS.BytecodeLength,
+                     (size_t)d->DS.BytecodeLength, (size_t)d->HS.BytecodeLength,
+                     (size_t)d->GS.BytecodeLength, (void*)d->pRootSignature, d->NumRenderTargets);
+    for (UINT i = 0; i < d->NumRenderTargets && i < 8 && o < 600; ++i)
+      o += snprintf(l + o, sizeof(l) - (size_t)o, "%s%d", i ? "," : "", (int)d->RTVFormats[i]);
+    o += snprintf(l + o, sizeof(l) - (size_t)o,
+                  "] dsv=%d samples=%u/%u topo=%d inputs=%u so=%u blend_indep=%d a2c=%d logicop=%d "
+                  "fill=%d cull=%d conserv=%d depth=%d/%d stencil=%d strip_cut=%d",
+                  (int)d->DSVFormat, d->SampleDesc.Count, d->SampleDesc.Quality,
+                  (int)d->PrimitiveTopologyType, d->InputLayout.NumElements,
+                  d->StreamOutput.NumEntries, (int)d->BlendState.IndependentBlendEnable,
+                  (int)d->BlendState.AlphaToCoverageEnable, (int)d->BlendState.RenderTarget[0].LogicOpEnable,
+                  (int)d->RasterizerState.FillMode, (int)d->RasterizerState.CullMode,
+                  (int)d->RasterizerState.ConservativeRaster, (int)d->DepthStencilState.DepthEnable,
+                  (int)d->DepthStencilState.DepthFunc, (int)d->DepthStencilState.StencilEnable,
+                  (int)d->IBStripCutValue);
+    longan::log_line(l);
+  }
+  return hr;
+}
+
 void log_d3d12_caps(ID3D12Device* dev) {
   D3D12_FEATURE_DATA_D3D12_OPTIONS o{};
   if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &o, sizeof(o)))) {
@@ -353,6 +401,13 @@ void log_d3d12_caps(ID3D12Device* dev) {
     vtbl[13] = reinterpret_cast<void*>(&check_feature_hook);
     ::VirtualProtectFromApp(&vtbl[13], sizeof(void*), old, &old);
     longan::log_line("d3d12: logging the game's CheckFeatureSupport queries");
+  }
+  if (!g_create_gpso_orig &&
+      ::VirtualProtectFromApp(&vtbl[10], sizeof(void*), PAGE_READWRITE, &old)) {
+    g_create_gpso_orig = reinterpret_cast<create_gpso_fn>(vtbl[10]);
+    vtbl[10] = reinterpret_cast<void*>(&create_gpso_hook);
+    ::VirtualProtectFromApp(&vtbl[10], sizeof(void*), old, &old);
+    longan::log_line("d3d12: logging rejected graphics pipeline states");
   }
 }
 
