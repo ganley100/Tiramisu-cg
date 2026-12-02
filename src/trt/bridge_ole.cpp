@@ -18,6 +18,7 @@
 
 #ifdef _WIN32
 // GetCurrentThreadId arrives with the Windows surface trt.h pulls in.
+#include <combaseapi.h>  // real CoCreateInstance for WIC
 #else
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -198,6 +199,38 @@ int TRT_GUEST_ABI ole_CoCreateInstance(const void* clsid, void* outer,
   }
   char guid[40];
   clsid_to_str(g, guid);
+#ifdef _WIN32
+  // Windows Imaging Component is available to UWP apps on the console:
+  // hand WIC factories to the real class. Unity loads its splash / cursor
+  // images through IWICImagingFactory and does not check CoCreateInstance,
+  // so REGDB_E_CLASSNOTREG left it calling through a null factory (Skater
+  // XL crashed at UnityPlayer.dll+0x5d8507).
+  {
+    static const u8 k_wic_clsids[][16] = {
+        // CLSID_WICImagingFactory {CACAF262-9370-4615-A13B-9F5539DA4C0A}
+        {0x62, 0xF2, 0xCA, 0xCA, 0x70, 0x93, 0x15, 0x46, 0xA1, 0x3B, 0x9F, 0x55, 0x39, 0xDA, 0x4C, 0x0A},
+        // CLSID_WICImagingFactory2 {317D06E8-5F24-433D-BDF7-79CE68D8ABC2}
+        {0xE8, 0x06, 0x7D, 0x31, 0x24, 0x5F, 0x3D, 0x43, 0xBD, 0xF7, 0x79, 0xCE, 0x68, 0xD8, 0xAB, 0xC2},
+    };
+    for (const auto& w : k_wic_clsids) {
+      if (memcmp(w, g, 16) != 0) continue;
+      HRESULT hr = ::CoCreateInstance(*(const CLSID*)clsid, nullptr, CLSCTX_INPROC_SERVER,
+                                      *(const IID*)iid, out);
+      if (hr == CO_E_NOTINITIALIZED) {
+        // the guest's CoInitializeEx is the bridge's own; start real COM
+        // (multithreaded: WIC is free-threaded) on this thread and retry
+        ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        hr = ::CoCreateInstance(*(const CLSID*)clsid, nullptr, CLSCTX_INPROC_SERVER,
+                                *(const IID*)iid, out);
+      }
+      char wl[160];
+      snprintf(wl, sizeof(wl), "ole: CoCreateInstance(%s) -> real Windows Imaging Component hr=0x%08x",
+               guid, (unsigned)hr);
+      log_line(wl);
+      return (int)hr;
+    }
+  }
+#endif
   char line[160];
   snprintf(line, sizeof(line),
            "ole: CoCreateInstance(%s ctx=%u) -> REGDB_E_CLASSNOTREG "
