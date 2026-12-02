@@ -866,6 +866,8 @@ clang++ -std=c++20 -O2 -Wall -no-pie tests/test_platforms.cpp -o "$out/test_plat
 clang++ -std=c++20 -O2 -Wall -no-pie tests/test_steamgriddb.cpp -o "$out/test_steamgriddb"
 clang++ -std=c++20 -O2 -Wall -no-pie tests/test_game_versions.cpp -o "$out/test_game_versions"
 clang++ -std=c++20 -O2 -Wall -no-pie tests/test_external_emulators.cpp -o "$out/test_external_emulators"
+clang++ -std=c++20 -O2 -Wall -no-pie tests/test_unity_compute_retarget.cpp -o "$out/test_unity_compute_retarget"
+"$out/test_unity_compute_retarget"
 "$out/test_external_emulators"
 clang++ -std=c++20 -O2 -Wall -no-pie tests/test_gog.cpp -o "$out/test_gog"
 "$out/test_gog" tests/data/gog

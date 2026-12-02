@@ -11,8 +11,10 @@
 #  include <pthread.h>
 #endif
 #include "iso.h"
+#include "unity_compute_retarget.h"
 #include "vfs_remote.h"
 #include <algorithm>
+#include <map>
 #include <memory>
 #include "trt.h"
 #include "pe.h"
@@ -2052,6 +2054,9 @@ struct file_rec {
   char vpath[512];
   u32 io_modes;
   std::unique_ptr<nt_directory_cursor> directory;
+  // Unity ComputeShader targetRenderer bytes read as D3D12 (see
+  // unity_compute_retarget.h); null for every other file.
+  std::shared_ptr<const std::vector<u64>> unity_cs;
 };
 std::deque<file_rec> g_files;
 std::mutex g_files_mu;
@@ -2172,6 +2177,42 @@ void build_guest_vpath(const u16* name, char* out, size_t cap) {
   }
 }
 
+// For a game launched with -force-d3d12: the D3D11-only ComputeShader
+// variants in a Unity serialized file, cached per host path (Unity opens the
+// same .assets many times).
+std::shared_ptr<const std::vector<u64>> unity_compute_offsets(const char* host, const char* vpath) {
+  if (!host || !vpath || !trt_unity::is_unity_serialized_name(vpath)) return nullptr;
+  {
+    std::string args(g_cmd_args);
+    for (char& c : args) c = (char)((c >= 'A' && c <= 'Z') ? c + 32 : c);
+    if (args.find("-force-d3d12") == std::string::npos) return nullptr;
+  }
+  static std::mutex mu;
+  static std::map<std::string, std::shared_ptr<const std::vector<u64>>> cache;
+  std::lock_guard<std::mutex> lk(mu);
+  auto it = cache.find(host);
+  if (it != cache.end()) return it->second;
+  std::shared_ptr<const std::vector<u64>> result;
+  if (FILE* f = fopen(host, "rb")) {
+    os_seek64(f, 0, SEEK_END);
+    const i64 size = os_tell64(f);
+    auto rd = [&](u64 off, void* dst, size_t n) {
+      return os_seek64(f, (i64)off, SEEK_SET) && fread(dst, 1, n, f) == n;
+    };
+    std::vector<u64> found;
+    if (size > 0 && trt_unity::find_d3d11_compute_renderers(rd, (u64)size, &found) && !found.empty()) {
+      char l[700];
+      snprintf(l, sizeof(l), "unity: %zu DirectX 11 compute shader(s) in '%s' read as DirectX 12",
+               found.size(), vpath);
+      trt_core_log(l);
+      result = std::make_shared<const std::vector<u64>>(std::move(found));
+    }
+    fclose(f);
+  }
+  cache[host] = result;
+  return result;
+}
+
 void* file_alloc(FILE* os, u8 mode, const char* vpath = nullptr) {
   std::lock_guard<std::mutex> lk(g_files_mu);
   for (size_t i = 0; i < g_files.size(); ++i) {
@@ -2180,6 +2221,7 @@ void* file_alloc(FILE* os, u8 mode, const char* vpath = nullptr) {
       g_files[i].mode = mode;
       g_files[i].refs = 1;
       g_files[i].io_modes = 0;  // a reused slot resets its notification modes
+      g_files[i].unity_cs.reset();
       snprintf(g_files[i].vpath, sizeof(g_files[i].vpath), "%s",
                vpath ? vpath : "");
       return (void*)(uintptr_t)(0x77700000u | (u32)i);
@@ -2523,7 +2565,14 @@ void* TRT_STDCALL trt_CreateFileW(const u16* name, u32 access, u32 share,
   char succ_log[1100];
   snprintf(succ_log, sizeof(succ_log), "kernel32: CreateFileW opened '%s' (host: '%s')", vpath, host);
   trt_core_log(succ_log);
-  return file_alloc(os, write ? 'w' : 'r', vpath);
+  void* fh = file_alloc(os, write ? 'w' : 'r', vpath);
+  if (!write && fh != (void*)(uintptr_t)-1) {
+    if (auto cs = unity_compute_offsets(host, vpath)) {
+      std::lock_guard<std::mutex> lk(g_files_mu);
+      if (file_rec* r = file_at_locked(fh, nullptr)) r->unity_cs = std::move(cs);
+    }
+  }
+  return fh;
 }
 
 static int file_xfer_impl(void* h, void* buf, u32 bytes, int is_write,
@@ -2591,10 +2640,12 @@ static int file_xfer_impl(void* h, void* buf, u32 bytes, int is_write,
     if (n_out) *n_out = 0;
     return 0;
   }
+  const std::shared_ptr<const std::vector<u64>> ucs = is_write ? nullptr : rec->unity_cs;
   if (overlapped && !is_write) {
     const u64 off = ((const u64*)overlapped)[2];
     size_t got = 0;
     if (file_pread_mmap_locked(os, off, buf, bytes, &got)) {
+      if (ucs) trt_unity::apply_d3d11_to_d3d12(*ucs, off, (u8*)buf, got);
       if (n_out) *n_out = got;
       // at/past EOF is a clean zero-byte read: ERROR_HANDLE_EOF, exactly the
       // fread path's contract (the guest's ReadFileEx maps it to STATUS_END_OF_FILE)
@@ -2606,9 +2657,12 @@ static int file_xfer_impl(void* h, void* buf, u32 bytes, int is_write,
     const u64 off = ((const u64*)overlapped)[2];
     os_seek64(os, (i64)off, SEEK_SET);
   }
+  const i64 read_at = ucs ? os_tell64(os) : 0;
   const size_t n =
       bytes ? (is_write ? fwrite(buf, 1, bytes, os) : fread(buf, 1, bytes, os))
             : 0;
+  if (ucs && n && read_at >= 0)
+    trt_unity::apply_d3d11_to_d3d12(*ucs, (u64)read_at, (u8*)buf, n);
   if (n_out) *n_out = n;
   u32 io_err = 0;
   if (bytes > 0 && n == 0) {
@@ -2847,6 +2901,7 @@ int trt_file_pread(void* handle, u64 offset, void* dst, size_t bytes,
   FILE* os = (FILE*)rec->os;
   size_t got = 0;
   if (file_pread_mmap_locked(os, offset, dst, bytes, &got)) {
+    if (rec->unity_cs) trt_unity::apply_d3d11_to_d3d12(*rec->unity_cs, offset, (u8*)dst, got);
     if (read_out) *read_out = got;
     return 1;
   }
@@ -2857,6 +2912,7 @@ int trt_file_pread(void* handle, u64 offset, void* dst, size_t bytes,
   }
   got = bytes ? fread(dst, 1, bytes, os) : 0;
   if (cur >= 0) os_seek64(os, cur, SEEK_SET);
+  if (rec->unity_cs && got) trt_unity::apply_d3d11_to_d3d12(*rec->unity_cs, offset, (u8*)dst, got);
   if (read_out) *read_out = got;
   return 1;
 }
