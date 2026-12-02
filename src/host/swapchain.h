@@ -72,6 +72,9 @@ void swapchain_reset_guest_draw_probe();
 guest_draw_probe swapchain_guest_draw_probe();
 
 void swapchain_present();
+// Create the session's D3D12 device ahead of a D3D12 game (reused when the
+// game calls D3D12CreateDevice).
+void swapchain_precreate_d3d12();
 void swapchain_shutdown();
 
 } // namespace longan

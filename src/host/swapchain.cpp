@@ -1621,6 +1621,21 @@ void swapchain_present() {
 void* swapchain_dxgi() { return g_swap.get(); }
 void* swapchain_d3d() { return g_device.get(); }
 
+void swapchain_precreate_d3d12() {
+  if (g_d3d12_device) {
+    log_line("d3d12: session device already exists (pre-create skipped)");
+    return;
+  }
+  void* dev = nullptr;
+  const int hr = host_d3d12_create_device(nullptr, 0xb000u /*11_0*/, nullptr, &dev);
+  // the session keeps its own reference (g_d3d12_device); drop this one
+  if (dev) static_cast<IUnknown*>(dev)->Release();
+  char line[128];
+  snprintf(line, sizeof(line), "d3d12: pre-created the session device before the game -> hr=0x%08x",
+           (unsigned)hr);
+  log_line(line);
+}
+
 void swapchain_shutdown() {
   g_blit_pipe = {};
   d3d9_rt::shutdown();

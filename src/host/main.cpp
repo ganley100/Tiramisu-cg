@@ -2176,6 +2176,7 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
   // profile, both win over the synthesized arguments.
   bool has_user_args = false;
   bool app_id_read = false;     // a non-zero steam_appid.txt was found
+  std::string final_args;       // the command line the game gets (for -force-d3d12)
   {
     std::ifstream af(game_dir + "\\tiramisu_args.txt");
     if (af) {
@@ -2188,10 +2189,12 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
         args += ln;
       }
       trt_bridge_set_cmd_args(args.c_str());
+      final_args = args;
     } else {
       const std::string prof_args = longan::settings_get().launch_args;
       if (!prof_args.empty()) {
         trt_bridge_set_cmd_args(prof_args.c_str());
+        final_args = prof_args;
         has_user_args = true;  // tuned for this title, keep the synthesizer out
         longan::log_line(
             ("host: args from per-title profile: " + prof_args).c_str());
@@ -2336,7 +2339,17 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
     if (!launch_args.empty()) {
       trt_bridge_set_cmd_args(launch_args.c_str());
       longan::log_line(("host: launch arguments: " + launch_args).c_str());
+      final_args = launch_args;
     }
+  }
+  // A Unity game forced to D3D12: create the D3D12 device now, on this
+  // thread, before the game starts its worker threads. Created from inside
+  // the game, the console's driver corrupted the heap on most launches
+  // (0xC0000374 in D3D12CreateDevice); the game then gets this device.
+  {
+    std::string low = final_args;
+    for (char& c : low) c = (char)tolower((unsigned char)c);
+    if (low.find("-force-d3d12") != std::string::npos) longan::swapchain_precreate_d3d12();
   }
   if (!app_id_read && synth_prof.steam_appid) {
     trt_steam_set_appid(synth_prof.steam_appid);
