@@ -3049,7 +3049,7 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
       return false;
     }
     zip_add_file_if_present(&zip, g_local_state_dir + sep + "tiramisu.log",
-                            "tiramisu.log", 512ull * 1024);
+                            "tiramisu.log", 4ull * 1024 * 1024);
     zip_add_file_if_present(&zip, g_local_state_dir + sep + "settings.ini",
                             "settings.ini", 64ull * 1024);
     std::vector<dir_ent> root_ents;

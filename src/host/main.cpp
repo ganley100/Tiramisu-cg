@@ -1693,7 +1693,15 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
       ++wd_tick_n;
       try {
         const auto wd_t0 = std::chrono::steady_clock::now();
-        log_guest_memory("watchdog");
+        // once every 5s (it ran every 10ms tick and pushed the launch out of
+        // the debug bundle's log tail)
+        {
+          static auto gm_last = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+          if (std::chrono::steady_clock::now() - gm_last >= std::chrono::seconds(5)) {
+            gm_last = std::chrono::steady_clock::now();
+            log_guest_memory("watchdog");
+          }
+        }
         const auto wd_t1 = std::chrono::steady_clock::now();
         // .219 DIAG (snapshot-only): guest-CPU proof -- feed the guest
         // main-thread CPU time + whole-process CPU time into the gap

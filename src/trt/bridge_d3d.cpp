@@ -245,6 +245,21 @@ void describe_guest_backbuffer(u32* dimensions, u32* format, u32* count,
 
 void record_present(u32 flags, int hr) {
   if (flags & 1u /* DXGI_PRESENT_TEST */) return;
+  if (g_sc_is_d3d12) {
+    // D3D12 frames reaching the console swapchain (Skater XL: black screen)
+    static std::atomic<u32> n12{0}, bad12{0};
+    const u32 n = n12.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (hr < 0 && bad12.fetch_add(1, std::memory_order_relaxed) < 8) {
+      char l[96];
+      snprintf(l, sizeof(l), "d3d12: Present #%u failed hr=0x%08x", n, (unsigned)hr);
+      trt_core_log(l);
+    }
+    if (n == 1 || n == 60 || n == 600 || n % 6000 == 0) {
+      char l[96];
+      snprintf(l, sizeof(l), "d3d12: %u frames presented (last hr=0x%08x)", n, (unsigned)hr);
+      trt_core_log(l);
+    }
+  }
   if (!g_sc_is_d3d12) {
     g_d3d11_last_present.store(hr, std::memory_order_relaxed);
     if (hr == 0) g_d3d11_visible_presents.fetch_add(1, std::memory_order_relaxed);
@@ -374,6 +389,14 @@ int TRT_GUEST_ABI fake_sc_Present(void* self, u32 sync, u32 flags) {
     return hr;
   }
   if (g_sc_is_d3d12) {
+    static std::atomic<u32> dropped{0};
+    const u32 d = dropped.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (d == 1 || d == 600) {
+      char l[128];
+      snprintf(l, sizeof(l), "d3d12: Present #%u DROPPED - no console swapchain (sc=%p slot=%p)", d,
+               sc, slot);
+      trt_core_log(l);
+    }
     g_sc_backbuf_idx = (g_sc_backbuf_idx + 1u) % (g_sc_buf_count ? g_sc_buf_count : 2u);
     return 0;
   }
@@ -1241,6 +1264,10 @@ int create_swapchain_impl(void* device, u32 w, u32 h, u32 fmt, u32 count,
       void* sc12 = nullptr;
       const int hr = g_hooks.acquire_d3d12_swapchain(
           device, w, h, fmt, count < 2 ? 2 : count, &sc12);
+      char l[160];
+      snprintf(l, sizeof(l), "d3d12: swapchain %ux%u fmt=%u count=%u -> hr=0x%08x sc=%p", w, h, fmt,
+               count, (unsigned)hr, sc12);
+      trt_core_log(l);
       if (hr < 0) {
         *swapchain = nullptr;
         return hr;
