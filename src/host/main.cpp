@@ -163,6 +163,7 @@ static int host_heap_validate() {
 }
 
 std::thread g_guest_thread;
+extern "C" int trt_sync_suspend_guest_threads(void);
 extern "C" u64 gap_trace_seq(void);
 std::string g_running_game_name;  // guest currently running ("" when idle) — heartbeat + logs
 ULONGLONG g_boot_ms = 0;          // GetTickCount64 at Run() start — heartbeat uptime
@@ -1236,6 +1237,14 @@ void force_kill_guest(const char* reason) {
            "host: FORCE-KILL guest thread (%s) — TerminateThread, budget reset",
            reason ? reason : "?");
   longan::log_line(line);
+  {
+    // pause the game's own threads first: after the main thread is gone they
+    // kept running and crashed the app
+    const int n = trt_sync_suspend_guest_threads();
+    char sl[96];
+    snprintf(sl, sizeof(sl), "host: suspended %d game thread(s) before the force-kill", n);
+    longan::log_line(sl);
+  }
   ::TerminateThread(g_guest_thread.native_handle(), 1);
   g_guest_thread.join();
   longan::settings_clear_profile();

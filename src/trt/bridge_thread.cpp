@@ -3174,6 +3174,30 @@ static std::atomic<u32> g_launch_event_failed{0};
 // "<exe>-SingleInstanceMutex-") made every second launch of the same game
 // quit with "Another instance is already running". The objects stay alive
 // for any handle still open; only their names are forgotten.
+// Force-stop: suspend every thread the guest created (still running), so
+// nothing of the game keeps executing once its main thread is terminated.
+// Unity's job and render threads kept running after a force-kill and
+// crashed the host (Skater XL exit). Returns how many were suspended.
+extern "C" int trt_sync_suspend_guest_threads(void) {
+  int n = 0;
+#if defined(_WIN32)
+  std::vector<HANDLE> hs;
+  {
+    std::lock_guard<std::mutex> lk(g_obj_mu);
+    for (const sync_object& o : g_objects) {
+      if (o.kind == OBJ_THREAD && o.win_handle && o.alive.load(std::memory_order_acquire))
+        hs.push_back(o.win_handle);
+    }
+  }
+  const DWORD self = ::GetCurrentThreadId();
+  for (HANDLE h : hs) {
+    if (::GetThreadId(h) == self) continue;
+    if (::SuspendThread(h) != (DWORD)-1) ++n;
+  }
+#endif
+  return n;
+}
+
 void trt_sync_forget_named_objects(void) {
   std::lock_guard<std::mutex> lk(g_obj_mu);
   for (auto& o : g_objects) o.name.clear();

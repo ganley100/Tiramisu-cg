@@ -411,6 +411,16 @@ int TRT_STDCALL trt_DestroyWindow(void* hwnd) {
   return 1;
 }
 
+// A top-level window going from hidden to shown becomes the foreground
+// window on Windows, which sends it WM_ACTIVATEAPP + WM_ACTIVATE before
+// focus. Unity creates its window hidden and shows it later; without these
+// it treated itself as in the background and paused after one frame
+// (Skater XL: one present, then a black screen).
+static void activate_shown_window(u64 hv) {
+  trt_msg_post_to(hv, 0x001Cu /*WM_ACTIVATEAPP*/, 1, 0);
+  trt_msg_post_to(hv, 0x0006u /*WM_ACTIVATE*/, 1 /*WA_ACTIVE*/, 0);
+}
+
 int TRT_STDCALL trt_ShowWindow(void* hwnd, int cmd) {
   gap_trace_record("ShowWindow");
   if (!hwnd) return 0;
@@ -426,6 +436,7 @@ int TRT_STDCALL trt_ShowWindow(void* hwnd, int cmd) {
   } else if (cmd != 4 /*SW_SHOWNOACTIVATE*/ && cmd != 7 /*SW_SHOWMINNOACTIVE*/ &&
              cmd != 8 /*SW_SHOWNA*/ &&
              window_can_activate(new_style, (u32)trt_GetWindowLongPtrW(hv, -20 /*GWL_EXSTYLE*/))) {
+    if (!was_visible) activate_shown_window(hv);
     trt_SetFocus(hwnd);
   }
   return was_visible;
@@ -1114,11 +1125,20 @@ int TRT_STDCALL trt_SetWindowPos(void* hwnd, void* after, i32 x, i32 y,
       }
     }
   }
+  bool newly_shown = false;
   if (flags & (show | hide)) {
     u32 style = static_cast<u32>(trt_GetWindowLongPtrW(id, -16));
+    newly_shown = (flags & show) && !(style & 0x10000000u);
     if (flags & show) style |= 0x10000000u;
     if (flags & hide) style &= ~0x10000000u;
     trt_SetWindowLongPtrW(id, -16, static_cast<i32>(style));
+  }
+  // SWP_SHOWWINDOW without SWP_NOACTIVATE (0x0010) activates like ShowWindow
+  if (newly_shown && !(flags & 0x0010u) &&
+      window_can_activate(static_cast<u32>(trt_GetWindowLongPtrW(id, -16)),
+                          static_cast<u32>(trt_GetWindowLongPtrW(id, -20)))) {
+    activate_shown_window(id);
+    trt_SetFocus(hwnd);
   }
   auto pack_dims = [](i32 low, i32 high) {
     return static_cast<i64>(static_cast<u32>(static_cast<u16>(low)) |
