@@ -29,6 +29,9 @@
 #include <atomic>
 #include <chrono>
 #include <mutex>
+#include <thread>
+#include <utility>
+#include <vector>
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "d3d12.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -224,6 +227,95 @@ static int host_heap_validate() {
   return fn(::GetProcessHeap(), 0, nullptr) ? 1 : 0;
 }
 
+// ---- D3D12 fence events -------------------------------------------------
+// A game creates its fence events through the bridge, so it hands the
+// console's D3D12 a virtual handle in ID3D12Fence::SetEventOnCompletion.
+// The real runtime cannot signal it (Skater XL: STATUS_INVALID_HANDLE in a
+// loading worker, then level loading waited forever). Every fence shares
+// one vtable: its SetEventOnCompletion slot is redirected here; a virtual
+// handle is swapped for a real event and a host thread signals the
+// virtual one when the GPU reaches the value.
+extern "C" int trt_sync_is_virtual_handle(u64 h);
+extern "C" int TRT_STDCALL trt_SetEvent(u64 handle);
+namespace {
+using set_event_on_completion_fn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Fence*, UINT64, HANDLE);
+set_event_on_completion_fn g_fence_seoc_orig = nullptr;
+std::mutex g_fence_mu;
+std::vector<std::pair<HANDLE, u64>> g_fence_waits;  // real event -> virtual handle
+HANDLE g_fence_wake = nullptr;
+std::once_flag g_fence_thread_once;
+
+void fence_wait_thread() {
+  for (;;) {
+    HANDLE hs[MAXIMUM_WAIT_OBJECTS];
+    u64 virt[MAXIMUM_WAIT_OBJECTS];
+    DWORD n = 0;
+    hs[n++] = g_fence_wake;
+    {
+      std::lock_guard<std::mutex> lk(g_fence_mu);
+      for (const auto& w : g_fence_waits) {
+        if (n >= MAXIMUM_WAIT_OBJECTS) break;
+        virt[n] = w.second;
+        hs[n++] = w.first;
+      }
+    }
+    const DWORD r = ::WaitForMultipleObjectsEx(n, hs, FALSE, INFINITE, FALSE);
+    if (r == WAIT_OBJECT_0 || r >= WAIT_OBJECT_0 + n) continue;  // new waits / error
+    const DWORD i = r - WAIT_OBJECT_0;
+    const HANDLE done = hs[i];
+    trt_SetEvent(virt[i]);
+    std::lock_guard<std::mutex> lk(g_fence_mu);
+    for (size_t k = 0; k < g_fence_waits.size(); ++k) {
+      if (g_fence_waits[k].first == done) {
+        g_fence_waits.erase(g_fence_waits.begin() + (long)k);
+        break;
+      }
+    }
+    ::CloseHandle(done);
+  }
+}
+
+HRESULT STDMETHODCALLTYPE fence_seoc_hook(ID3D12Fence* self, UINT64 value, HANDLE event) {
+  if (!event || !trt_sync_is_virtual_handle((u64)(uintptr_t)event))
+    return g_fence_seoc_orig(self, value, event);  // null (blocking) or a real event
+  std::call_once(g_fence_thread_once, [] {
+    g_fence_wake = ::CreateEventExW(nullptr, nullptr, 0, EVENT_ALL_ACCESS);
+    std::thread(fence_wait_thread).detach();
+  });
+  HANDLE real = ::CreateEventExW(nullptr, nullptr, 0, EVENT_ALL_ACCESS);
+  if (!real) return E_OUTOFMEMORY;
+  const HRESULT hr = g_fence_seoc_orig(self, value, real);
+  if (FAILED(hr)) {
+    ::CloseHandle(real);
+    return hr;
+  }
+  {
+    std::lock_guard<std::mutex> lk(g_fence_mu);
+    g_fence_waits.emplace_back(real, (u64)(uintptr_t)event);
+  }
+  ::SetEvent(g_fence_wake);
+  return hr;
+}
+
+// Patch ID3D12Fence::SetEventOnCompletion (vtable slot 9) once per process.
+void hook_fence_events(ID3D12Device* dev) {
+  if (g_fence_seoc_orig || !dev) return;
+  winrt::com_ptr<ID3D12Fence> f;
+  if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), f.put_void())) || !f)
+    return;
+  void** vtbl = *reinterpret_cast<void***>(f.get());
+  DWORD old = 0;
+  if (!::VirtualProtectFromApp(&vtbl[9], sizeof(void*), PAGE_READWRITE, &old)) {
+    longan::log_line("d3d12: could not redirect fence events (vtable protect failed)");
+    return;
+  }
+  g_fence_seoc_orig = reinterpret_cast<set_event_on_completion_fn>(vtbl[9]);
+  vtbl[9] = reinterpret_cast<void*>(&fence_seoc_hook);
+  ::VirtualProtectFromApp(&vtbl[9], sizeof(void*), old, &old);
+  longan::log_line("d3d12: fence events redirected (virtual handles get real events)");
+}
+}  // namespace
+
 int TRT_GUEST_ABI host_d3d12_create_device(void* adapter, u32 min_fl,
                                            const void* riid, void** out_dev) {
   static const IID k_dev_iid = __uuidof(ID3D12Device);
@@ -286,6 +378,7 @@ int TRT_GUEST_ABI host_d3d12_create_device(void* adapter, u32 min_fl,
   if (SUCCEEDED(hr) && out_dev && *out_dev && !g_d3d12_device) {
     ((IUnknown*)(*out_dev))->QueryInterface(__uuidof(ID3D12Device),
                                             g_d3d12_device.put_void());
+    hook_fence_events(g_d3d12_device.get());
   }
   return (int)hr;
 }

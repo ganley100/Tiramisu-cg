@@ -3178,6 +3178,14 @@ static std::atomic<u32> g_launch_event_failed{0};
 // nothing of the game keeps executing once its main thread is terminated.
 // Unity's job and render threads kept running after a force-kill and
 // crashed the host (Skater XL exit). Returns how many were suspended.
+// 1 when `h` is one of the bridge's own (virtual) sync handles. Real
+// runtimes (the console's D3D12) cannot wait on or signal those.
+extern "C" int trt_sync_is_virtual_handle(u64 h) {
+  if (!h) return 0;
+  std::lock_guard<std::mutex> lk(g_obj_mu);
+  return object_for_locked(h) ? 1 : 0;
+}
+
 extern "C" int trt_sync_suspend_guest_threads(void) {
   int n = 0;
 #if defined(_WIN32)
