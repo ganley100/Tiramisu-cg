@@ -30,6 +30,7 @@
 #include <chrono>
 #include <mutex>
 
+extern "C" void trt_user32_activate_foreground(const char* why);
 extern "C" int trt_user32_client_size(void* hwnd, i32* width, i32* height);
 extern "C" int TRT_STDCALL trt_SetWindowPos(void* hwnd, void* after, i32 x, i32 y,
                                              i32 width, i32 height, u32 flags);
@@ -265,8 +266,10 @@ void record_present(u32 flags, int hr) {
     if (hr == 0) g_d3d11_visible_presents.fetch_add(1, std::memory_order_relaxed);
     g_d3d11_presents.fetch_add(1, std::memory_order_relaxed);
   }
-  if (hr == 0 && !g_sc_presented.exchange(true))
+  if (hr == 0 && !g_sc_presented.exchange(true)) {
     trt_core_log("d3d: guest presented its first frame");
+    trt_user32_activate_foreground("first frame presented");
+  }
 }
 
 struct fake_swapchain {

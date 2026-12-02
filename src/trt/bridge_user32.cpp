@@ -423,6 +423,15 @@ static void activate_shown_window(u64 hv) {
 
 int TRT_STDCALL trt_ShowWindow(void* hwnd, int cmd) {
   gap_trace_record("ShowWindow");
+  {
+    static int shown_logs = 0;
+    if (shown_logs < 6) {
+      ++shown_logs;
+      char l[96];
+      snprintf(l, sizeof(l), "user32: ShowWindow(%p, %d)", hwnd, cmd);
+      log_line(l);
+    }
+  }
   if (!hwnd) return 0;
   const u64 hv = (u64)(uintptr_t)hwnd;
   const i64 old_style = trt_GetWindowLongPtrW(hv, -16 /*GWL_STYLE*/);
@@ -494,6 +503,28 @@ static bool fill_timer_msg(guest_msg* m, void* filter_hwnd, u32 min, u32 max,
 
 static bool g_pump_logged = false;
 
+// Make the game's top-level window the active, visible foreground window
+// and tell it so (WM_ACTIVATEAPP, WM_ACTIVATE, focus). A game that never
+// calls ShowWindow (Unity after its resolution dialog failed) otherwise
+// never hears it is in the foreground and pauses (Skater XL: one frame,
+// then a black screen). Called when the game first pumps messages and when
+// it presents its first frame; each reason acts once.
+extern "C" void trt_user32_activate_foreground(const char* why) {
+  void* hwnd = trt_GetActiveWindow();
+  if (!hwnd) return;
+  const u64 hv = (u64)(uintptr_t)hwnd;
+  const u32 style = (u32)trt_GetWindowLongPtrW(hv, -16 /*GWL_STYLE*/);
+  if (!(style & 0x10000000u /*WS_VISIBLE*/))
+    trt_SetWindowLongPtrW(hv, -16, (i64)(i32)(style | 0x10000000u));
+  trt_msg_post_to(hv, 0x001Cu /*WM_ACTIVATEAPP*/, 1, 0);
+  trt_msg_post_to(hv, 0x0006u /*WM_ACTIVATE*/, 1 /*WA_ACTIVE*/, 0);
+  trt_SetFocus(hwnd);
+  char l[160];
+  snprintf(l, sizeof(l), "user32: activated the game window %p (%s; was %s)", hwnd, why ? why : "?",
+           (style & 0x10000000u) ? "visible" : "hidden");
+  log_line(l);
+}
+
 static bool msg_in_range(u32 msg, u32 min, u32 max) {
   return (min == 0 && max == 0) || (msg >= min && msg <= max);
 }
@@ -503,6 +534,7 @@ static bool fill_msg(guest_msg* m, void* filter_hwnd, u32 min, u32 max,
   if (!g_pump_logged) {
     g_pump_logged = true;
     log_line("user32: GetMessageW/PeekMessageW -> message pump entered");
+    trt_user32_activate_foreground("message pump entered");
   }
   trt_msg t;
   const bool want_peek = trt_msg_peek_range(&t, min, max, remove);
