@@ -297,6 +297,65 @@ HRESULT STDMETHODCALLTYPE fence_seoc_hook(ID3D12Fence* self, UINT64 value, HANDL
   return hr;
 }
 
+// ---- D3D12 capability log -------------------------------------------------
+// Unity drops compute kernels whose requirements the device reports as
+// unsupported ("Kernel 'KSampleCopy4_1_x_8' not found" in Skater XL's HDRP).
+// Log what the console's D3D12 reports, and every CheckFeatureSupport query
+// the game makes (ID3D12Device vtable slot 13) with its answer.
+using check_feature_fn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, D3D12_FEATURE, void*, UINT);
+check_feature_fn g_check_feature_orig = nullptr;
+std::atomic<int> g_check_feature_logs{0};
+
+HRESULT STDMETHODCALLTYPE check_feature_hook(ID3D12Device* self, D3D12_FEATURE f, void* data, UINT size) {
+  const HRESULT hr = g_check_feature_orig(self, f, data, size);
+  if (g_check_feature_logs.fetch_add(1) < 80) {
+    char l[256];
+    int o = snprintf(l, sizeof(l), "d3d12: game CheckFeatureSupport(feature %d, %u bytes) -> 0x%08x",
+                     (int)f, size, (unsigned)hr);
+    if (SUCCEEDED(hr) && data && size) {
+      o += snprintf(l + o, sizeof(l) - (size_t)o, " data:");
+      const u8* b = (const u8*)data;
+      for (UINT i = 0; i < size && i < 40 && o < (int)sizeof(l) - 4; ++i)
+        o += snprintf(l + o, sizeof(l) - (size_t)o, "%02x", b[i]);
+    }
+    longan::log_line(l);
+  }
+  return hr;
+}
+
+void log_d3d12_caps(ID3D12Device* dev) {
+  D3D12_FEATURE_DATA_D3D12_OPTIONS o{};
+  if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &o, sizeof(o)))) {
+    char l[320];
+    snprintf(l, sizeof(l),
+             "d3d12: caps binding_tier=%d tiled_tier=%d typed_uav_load_additional=%d "
+             "rov=%d min_precision=%d stencil_ref_ps=%d vp_rt_index=%d conservative=%d "
+             "heap_tier=%d double_ops=%d",
+             (int)o.ResourceBindingTier, (int)o.TiledResourcesTier,
+             (int)o.TypedUAVLoadAdditionalFormats, (int)o.ROVsSupported,
+             (int)o.MinPrecisionSupport, (int)o.PSSpecifiedStencilRefSupported,
+             (int)o.VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation,
+             (int)o.ConservativeRasterizationTier, (int)o.ResourceHeapTier,
+             (int)o.DoublePrecisionFloatShaderOps);
+    longan::log_line(l);
+  }
+  D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_0};
+  if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm)))) {
+    char l[96];
+    snprintf(l, sizeof(l), "d3d12: highest shader model 0x%x", (unsigned)sm.HighestShaderModel);
+    longan::log_line(l);
+  }
+  void** vtbl = *reinterpret_cast<void***>(dev);
+  DWORD old = 0;
+  if (!g_check_feature_orig &&
+      ::VirtualProtectFromApp(&vtbl[13], sizeof(void*), PAGE_READWRITE, &old)) {
+    g_check_feature_orig = reinterpret_cast<check_feature_fn>(vtbl[13]);
+    vtbl[13] = reinterpret_cast<void*>(&check_feature_hook);
+    ::VirtualProtectFromApp(&vtbl[13], sizeof(void*), old, &old);
+    longan::log_line("d3d12: logging the game's CheckFeatureSupport queries");
+  }
+}
+
 // Patch ID3D12Fence::SetEventOnCompletion (vtable slot 9) once per process.
 void hook_fence_events(ID3D12Device* dev) {
   if (g_fence_seoc_orig || !dev) return;
@@ -379,6 +438,7 @@ int TRT_GUEST_ABI host_d3d12_create_device(void* adapter, u32 min_fl,
     ((IUnknown*)(*out_dev))->QueryInterface(__uuidof(ID3D12Device),
                                             g_d3d12_device.put_void());
     hook_fence_events(g_d3d12_device.get());
+    log_d3d12_caps(g_d3d12_device.get());
   }
   return (int)hr;
 }
