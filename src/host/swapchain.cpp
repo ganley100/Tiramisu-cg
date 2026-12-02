@@ -219,6 +219,16 @@ int TRT_GUEST_ABI host_d3d12_create_device(void* adapter, u32 min_fl,
   // quit at device creation). The console has one GPU: always take the
   // default adapter.
   (void)adapter;
+  // The console's D3D12 runtime reported heap corruption (0xC0000374)
+  // inside device creation: check whether the process heap is already
+  // damaged before the call, to tell an earlier corruption from the call.
+  {
+    const BOOL heap_ok = ::HeapValidate(::GetProcessHeap(), 0, nullptr);
+    char hl[128];
+    snprintf(hl, sizeof(hl), "d3d12: process heap before D3D12CreateDevice: %s",
+             heap_ok ? "valid" : "CORRUPT (damaged before the call)");
+    longan::log_line(hl);
+  }
   // One D3D12 device per app session. A second D3D12CreateDevice after a
   // game quit (its device still referenced) corrupted the heap inside the
   // console's GPU driver (Skater XL's second launch, 0xC0000374). Hand back

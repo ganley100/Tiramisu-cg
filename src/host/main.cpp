@@ -1706,6 +1706,32 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
                         10000ull;
             }
             gap_trace_set_guest_cpu_ms(guest_ms, proc_ms);
+            // Heap watch: name the moment the process heap goes bad (the
+            // console's D3D12 driver hit 0xC0000374 in Skater XL). Once a
+            // second while a game runs; reported once per launch.
+            {
+              static auto hv_last = std::chrono::steady_clock::now();
+              static bool hv_reported = false;
+              static bool hv_was_running = false;
+              const bool running = g_guest_running.load();
+              if (running && !hv_was_running) hv_reported = false;
+              hv_was_running = running;
+              const auto now = std::chrono::steady_clock::now();
+              if (running && !hv_reported && now - hv_last >= std::chrono::seconds(1)) {
+                hv_last = now;
+                if (!::HeapValidate(::GetProcessHeap(), 0, nullptr)) {
+                  hv_reported = true;
+                  longan::log_line("heap-watch: the process heap is CORRUPT now - recent calls follow");
+                  gap_trace_dump_if_changed();
+                } else {
+                  static int hv_ok_logs = 0;
+                  if (hv_ok_logs < 3) {
+                    ++hv_ok_logs;
+                    longan::log_line("heap-watch: process heap valid");
+                  }
+                }
+              }
+            }
             // Stuck: no CPU and no bridged call for 6s -> dump where
             // (at most 3 dumps per stall, again when it moves).
             static u64 st_cpu = ~0ull, st_seq = ~0ull;
