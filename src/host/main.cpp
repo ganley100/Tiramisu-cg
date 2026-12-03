@@ -188,8 +188,8 @@ static void apply_title_registry(const std::string& spec) {
     const u64 hroot = (root == "HKCU" || root == "HKEY_CURRENT_USER") ? 0x80000001ull
                       : (root == "HKLM" || root == "HKEY_LOCAL_MACHINE") ? 0x80000002ull : 0;
     if (!hroot) continue;
-    const std::wstring sub = u82ws(path.substr(root_end + 1, name_at - root_end - 1));
-    const std::wstring name = u82ws(path.substr(name_at + 1));
+    const std::wstring sub = longan::host_u82ws(path.substr(root_end + 1, name_at - root_end - 1));
+    const std::wstring name = longan::host_u82ws(path.substr(name_at + 1));
     void* hk = nullptr;
     if (trt_RegCreateKeyExW(hroot, (const u16*)sub.c_str(), 0, nullptr, 0, 0xF003F, &hk, nullptr) != 0)
       continue;
@@ -199,7 +199,7 @@ static void apply_title_registry(const std::string& spec) {
       rc = trt_RegSetValueExW((u64)(uintptr_t)hk, (const u16*)name.c_str(), 0, 4 /*REG_DWORD*/,
                               (const u8*)&v, 4);
     } else if (val.rfind("sz:", 0) == 0) {
-      const std::wstring t = u82ws(val.substr(3));
+      const std::wstring t = longan::host_u82ws(val.substr(3));
       rc = trt_RegSetValueExW((u64)(uintptr_t)hk, (const u16*)name.c_str(), 0, 1 /*REG_SZ*/,
                               (const u8*)t.c_str(), (u32)((t.size() + 1) * 2));
     }
