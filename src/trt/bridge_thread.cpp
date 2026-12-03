@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <map>
 // tiramisu/src/trt/bridge_thread.cpp
 // Threads, synchronization primitives, IOCP, context control, and Win32 TLS.
 #if !defined(_WIN32) && !defined(_GNU_SOURCE)
@@ -3204,6 +3206,53 @@ extern "C" int trt_sync_suspend_guest_threads(void) {
   }
 #endif
   return n;
+}
+
+// Perf readout (every 5 s from the watchdog): CPU time each game thread
+// used since the last call, busiest first, so a slow game shows whether one
+// thread (CPU-bound) or none (waiting on the GPU) is the limit.
+extern "C" void trt_sync_log_thread_cpu(void* main_thread) {
+#if defined(_WIN32)
+  struct th { u32 tid; HANDLE h; };
+  std::vector<th> hs;
+  {
+    std::lock_guard<std::mutex> lk(g_obj_mu);
+    for (const sync_object& o : g_objects)
+      if (o.kind == OBJ_THREAD && o.win_handle && o.alive.load(std::memory_order_acquire))
+        hs.push_back({0, o.win_handle});
+  }
+  if (main_thread) hs.push_back({1, (HANDLE)main_thread});
+  static std::map<u64, u64> s_prev;  // real thread id -> 100ns user+kernel
+  static auto s_last = std::chrono::steady_clock::now();
+  const auto now = std::chrono::steady_clock::now();
+  const double secs = std::chrono::duration<double>(now - s_last).count();
+  s_last = now;
+  struct row { u64 id; double pct; };
+  std::vector<row> rows;
+  double total = 0;
+  for (const th& t : hs) {
+    FILETIME c, e, k, u;
+    if (!::GetThreadTimes(t.h, &c, &e, &k, &u)) continue;
+    const u64 cpu = ((u64)k.dwHighDateTime << 32 | k.dwLowDateTime) +
+                    ((u64)u.dwHighDateTime << 32 | u.dwLowDateTime);
+    const u64 id = ::GetThreadId(t.h);
+    auto it = s_prev.find(id);
+    const u64 prev = it == s_prev.end() ? cpu : it->second;
+    s_prev[id] = cpu;
+    if (secs <= 0.1) continue;
+    const double pct = (double)(cpu - prev) / 1e7 / secs * 100.0;
+    total += pct;
+    rows.push_back({t.tid == 1 ? 0ull : id, pct});  // 0 = the game's main thread
+  }
+  std::sort(rows.begin(), rows.end(), [](const row& a, const row& b) { return a.pct > b.pct; });
+  char line[512];
+  int n = snprintf(line, sizeof(line), "perf: game threads=%zu cpu total=%.0f%% busiest (0=main):",
+                   hs.size(), total);
+  for (size_t i = 0; i < rows.size() && i < 8 && n < (int)sizeof(line) - 24; ++i)
+    n += snprintf(line + n, sizeof(line) - n, " %llu=%.0f%%", (unsigned long long)rows[i].id,
+                  rows[i].pct);
+  trt_core_log(line);
+#endif
 }
 
 void trt_sync_forget_named_objects(void) {

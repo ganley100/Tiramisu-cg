@@ -255,6 +255,22 @@ void record_present(u32 flags, int hr) {
       snprintf(l, sizeof(l), "d3d12: Present #%u failed hr=0x%08x", n, (unsigned)hr);
       trt_core_log(l);
     }
+    {
+      // frames per second over each ~5 s window
+      static std::atomic<long long> s_win_start{0};
+      static std::atomic<u32> s_win_n{0};
+      const long long now_ms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now().time_since_epoch()).count();
+      long long st = s_win_start.load(std::memory_order_relaxed);
+      if (st == 0) { s_win_start.store(now_ms); st = now_ms; }
+      const u32 wn = s_win_n.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (now_ms - st >= 5000 && s_win_start.compare_exchange_strong(st, now_ms)) {
+        s_win_n.store(0, std::memory_order_relaxed);
+        char fl[96];
+        snprintf(fl, sizeof(fl), "perf: d3d12 %.1f fps (frame %u)", wn * 1000.0 / (double)(now_ms - st), n);
+        trt_core_log(fl);
+      }
+    }
     if (n == 1 || n == 60 || n == 600 || n % 6000 == 0) {
       char l[96];
       snprintf(l, sizeof(l), "d3d12: %u frames presented (last hr=0x%08x)", n, (unsigned)hr);

@@ -210,6 +210,7 @@ static void apply_title_registry(const std::string& spec) {
 
 std::thread g_guest_thread;
 extern "C" int trt_sync_suspend_guest_threads(void);
+extern "C" void trt_sync_log_thread_cpu(void* main_thread);
 extern "C" u64 gap_trace_seq(void);
 std::string g_running_game_name;  // guest currently running ("" when idle) — heartbeat + logs
 ULONGLONG g_boot_ms = 0;          // GetTickCount64 at Run() start — heartbeat uptime
@@ -1755,6 +1756,7 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
           if (std::chrono::steady_clock::now() - gm_last >= std::chrono::seconds(5)) {
             gm_last = std::chrono::steady_clock::now();
             log_guest_memory("watchdog");
+            trt_sync_log_thread_cpu(g_guest_thread.joinable() ? (void*)g_guest_thread.native_handle() : nullptr);
           }
         }
         const auto wd_t1 = std::chrono::steady_clock::now();
