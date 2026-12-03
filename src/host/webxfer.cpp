@@ -2338,7 +2338,20 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
              "\",\"status\":\"" + json_escape(it.status) + "\",\"installed\":" +
              (it.installed ? "true" : "false") + ",\"downloading\":" +
              (it.downloading ? "true" : "false") + ",\"queued\":" + (it.queued ? "true" : "false") +
-             ",\"windows\":" + (it.windows ? "true" : "false") + ",\"pct\":" + pct + "}";
+             ",\"windows\":" + (it.windows ? "true" : "false") + ",\"pct\":" + pct;
+      out += std::string(",\"extras_loaded\":") + (it.extras_loaded ? "true" : "false") +
+             ",\"extras_loading\":" + (it.extras_loading ? "true" : "false") +
+             ",\"extras_error\":\"" + json_escape(it.extras_error) + "\",\"addons\":[";
+      for (size_t i = 0; i < it.addons.size(); ++i)
+        out += std::string(i ? "," : "") + "{\"id\":" + std::to_string(it.addons[i].id) +
+               ",\"name\":\"" + json_escape(it.addons[i].name) + "\",\"owned\":" +
+               (it.addons[i].owned ? "true" : "false") + "}";
+      out += "],\"versions\":[";
+      for (size_t i = 0; i < it.versions.size(); ++i)
+        out += std::string(i ? "," : "") + "{\"build\":\"" + json_escape(it.versions[i].build_id) +
+               "\",\"version\":\"" + json_escape(it.versions[i].version) + "\",\"date\":\"" +
+               json_escape(it.versions[i].date) + "\"}";
+      out += "]}";
     }
     out += "]";
     respond(s, "200 OK", "application/json", out.c_str());
@@ -2364,10 +2377,43 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
     respond(s, "200 OK", "text/plain", "Signed out of GOG");
     return false;
   }
+  if (strcmp(method, "POST") == 0 && url_path.rfind("/api/gog/extras/", 0) == 0) {
+    const std::string id_s = url_path.substr(16);
+    uint64_t id = 0;
+    bool ok = !id_s.empty() && id_s.size() <= 20;
+    for (char c : id_s) {
+      if (c < '0' || c > '9') { ok = false; break; }
+      id = id * 10 + (uint64_t)(c - '0');
+    }
+    const bool accepted = ok && id && gog_client_fetch_extras(id);
+    respond(s, accepted ? "202 Accepted" : "409 Conflict", "text/plain",
+            accepted ? "Reading add-ons and versions from GOG" : "Could not read that GOG game");
+    return false;
+  }
   if (strcmp(method, "POST") == 0 && (url_path.rfind("/api/gog/download/", 0) == 0 ||
                                       url_path.rfind("/api/gog/cancel/", 0) == 0)) {
     const bool cancel = url_path.rfind("/api/gog/cancel/", 0) == 0;
-    const std::string id_s = url_path.substr(cancel ? 16 : 18);
+    std::string id_s = url_path.substr(cancel ? 16 : 18);
+    // /api/gog/download/<id>/addon/<addon id> or /api/gog/download/<id>/build/<build id>
+    uint64_t addon = 0;
+    std::string build_id;
+    if (!cancel) {
+      const size_t slash = id_s.find('/');
+      if (slash != std::string::npos) {
+        const std::string rest = id_s.substr(slash + 1);
+        id_s.resize(slash);
+        const size_t s2 = rest.find('/');
+        const std::string kind = s2 == std::string::npos ? rest : rest.substr(0, s2);
+        const std::string val = s2 == std::string::npos ? std::string() : rest.substr(s2 + 1);
+        if (val.empty() || val.size() > 20 || val.find_first_not_of("0123456789") != std::string::npos ||
+            (kind != "addon" && kind != "build")) {
+          respond(s, "400 Bad Request", "text/plain", "Invalid GOG add-on or version");
+          return false;
+        }
+        if (kind == "addon") addon = strtoull(val.c_str(), nullptr, 10);
+        else build_id = val;
+      }
+    }
     uint64_t id = 0;
     bool ok = !id_s.empty() && id_s.size() <= 20;
     for (char c : id_s) {
@@ -2383,10 +2429,14 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
                                      std::lock_guard<std::mutex> lock(g_mu);
                                      g.rescan_requested = true;
                                      g.rescan_game.clear();
-                                   });
+                                   }, addon, build_id);
     respond(s, accepted ? "202 Accepted" : "409 Conflict", "text/plain",
-            accepted ? (cancel ? "Cancellation requested" : "GOG install requested")
-                     : (cancel ? "No cancellable GOG download" : "Could not queue the GOG install"));
+            accepted ? (cancel ? "Cancellation requested"
+                               : (addon || !build_id.empty()
+                                      ? "GOG install requested - it becomes its own game"
+                                      : "GOG install requested"))
+                     : (cancel ? "No cancellable GOG download"
+                               : "Could not queue the GOG install (signed in? this game already downloading?)"));
     return false;
   }
   if (strcmp(method, "GET") == 0 && url_path == "/api/steam/status") {

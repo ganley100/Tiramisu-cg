@@ -123,6 +123,36 @@ int main(int argc, char** argv) {
             pt.working_dir == "DOSBOX",
         "goggame info: primary play task (exe, arguments, working dir)");
 
+  // ---- add-ons and versions: Deus Ex GOTY (1207658995) ships Deus Ex
+  //      Revision (1525634891) in its build ----
+  {
+    const auto builds = gog::parse_builds(slurp(dir + "/deusex_builds.json"));
+    CHECK(builds.size() >= 2 && builds[0].build_id == "54183086456810330" &&
+              builds[0].version == "1.112fm(Revision 1.6.1.0)" && builds[0].date == "2021-03-03" &&
+              builds[0].link.find("/v2/meta/1f/55/") != std::string::npos,
+          "versions: every public gen-2 build, newest first, with version and date");
+    gog::build_manifest dm;
+    CHECK(gog::parse_build_manifest(slurp(dir + "/deusex_build_manifest.json"), &dm) &&
+              dm.products.size() == 2 && dm.products[1].first == 1525634891ull &&
+              dm.products[1].second == "Deus Ex Revision",
+          "add-ons: products in the build manifest");
+    auto has = [](const std::vector<gog::depot_ref>& v, uint64_t pid) {
+      for (const auto& d : v) if (d.product_id == pid) return true;
+      return false;
+    };
+    const auto base_only = gog::select_depots(dm);
+    const auto with_rev = gog::select_depots(dm, 1525634891ull);
+    CHECK(!has(base_only, 1525634891ull) && has(base_only, 1207658995ull),
+          "add-ons: the normal install leaves them out");
+    CHECK(has(with_rev, 1525634891ull) && has(with_rev, 1207658995ull) &&
+              with_rev.size() == base_only.size() + 3,
+          "add-ons: an add-on install = the base game + the add-on's depots");
+    std::vector<uint64_t> owned;
+    CHECK(gog::parse_owned(R"({"owned":[1207658995,"1525634891",12]})", &owned) &&
+              owned.size() == 3 && owned[1] == 1525634891ull,
+          "ownership: owned product ids");
+  }
+
   printf("%s (%d failures)\n", g_fail ? "FAIL" : "PASS", g_fail);
   return g_fail ? 1 : 0;
 }

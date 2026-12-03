@@ -1,0 +1,77 @@
+{
+    "total_count": 28,
+    "count": 5,
+    "items": [
+        {
+            "build_id": "54183086456810330",
+            "product_id": "1207658995",
+            "os": "windows",
+            "branch": null,
+            "version_name": "1.112fm(Revision 1.6.1.0)",
+            "tags": [
+                "csb_10_6_1_w_147"
+            ],
+            "public": true,
+            "date_published": "2021-03-03T14:42:23+0000",
+            "generation": 2,
+            "link": "https:\/\/gog-cdn-fastly.gog.com\/content-system\/v2\/meta\/1f\/55\/1f55eff8f49239af3094ef57d20f6e19"
+        },
+        {
+            "build_id": "53875944507521917",
+            "product_id": "1207658995",
+            "os": "windows",
+            "branch": null,
+            "version_name": "1.112fm(Revision 1.6.0.0)",
+            "tags": [
+                "csb_10_6_1_w_146"
+            ],
+            "public": true,
+            "date_published": "2020-11-17T16:01:24+0000",
+            "generation": 2,
+            "link": "https:\/\/gog-cdn-fastly.gog.com\/content-system\/v2\/meta\/11\/60\/1160571a14f016919492cb092938f55e"
+        },
+        {
+            "build_id": "52968090535826348",
+            "product_id": "1207658995",
+            "os": "windows",
+            "branch": null,
+            "version_name": "1.112fm(Revision 1.5.0.0)",
+            "tags": [
+                "csb_10_6_1_w_130"
+            ],
+            "public": true,
+            "date_published": "2020-01-09T12:23:02+0000",
+            "generation": 2,
+            "link": "https:\/\/gog-cdn-fastly.gog.com\/content-system\/v2\/meta\/f9\/53\/f953077414b0dff1608000290ee49320"
+        },
+        {
+            "build_id": "52825525431736346",
+            "product_id": "1207658995",
+            "os": "windows",
+            "branch": null,
+            "version_name": "1.112fm (Revision 1.4.0.2) nGlide fix",
+            "tags": [
+                "csb_10_6_1_w_134"
+            ],
+            "public": true,
+            "date_published": "2019-11-21T08:06:44+0000",
+            "generation": 2,
+            "link": "https:\/\/gog-cdn-fastly.gog.com\/content-system\/v2\/meta\/e9\/22\/e922e3edc2d12cc3c206cc5e85a297d1"
+        },
+        {
+            "build_id": "51927099871058007",
+            "product_id": "1207658995",
+            "os": "windows",
+            "branch": null,
+            "version_name": "1.112fm(Revision 1.4.0.2)",
+            "tags": [
+                "csb_10_5_2_w_92"
+            ],
+            "public": true,
+            "date_published": "2019-01-15T10:36:55+0000",
+            "generation": 2,
+            "link": "https:\/\/gog-cdn-fastly.gog.com\/content-system\/v2\/meta\/92\/2f\/922f266a8c1b5a0748684eb012f1904c"
+        }
+    ],
+    "has_private_branches": true
+}

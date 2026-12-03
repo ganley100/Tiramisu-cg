@@ -338,6 +338,78 @@ std::string sgdb_first_url(const std::string& api_url, const std::string& key) {
   }
 }
 
+// GOG's own banner for a product: api.gog.com/products/<id> gives the image
+// hash (images.logo = //images-N.gog-statics.com/<hash>_glx_logo.jpg); the
+// "_product_tile_398_2x" rendition is 796x364, the 460x215 banner's shape.
+std::string gog_banner_url(uint64_t gog_id) {
+  std::vector<uint8_t> b;
+  if (!http_get_bytes("https://api.gog.com/products/" + std::to_string(gog_id), &b)) return "";
+  json::value v;
+  if (!json::parse(std::string(b.begin(), b.end()), &v) || !v.is_object()) return "";
+  std::string logo = v["images"]["logo"].as_string();
+  const size_t cut = logo.find("_glx_logo");
+  if (cut == std::string::npos) return "";
+  logo.resize(cut);
+  if (logo.rfind("//", 0) == 0) logo = "https:" + logo;
+  return logo + "_product_tile_398_2x.jpg";
+}
+
+// The GOG product a Library folder was installed from: .tiramisu\gog_product.txt
+// (written by the GOG installer; an add-on install holds the add-on's id),
+// else the base game's goggame-<id>.info (rootGameId == gameId) from a GOG
+// installer / Galaxy copy. 0 = not a GOG game.
+uint64_t gog_product_of(const std::string& game_dir) {
+  if (game_dir.empty()) return 0;
+  {
+    std::ifstream f(game_dir + "\\.tiramisu\\gog_product.txt");
+    uint64_t id = 0;
+    if (f >> id && id) return id;
+  }
+  uint64_t first = 0, base = 0;
+  WIN32_FIND_DATAA fd;
+  HANDLE fh = FindFirstFileA((game_dir + "\\goggame-*.info").c_str(), &fd);
+  if (fh == INVALID_HANDLE_VALUE) return 0;
+  do {
+    const uint64_t id = gog_id_from_info_name(fd.cFileName);
+    if (!id) continue;
+    if (!first) first = id;
+    std::ifstream f(game_dir + "\\" + fd.cFileName, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    json::value v;
+    if (json::parse(text, &v) && v.is_object()) {
+      const json::value& r = v["rootGameId"];
+      const std::string root = r.as_string().empty() ? std::to_string(r.as_u64()) : r.as_string();
+      if (root == std::to_string(id)) base = id;
+    }
+  } while (!base && FindNextFileA(fh, &fd));
+  FindClose(fh);
+  return base ? base : first;
+}
+
+// Art fetched before GOG games were looked up by their GOG id came from a
+// Steam store search by name, which can pick a different game: drop it once.
+void reset_gog_art_once(const std::string& game_name, const std::string& game_dir) {
+  const std::string marker = game_dir + "\\.tiramisu\\gog_art_v2";
+  if (GetFileAttributesA(marker.c_str()) != INVALID_FILE_ATTRIBUTES) return;
+  std::string covers_dir;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    covers_dir = g_covers_dir;
+  }
+  if (!covers_dir.empty()) {
+    const std::string sk = covers_dir + "\\" + sanitize_key(game_name);
+    for (const char* suf : {"_poster.jpg", "_poster.png", ".jpg", ".png", "_header.jpg",
+                            "_header.png", "_hero.jpg", "_hero.png", "_square.jpg", "_square.png"})
+      DeleteFileA((sk + suf).c_str());
+  }
+  CreateDirectoryA((game_dir + "\\.tiramisu").c_str(), nullptr);
+  if (FILE* f = fopen(marker.c_str(), "wb")) {
+    fputs("art looked up by GOG product id\n", f);
+    fclose(f);
+  }
+  log_line(("cover_art: " + game_name + " is a GOG game - art reloads by its GOG id").c_str());
+}
+
 bool try_load_local_cover(const std::string& game_name,
                           const std::string& game_dir) {
   std::string covers_dir;
@@ -503,6 +575,9 @@ void cover_worker_loop() {
       g_jobs.pop_front();
     }
 
+    // GOG games: art by their GOG product id, never a Steam search by name
+    const uint64_t gog_id = job.platform == kPlatformPC ? gog_product_of(job.game_dir) : 0;
+    if (gog_id) reset_gog_art_once(job.game_name, job.game_dir);
     const bool have_cover = try_load_local_cover(job.game_name, job.game_dir);
     const bool have_hero = try_load_local_hero(job.game_name, job.game_dir);
     const bool have_square = try_load_local_square(job.game_name, job.game_dir);
@@ -513,17 +588,25 @@ void cover_worker_loop() {
     if (have_cover && have_hero && !want_square && !want_header) continue;
 
     // Resolve Steam AppID (ignore 0 and Spacewar 480 placeholder)
-    uint32_t resolved_id = (job.appid > 0 && job.appid != 480) ? job.appid : 0;
+    uint32_t resolved_id = (!gog_id && job.appid > 0 && job.appid != 480) ? job.appid : 0;
     std::string fallback_img_url;
     // Emulated titles are not on Steam: a store search by name would find
     // some PC game, so they go straight to SteamGridDB.
-    const bool on_steam = job.platform == kPlatformPC;
+    const bool on_steam = job.platform == kPlatformPC && !gog_id;
     const std::string sgdb_key = settings_get().steamgriddb_api_key;
     uint32_t sgdb_id = 0;
     bool sgdb_looked = false;
     auto sgdb_game = [&]() -> uint32_t {
       if (!sgdb_looked && resolved_id == 0) {
         sgdb_looked = true;
+        if (gog_id) {  // SteamGridDB knows GOG ids: the exact game, not a name match
+          std::string gt;
+          json::value gv;
+          if (sgdb_get_text(std::string(kSgdbApi) + "games/gog/" + std::to_string(gog_id), sgdb_key, &gt) &&
+              json::parse(gt, &gv))
+            sgdb_id = (uint32_t)gv["data"]["id"].as_u64();
+          if (sgdb_id) return sgdb_id;
+        }
         sgdb_id = sgdb_find_game(parse_game_version(job.game_name).base, job.platform, sgdb_key);
       }
       return sgdb_id;
@@ -814,22 +897,21 @@ void cover_worker_loop() {
           hb.clear();
         }
       }
-      // a GOG game: SteamGridDB by its GOG product id (goggame-<id>.info)
-      if (hb.empty() && !sgdb_key.empty() && !job.game_dir.empty()) {
-        uint64_t gog_id = 0;
-        WIN32_FIND_DATAA fd;
-        HANDLE fh = FindFirstFileA((job.game_dir + "\\goggame-*.info").c_str(), &fd);
-        if (fh != INVALID_HANDLE_VALUE) {
-          do {
-            gog_id = gog_id_from_info_name(fd.cFileName);
-          } while (!gog_id && FindNextFileA(fh, &fd));
-          FindClose(fh);
-        }
-        if (gog_id) {
+      // a GOG game: its 460x215 / 920x430 SteamGridDB banner by GOG product id,
+      // then GOG's own store banner (796x364, the same shape)
+      if (hb.empty() && gog_id) {
+        if (!sgdb_key.empty()) {
           const std::string u = sgdb_first_url(sgdb_header_url_gog(gog_id), sgdb_key);
           if (u.empty() || !http_get_bytes(u, &hb)) hb.clear();
-          else log_line(("cover_art: SteamGridDB header by GOG id " + std::to_string(gog_id) +
+          else log_line(("cover_art: SteamGridDB banner by GOG id " + std::to_string(gog_id) +
                          " for " + job.game_name).c_str());
+        }
+        if (hb.empty()) {
+          const std::string tile = gog_banner_url(gog_id);
+          if (!tile.empty() && http_get_bytes(tile, &hb))
+            log_line(("cover_art: GOG store banner for " + job.game_name).c_str());
+          else
+            hb.clear();
         }
       }
       if (hb.empty() && !sgdb_key.empty()) {

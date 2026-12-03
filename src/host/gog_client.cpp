@@ -36,6 +36,8 @@ std::vector<gog_item> g_items;
 struct job {
   uint64_t id;
   std::function<void()> done;
+  uint64_t addon = 0;
+  std::string build_id;
 };
 std::deque<job> g_queue;
 uint64_t g_active = 0;
@@ -182,6 +184,7 @@ void rescan_locked() {
     uint64_t id = 0;
     if (!(f >> id) || !id) continue;
     if (std::ifstream(dir + "\\.tiramisu\\gog_install_pending")) continue;
+    if (std::ifstream(dir + "\\.tiramisu\\gog_variant.txt")) continue;
     if (gog_item* it = find_locked(id)) {
       it->installed = true;
       it->install_dir = dir;
@@ -318,7 +321,8 @@ std::string add_dosbox_staging(const std::string& dir, std::string* err) {
   return "DOSBOX64\\dosbox.exe";
 }
 
-void install_worker(uint64_t id, std::function<void()> on_done);
+void install_worker(uint64_t id, std::function<void()> on_done, uint64_t addon,
+                    std::string build_id);
 
 void start_next() {
   job j{0, nullptr};
@@ -330,10 +334,17 @@ void start_next() {
     g_active = j.id;
     g_cancel = false;
   }
-  std::thread(install_worker, j.id, std::move(j.done)).detach();
+  std::thread(install_worker, j.id, std::move(j.done), j.addon, j.build_id).detach();
 }
 
-void install_worker(uint64_t id, std::function<void()> on_done) {
+// Product ids the signed-in account owns (games and DLC).
+bool owned_products(const std::string& tok, std::vector<uint64_t>* out, std::string* err) {
+  std::string body;
+  return http_text(gog::owned_url(), tok, &body, err) && gog::parse_owned(body, out);
+}
+
+void install_worker(uint64_t id, std::function<void()> on_done, uint64_t addon,
+                    std::string build_id) {
   try { winrt::init_apartment(winrt::apartment_type::multi_threaded); } catch (...) {}
   struct scope {
     ~scope() {
@@ -364,9 +375,22 @@ void install_worker(uint64_t id, std::function<void()> on_done) {
   gog::build_ref build;
   bool only_gen1 = false;
   if (!http_text(gog::builds_url(id), tok, &body, &err)) return fail("GOG builds: " + err);
-  if (!gog::pick_build(body, &build, &only_gen1))
+  if (!build_id.empty()) {
+    bool found = false;
+    for (const auto& b : gog::parse_builds(body)) {
+      if (b.build_id != build_id) continue;
+      build.link = b.link;
+      build.build_id = b.build_id;
+      build.version = b.version;
+      build.generation = 2;
+      found = true;
+      break;
+    }
+    if (!found) return fail("That GOG version is no longer offered");
+  } else if (!gog::pick_build(body, &build, &only_gen1)) {
     return fail(only_gen1 ? "This GOG game only has an older build format (not supported yet)"
                           : "No Windows build of this game on GOG");
+  }
   std::vector<uint8_t> raw;
   std::string text;
   gog::build_manifest bm;
@@ -374,7 +398,23 @@ void install_worker(uint64_t id, std::function<void()> on_done) {
       !gog::parse_build_manifest(text, &bm))
     return fail("GOG build manifest unreadable " + err);
   if (title.empty()) title = bm.title;
-  const auto depots = gog::select_depots(bm);
+  // an add-on: in this build, and owned by the account
+  uint64_t launch_product = bm.base_product;
+  if (addon) {
+    std::string addon_name;
+    for (const auto& p : bm.products)
+      if (p.first == addon) addon_name = p.second;
+    if (addon_name.empty()) return fail("That add-on is not part of this game's GOG build");
+    std::vector<uint64_t> owned;
+    if (!owned_products(tok, &owned, &err))
+      return fail("Could not check which GOG add-ons you own " + err);
+    if (std::find(owned.begin(), owned.end(), addon) == owned.end())
+      return fail(addon_name + " is not in your GOG account");
+    title = addon_name;
+    launch_product = addon;
+  }
+  if (!build_id.empty()) title += " (GOG version " + (build.version.empty() ? build_id : build.version) + ")";
+  const auto depots = gog::select_depots(bm, addon);
   if (depots.empty()) return fail("No English or language-neutral files in this build");
 
   set_item(id, true, 0.02f, "GOG: listing files…");
@@ -399,16 +439,28 @@ void install_worker(uint64_t id, std::function<void()> on_done) {
 
   // Folder: the GOG title; another version or game of that name -> "Title (2)"
   const std::string want = sanitize_dir(title);
+  const uint64_t tile_product = addon ? addon : id;
+  const std::string variant = addon || !build_id.empty()
+      ? std::to_string(id) + " " + std::to_string(addon) + " " + build_id + "\n" : std::string();
   const std::string dir_name = unique_install_name(want, [&](const std::string& n) {
     const std::string d = games_dir + "\\" + n;
     if (GetFileAttributesW(w(d).c_str()) == INVALID_FILE_ATTRIBUTES) return false;
     uint64_t other = 0;
     std::ifstream f(d + "\\.tiramisu\\gog_product.txt");
-    return !((f >> other) && other == id);  // reinstall into our own folder
+    std::string other_variant;
+    {
+      std::ifstream vf(d + "\\.tiramisu\\gog_variant.txt");
+      std::getline(vf, other_variant);
+      if (!other_variant.empty()) other_variant += "\n";
+    }
+    // reinstall into our own folder (same product, same add-on / version)
+    return !((f >> other) && other == tile_product && other_variant == variant);
   });
   const std::string dir = games_dir + "\\" + dir_name;
   ensure_dirs(dir + "\\.tiramisu");
-  write_file(dir + "\\.tiramisu\\gog_product.txt", std::to_string(id) + "\n");
+  // the tile's product (an add-on's own id: its art and name)
+  write_file(dir + "\\.tiramisu\\gog_product.txt", std::to_string(tile_product) + "\n");
+  if (!variant.empty()) write_file(dir + "\\.tiramisu\\gog_variant.txt", variant);
   write_file(dir + "\\.tiramisu\\gog_install_pending", "1\n");
 
   uint64_t done = 0;
@@ -478,7 +530,7 @@ void install_worker(uint64_t id, std::function<void()> on_done) {
   set_item(id, true, 0.97f, "GOG: setting up the launcher…");
   std::string info;
   {
-    std::ifstream f(dir + "\\goggame-" + std::to_string(bm.base_product) + ".info",
+    std::ifstream f(dir + "\\goggame-" + std::to_string(launch_product) + ".info",
                     std::ios::binary);
     info.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
   }
@@ -509,14 +561,14 @@ void install_worker(uint64_t id, std::function<void()> on_done) {
     log_line(("gog[" + std::to_string(id) + "]: no play task; the Library picks the exe").c_str());
   }
   DeleteFileW(w(dir + "\\.tiramisu\\gog_install_pending").c_str());
-  {
+  if (variant.empty()) {
     std::lock_guard<std::mutex> lk(g_mu);
     if (gog_item* it = find_locked(id)) {
       it->installed = true;
       it->install_dir = dir;
     }
   }
-  set_item(id, false, 1.0f, "Ready to Play");
+  set_item(id, false, 1.0f, variant.empty() ? "Ready to Play" : title + " installed - it is its own game");
   log_line(("gog[" + std::to_string(id) + "]: installed " + title + " -> " + dir).c_str());
   if (on_done) {
     try { on_done(); } catch (...) {}
@@ -620,21 +672,77 @@ std::vector<gog_item> gog_client_items() {
   return g_items;
 }
 
-bool gog_client_download(uint64_t id, std::function<void()> on_done) {
+bool gog_client_download(uint64_t id, std::function<void()> on_done, uint64_t addon,
+                         const std::string& build_id) {
+  if (build_id.size() > 32 || build_id.find_first_not_of("0123456789") != std::string::npos)
+    return false;
   {
     std::lock_guard<std::mutex> lk(g_mu);
     if (!g_acct.signed_in) return false;
     gog_item* it = find_locked(id);
     if (!it || !it->windows) return false;
-    if (g_active == id) return true;
+    if (g_active == id) return false;  // one install of a game at a time
     for (const auto& j : g_queue)
-      if (j.id == id) return true;
+      if (j.id == id) return false;
     if (g_queue.size() >= 32) return false;
     it->queued = true;
     it->status = "Queued";
-    g_queue.push_back({id, std::move(on_done)});
+    g_queue.push_back({id, std::move(on_done), addon, build_id});
   }
   start_next();
+  return true;
+}
+
+bool gog_client_fetch_extras(uint64_t id) {
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (!g_acct.signed_in) return false;
+    gog_item* it = find_locked(id);
+    if (!it || !it->windows) return false;
+    if (it->extras_loading) return true;
+    it->extras_loading = true;
+    it->extras_error.clear();
+  }
+  std::thread([id]() {
+    try { winrt::init_apartment(winrt::apartment_type::multi_threaded); } catch (...) {}
+    std::vector<gog_addon> addons;
+    std::vector<gog_version> versions;
+    std::string err, tok, body;
+    auto finish = [&](const std::string& e) {
+      std::lock_guard<std::mutex> lk(g_mu);
+      if (gog_item* it = find_locked(id)) {
+        it->addons = addons;
+        it->versions = versions;
+        it->extras_loaded = true;
+        it->extras_loading = false;
+        it->extras_error = e;
+      }
+    };
+    if (!access_token(&tok)) return finish("GOG sign-in expired: sign in again");
+    if (!http_text(gog::builds_url(id), tok, &body, &err)) return finish("GOG builds: " + err);
+    const auto builds = gog::parse_builds(body);
+    for (const auto& b : builds) versions.push_back({b.build_id, b.version, b.date});
+    if (builds.empty()) return finish("No Windows build of this game on GOG");
+    std::vector<uint8_t> raw;
+    std::string text;
+    gog::build_manifest bm;
+    if (!http_get(builds[0].link, "", &raw, &err) || !inflate_zlib(raw, &text) ||
+        !gog::parse_build_manifest(text, &bm))
+      return finish("GOG build manifest unreadable " + err);
+    std::vector<uint64_t> owned;
+    const bool have_owned = owned_products(tok, &owned, &err);
+    for (const auto& p : bm.products) {
+      if (p.first == bm.base_product) continue;
+      gog_addon a;
+      a.id = p.first;
+      a.name = p.second;
+      a.owned = have_owned && std::find(owned.begin(), owned.end(), p.first) != owned.end();
+      addons.push_back(a);
+    }
+    log_line(("gog[" + std::to_string(id) + "]: " + std::to_string(addons.size()) + " add-ons, " +
+              std::to_string(versions.size()) + " versions").c_str());
+    finish(have_owned ? "" : "Could not check which add-ons you own");
+  }).detach();
   return true;
 }
 

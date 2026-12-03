@@ -1,0 +1,120 @@
+{
+ "baseProductId": "1207658995",
+ "buildId": "54183086456810330",
+ "dependencies": [
+  "DirectX",
+  "MSVC2012",
+  "MSVC2015"
+ ],
+ "depots": [
+  {
+   "compressedSize": 420990461,
+   "languages": [
+    "en-US"
+   ],
+   "manifest": "048038d8578c0cac0a7263ecc672ac0b",
+   "productId": "1207658995",
+   "size": 758888783
+  },
+  {
+   "compressedSize": 8823,
+   "isGogDepot": true,
+   "languages": [
+    "en-US"
+   ],
+   "manifest": "02ede71f6aa8f77889e205e849aa7ca7",
+   "productId": "1207658995",
+   "size": 8975
+  },
+  {
+   "compressedSize": 427,
+   "isGogDepot": true,
+   "languages": [
+    "en-US"
+   ],
+   "manifest": "3d183537d3183480c3c75685abf888d1",
+   "productId": "1207658995",
+   "size": 1916
+  },
+  {
+   "compressedSize": 358,
+   "isGogDepot": true,
+   "languages": [
+    "*"
+   ],
+   "manifest": "1c04804410b705066b3f954d8efdd473",
+   "productId": "1207658995",
+   "size": 1748
+  },
+  {
+   "compressedSize": 44,
+   "isGogDepot": true,
+   "languages": [
+    "*"
+   ],
+   "manifest": "b298e3354861384537f339cb8da58bec",
+   "productId": "1207658995",
+   "size": 38
+  },
+  {
+   "compressedSize": 3419405113,
+   "languages": [
+    "en-US"
+   ],
+   "manifest": "4e844c5cabb92e0d07b4ec11e6eec447",
+   "productId": "1525634891",
+   "size": 5965008196
+  },
+  {
+   "compressedSize": 20630,
+   "isGogDepot": true,
+   "languages": [
+    "en-US"
+   ],
+   "manifest": "446044753c0f6674a8b4437797943b1b",
+   "productId": "1525634891",
+   "size": 20970
+  },
+  {
+   "compressedSize": 258,
+   "isGogDepot": true,
+   "languages": [
+    "en-US"
+   ],
+   "manifest": "c3e0e36325597d0c10a42141da0cbe73",
+   "productId": "1525634891",
+   "size": 579
+  }
+ ],
+ "installDirectory": "Deus Ex GOTY",
+ "offlineDepot": {
+  "compressedSize": 962,
+  "languages": [
+   "*"
+  ],
+  "manifest": "de0677664a113ca2036f6400a8372a42",
+  "productId": "1207658995",
+  "size": 3686
+ },
+ "platform": "windows",
+ "products": [
+  {
+   "name": "Deus Ex GOTY",
+   "productId": "1207658995",
+   "temp_arguments": "",
+   "temp_executable": ""
+  },
+  {
+   "name": "Deus Ex Revision",
+   "productId": "1525634891",
+   "temp_arguments": "",
+   "temp_executable": ""
+  }
+ ],
+ "scriptInterpreter": true,
+ "tags": [
+  "csb_10_6_1_w_147",
+  "galaxy"
+ ],
+ "version": 2
+}

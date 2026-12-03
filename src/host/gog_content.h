@@ -165,6 +165,41 @@ inline bool pick_build(const std::string& text, build_ref* out, bool* only_gen1 
   return false;
 }
 
+// Every public generation-2 build, newest first (GOG's "versions" of a game).
+struct build_entry {
+  std::string link, build_id, version, date;  // date: "YYYY-MM-DD"
+};
+inline std::vector<build_entry> parse_builds(const std::string& text) {
+  std::vector<build_entry> out;
+  json::value v;
+  if (!json::parse(text, &v) || !v.is_object()) return out;
+  const json::value& items = v["items"];
+  for (size_t i = 0; i < items.size(); ++i) {
+    const json::value& b = items[i];
+    if (b["generation"].as_u64() != 2 || b["link"].as_string().empty()) continue;
+    if (b.has("public") && !b["public"].as_bool()) continue;
+    build_entry e;
+    e.link = b["link"].as_string();
+    e.build_id = b["build_id"].as_string();
+    e.version = b["version_name"].as_string();
+    e.date = b["date_published"].as_string().substr(0, 10);
+    out.push_back(e);
+  }
+  return out;
+}
+
+// Product ids the account owns, games and DLC alike:
+// embed.gog.com/user/data/games -> {"owned":[id,...]}
+inline std::string owned_url() { return "https://embed.gog.com/user/data/games"; }
+inline bool parse_owned(const std::string& text, std::vector<uint64_t>* out) {
+  json::value v;
+  if (!json::parse(text, &v) || !v.is_object()) return false;
+  const json::value& o = v["owned"];
+  for (size_t i = 0; i < o.size(); ++i)
+    if (const uint64_t id = o[i].as_u64()) out->push_back(id);
+  return true;
+}
+
 struct depot_ref {
   std::string manifest;
   std::vector<std::string> languages;
@@ -178,6 +213,9 @@ struct build_manifest {
   std::vector<depot_ref> depots;
   std::vector<std::string> dependencies;
   std::string title;  // products[base].name
+  // every product in the build: the base game and its add-ons (DLC, mods
+  // GOG ships with it such as Deus Ex Revision), {id, name}
+  std::vector<std::pair<uint64_t, std::string>> products;
 };
 inline bool parse_build_manifest(const std::string& text, build_manifest* out) {
   json::value v;
@@ -199,28 +237,32 @@ inline bool parse_build_manifest(const std::string& text, build_manifest* out) {
   const json::value& deps = v["dependencies"];
   for (size_t i = 0; i < deps.size(); ++i) out->dependencies.push_back(deps[i].as_string());
   const json::value& ps = v["products"];
-  for (size_t i = 0; i < ps.size(); ++i)
-    if (ps[i]["productId"].as_u64() == out->base_product) out->title = ps[i]["name"].as_string();
+  for (size_t i = 0; i < ps.size(); ++i) {
+    const uint64_t pid = ps[i]["productId"].as_u64();
+    if (pid == out->base_product) out->title = ps[i]["name"].as_string();
+    if (pid) out->products.push_back({pid, ps[i]["name"].as_string()});
+  }
   return out->base_product != 0 && !out->depots.empty();
 }
 
 // Depots to install: the base game's (DLC needs ownership checks; not yet),
 // language-neutral ("*") or English; if a game has no English depot at all,
 // its first language.
-inline std::vector<depot_ref> select_depots(const build_manifest& m) {
+inline std::vector<depot_ref> select_depots(const build_manifest& m, uint64_t addon = 0) {
+  auto wanted = [&](uint64_t pid) { return pid == m.base_product || (addon && pid == addon); };
   auto english = [](const std::string& l) {
     return l == "*" || l == "en" || l.rfind("en-", 0) == 0 || l == "English";
   };
   std::vector<depot_ref> out;
   bool any_en = false;
   for (const auto& d : m.depots) {
-    if (d.product_id != m.base_product) continue;
+    if (!wanted(d.product_id)) continue;
     for (const auto& l : d.languages)
       if (english(l) && l != "*") any_en = true;
   }
   std::string fallback;
   for (const auto& d : m.depots) {
-    if (d.product_id != m.base_product) continue;
+    if (!wanted(d.product_id)) continue;
     bool ok = d.languages.empty();
     for (const auto& l : d.languages) {
       if (l == "*" || (any_en && english(l))) ok = true;

@@ -14,6 +14,18 @@
 
 namespace longan {
 
+// An add-on GOG ships in a game's build (DLC, or a bundled mod such as Deus
+// Ex Revision), installable as its own Library game.
+struct gog_addon {
+  uint64_t id = 0;
+  std::string name;
+  bool owned = false;
+};
+// One public GOG build ("version") of a game.
+struct gog_version {
+  std::string build_id, version, date;
+};
+
 struct gog_item {
   uint64_t id = 0;
   std::string title;
@@ -26,6 +38,12 @@ struct gog_item {
   uint64_t size_bytes = 0;
   std::string status;
   std::string install_dir;
+  // filled by gog_client_fetch_extras()
+  std::vector<gog_addon> addons;
+  std::vector<gog_version> versions;
+  bool extras_loaded = false;
+  bool extras_loading = false;
+  std::string extras_error;
 };
 
 struct gog_account {
@@ -53,7 +71,15 @@ gog_account gog_client_account();
 std::vector<gog_item> gog_client_items();
 
 // Install / cancel; on_done runs on the worker thread after a finished install.
-bool gog_client_download(uint64_t id, std::function<void()> on_done = nullptr);
+// `addon`: also install that add-on (it must be owned) as its own game,
+// launched from the add-on's play task ("Deus Ex Revision").
+// `build_id`: that GOG version instead of the newest, as its own game
+// ("Title (GOG version 1.6.0.0)"). Both 0 / "" = the normal install.
+bool gog_client_download(uint64_t id, std::function<void()> on_done = nullptr,
+                         uint64_t addon = 0, const std::string& build_id = "");
+// Read a game's add-ons (with ownership) and versions from GOG; async,
+// results land in gog_item::addons / versions.
+bool gog_client_fetch_extras(uint64_t id);
 bool gog_client_cancel(uint64_t id);
 
 }  // namespace longan
