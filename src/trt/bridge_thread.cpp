@@ -232,7 +232,88 @@ struct sync_object {
 };
 
 std::mutex g_obj_mu;
-std::condition_variable g_sync_cv;
+// Every bridged wait parks here. It used to be one std::condition_variable
+// with notify_all, so each SetEvent / ReleaseSemaphore woke all ~40 parked
+// threads of a Unity game, which re-checked and parked again thousands of
+// times a second (Skater XL: ~4 cores busy at 11 fps). Now each parked thread
+// has its own condition variable and says which objects it waits for; a
+// signal on one object (notify_object) wakes only those threads plus threads
+// waiting on "anything" (the default). notify_all keeps the old wake-all.
+// All waits hold g_obj_mu; the waiter list has its own lock (taken after it).
+struct sync_object;
+class targeted_cv {
+ public:
+  struct waiter {
+    std::condition_variable cv;
+    sync_object* const* objs = nullptr;  // nullptr = woken by any signal
+    unsigned n = 0;
+    waiter* prev = nullptr;
+    waiter* next = nullptr;
+  };
+  void wait(std::unique_lock<std::mutex>& lk) {
+    waiter& w = self();
+    link(&w);
+    w.cv.wait(lk);
+    unlink(&w);
+  }
+  template <class TP>
+  std::cv_status wait_until(std::unique_lock<std::mutex>& lk, const TP& deadline) {
+    waiter& w = self();
+    link(&w);
+    const std::cv_status st = w.cv.wait_until(lk, deadline);
+    unlink(&w);
+    return st;
+  }
+  void notify_all() {
+    std::lock_guard<std::mutex> g(m_mu);
+    for (waiter* w = m_head; w; w = w->next) w->cv.notify_one();
+  }
+  void notify_object(const sync_object* o) {
+    std::lock_guard<std::mutex> g(m_mu);
+    for (waiter* w = m_head; w; w = w->next) {
+      bool hit = !w->objs;
+      for (unsigned i = 0; !hit && i < w->n; ++i) hit = (w->objs[i] == o);
+      if (hit) w->cv.notify_one();
+    }
+  }
+  // the objects the calling thread's next waits are for (RAII below)
+  static waiter& self() {
+    static thread_local waiter t_w;
+    return t_w;
+  }
+
+ private:
+  void link(waiter* w) {
+    std::lock_guard<std::mutex> g(m_mu);
+    w->prev = nullptr;
+    w->next = m_head;
+    if (m_head) m_head->prev = w;
+    m_head = w;
+  }
+  void unlink(waiter* w) {
+    std::lock_guard<std::mutex> g(m_mu);
+    if (w->prev) w->prev->next = w->next; else m_head = w->next;
+    if (w->next) w->next->prev = w->prev;
+    w->prev = w->next = nullptr;
+  }
+  std::mutex m_mu;
+  waiter* m_head = nullptr;
+};
+targeted_cv g_sync_cv;
+// While alive, the calling thread's parks wake only for these objects
+// (and for notify_all).
+struct wait_target_scope {
+  wait_target_scope(sync_object* const* objs, unsigned n) {
+    targeted_cv::waiter& w = targeted_cv::self();
+    w.objs = objs;
+    w.n = n;
+  }
+  ~wait_target_scope() {
+    targeted_cv::waiter& w = targeted_cv::self();
+    w.objs = nullptr;
+    w.n = 0;
+  }
+};
 std::deque<sync_object> g_objects;  // pointer-stable across push_back!
 std::vector<u32> g_free_indices;
 std::unordered_map<std::string, u64> g_named_objects;
@@ -3004,6 +3085,8 @@ static u32 wait_single_impl(u64 handle, u32 ms, bool alertable, void* guest_ret)
   // even if the thread never wakes. The RAII guard clears the
   // entry on every exit path.
   parked_wait_guard park_guard(my_tid, handle, (u32)o->kind, 1);
+  sync_object* const target_obj = o;
+  wait_target_scope target_scope(&target_obj, 1);
   // .225 DIAG: watch an INFINITE park on a never-set event -- the
   // worker start signal. The creator thread is the one that must
   // set it; the gate trace records what that thread does instead.
@@ -3108,6 +3191,14 @@ static u32 wait_multiple_impl(u32 count, const u64* handles, bool wait_all, u32 
   sync_object* o_first = object_for_locked(hs[0]);
   parked_wait_guard park_guard_multi(my_tid, hs[0],
       o_first ? (u32)o_first->kind : 99u, count);
+  std::vector<sync_object*> target_objs;
+  for (u32 i = 0; i < count; ++i) {
+    sync_object* oi = object_for_locked(hs[i]);
+    if (!oi) { target_objs.clear(); break; }
+    target_objs.push_back(oi);
+  }
+  wait_target_scope target_scope_multi(target_objs.empty() ? nullptr : target_objs.data(),
+                                       (unsigned)target_objs.size());
   for (;;) {
     u32 signalled = 0;
     u32 first_idx = 0xFFFFFFFFu;
@@ -4570,7 +4661,7 @@ int TRT_STDCALL trt_SetEvent(u64 handle) {
     if (s_set_event_logged <= 64)
       gate_ring_record(o->last_set_tid, 2, handle, (u32)o->kind);
   }
-  g_sync_cv.notify_all();
+  g_sync_cv.notify_object(o);
   return 1;
 }
 
@@ -4710,7 +4801,7 @@ int TRT_STDCALL trt_ReleaseMutex(u64 handle) {
   ++o->set_count;
   if (o->lock_count == 0) {
     o->owner_tid = 0;
-    g_sync_cv.notify_all();
+    g_sync_cv.notify_object(o);
   }
   {
     // .224 DIAG: log releases (first 64 + every 256th,
@@ -4869,7 +4960,7 @@ int TRT_STDCALL trt_ReleaseSemaphore(u64 handle, u32 count, u32* previous) {
   if (!o || o->kind != OBJ_SEMAPHORE) return 0;
   if (previous) *previous = (u32)o->lock_count;
   o->lock_count += (int)count;
-  g_sync_cv.notify_all();
+  g_sync_cv.notify_object(o);
   // .238 DIAG: name what signals bridged semaphores -- the
   // releaser side of the .237 wait question. Throttled: first
   // 32 + every 128th.
@@ -6713,7 +6804,7 @@ void trt_process_object_signal(u64 h) {
   if (o) {
     o->alive.store(false, std::memory_order_release);
     o->signalled = true;
-    g_sync_cv.notify_all();
+    g_sync_cv.notify_object(o);
   }
 }
 
