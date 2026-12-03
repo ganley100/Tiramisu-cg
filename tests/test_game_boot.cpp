@@ -206,8 +206,9 @@ int main(int argc, char** argv) {
            (unsigned long long)ret);
   CHECK((ret & 0x40000000u) == 0x40000000u, det);
   // exact: every term is a distinct bit (pumped=2 => +0x20)
-  // WM_CREATE runs synchronously, leaving only WM_SHOWWINDOW for the pump.
-  CHECK(ret == 0x43F19110u, "checksum includes one queued startup notification");
+  // WM_CREATE runs synchronously; the pump sees WM_SHOWWINDOW plus the
+  // activation the bridge posts when the window is shown (pumped=2).
+  CHECK(ret == 0x43F19130u, "checksum includes the queued startup notifications");
   CHECK(ret & 0x00000100, "window created");
   CHECK(ret & 0x00001000, "WndProc invoked via DispatchMessage");
   CHECK(ret & 0x02000000, "WndProc Win64 ABI 4-arg + 64-bit return");
