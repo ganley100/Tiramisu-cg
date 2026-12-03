@@ -2243,7 +2243,11 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
   bool app_id_read = false;     // a non-zero steam_appid.txt was found
   std::string final_args;       // the command line the game gets (for -force-d3d12)
   {
-    std::ifstream af(game_dir + "\\tiramisu_args.txt");
+    // a locked title takes its arguments from the snapshot only
+    std::ifstream af;
+    if (!longan::settings_title_locked()) af.open(game_dir + "\\tiramisu_args.txt");
+    if (longan::settings_title_locked())
+      longan::log_line("host: this game's locked working settings are in use");
     if (af) {
       has_user_args = true;
       std::string args, ln;
@@ -3689,6 +3693,12 @@ struct tiramisu_host
 
   void boot_all() {
     const std::string install = package_install_path();
+    try {
+      const auto v = winrt::Windows::ApplicationModel::Package::Current().Id().Version();
+      longan::settings_set_app_version(std::to_string(v.Major) + "." + std::to_string(v.Minor) + "." +
+                                       std::to_string(v.Build) + "." + std::to_string(v.Revision));
+    } catch (...) {
+    }
     g_package_games_dir = install.empty()
         ? std::string()
         : install + std::string(1, static_cast<char>(92)) + "network-games";

@@ -26,6 +26,7 @@ host_settings g_base;
 host_settings g_live;
 std::string g_profile_ini;
 std::string g_env_ini;
+bool g_title_locked = false;
 // <LocalState>\cache\shaders, resolved in settings_load(). Read by the bridge
 // through trt_settings_shader_cache_dir() so a translation done in one launch
 // is a hit in the next.
@@ -538,6 +539,7 @@ int settings_apply_env() {
 
 void settings_clear_profile() {
   std::lock_guard<std::mutex> lock(g_mu);
+  g_title_locked = false;
   if (g_profile_ini.empty()) return;
   g_profile_ini.clear();
   rebuild_live_settings();
@@ -864,18 +866,42 @@ static uint32_t settings_read_appid(const std::string& game_dir) {
 }
 
 int settings_load_profile(const std::string& game_dir, const std::string& user_profile_dir) {
+  // A locked title runs exactly the settings it was locked with: the snapshot
+  // replaces the built-in preset and every profile file, so neither an app
+  // update (new presets/defaults) nor a later edit changes it.
+  {
+    const std::string locked = settings_read_locked(user_profile_dir);
+    if (!locked.empty()) {
+      std::lock_guard<std::mutex> lock(g_mu);
+      g_profile_ini = locked;
+      g_title_locked = true;
+      g_env_ini = settings_environment_ini();
+      return rebuild_live_settings();
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    g_title_locked = false;
+  }
+  std::string profile = settings_title_profile_text(game_dir, user_profile_dir);
+  std::lock_guard<std::mutex> lock(g_mu);
+  g_profile_ini = std::move(profile);
+  g_env_ini = settings_environment_ini();
+  return rebuild_live_settings();
+}
+
+// Preset + game-shipped profile + user profile, in that order (later wins).
+std::string settings_title_profile_text(const std::string& game_dir,
+                                        const std::string& user_profile_dir) {
   uint32_t app_id = 0;
   std::string folder_name;
   if (!game_dir.empty()) {
     app_id = settings_read_appid(game_dir);
     size_t last_sep = game_dir.find_last_of("/\\");
-    if (last_sep != std::string::npos && last_sep + 1 < game_dir.size()) {
-      folder_name = game_dir.substr(last_sep + 1);
-    } else {
-      folder_name = game_dir;
-    }
+    folder_name = (last_sep != std::string::npos && last_sep + 1 < game_dir.size())
+                      ? game_dir.substr(last_sep + 1)
+                      : game_dir;
   }
-
   std::string profile = settings_title_preset_ini(app_id, folder_name);
   if (!profile.empty() && profile.back() != '\n') profile += '\n';
 
@@ -901,11 +927,142 @@ int settings_load_profile(const std::string& game_dir, const std::string& user_p
       if (profile.back() != '\n') profile += '\n';
     }
   }
+  return profile;
+}
 
+// ---- locked working settings ----
+namespace {
+std::string locked_path(const std::string& dir) { return dir + k_sep + "locked.ini"; }
+std::string read_small_file(const std::string& path) {
+  FILE* f = fopen(path.c_str(), "rb");
+  if (!f) return {};
+  std::string r;
+  char b[1024];
+  size_t n;
+  while ((n = fread(b, 1, sizeof(b), f)) > 0) {
+    r.append(b, n);
+    if (r.size() > 64 * 1024) break;
+  }
+  fclose(f);
+  return r.size() > 64 * 1024 ? std::string() : r;
+}
+std::string g_app_version;
+}  // namespace
+
+void settings_set_app_version(const std::string& v) {
   std::lock_guard<std::mutex> lock(g_mu);
-  g_profile_ini = std::move(profile);
-  g_env_ini = settings_environment_ini();
-  return rebuild_live_settings();
+  g_app_version = v;
+}
+std::string settings_app_version() {
+  std::lock_guard<std::mutex> lock(g_mu);
+  return g_app_version;
+}
+
+std::string settings_read_locked(const std::string& profile_dir) {
+  if (profile_dir.empty()) return {};
+  return read_small_file(locked_path(profile_dir));
+}
+
+bool settings_title_locked() {
+  std::lock_guard<std::mutex> lock(g_mu);
+  return g_title_locked;
+}
+
+bool settings_lock_info(const std::string& profile_dir, settings_lock_record* out) {
+  const std::string t = settings_read_locked(profile_dir);
+  if (t.empty()) return false;
+  if (out) {
+    *out = {};
+    size_t at = 0;
+    while (at < t.size()) {
+      size_t end = t.find('\n', at);
+      if (end == std::string::npos) end = t.size();
+      std::string ln = t.substr(at, end - at);
+      at = end + 1;
+      if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+      auto take = [&](const char* key, std::string* dst) {
+        const std::string k = std::string("# ") + key + ": ";
+        if (ln.rfind(k, 0) == 0) *dst = ln.substr(k.size());
+      };
+      take("title", &out->title);
+      take("app version", &out->app_version);
+      take("locked", &out->locked_at);
+      take("game build", &out->game_build);
+      if (ln.rfind("launch_args=", 0) == 0) out->launch_args = ln.substr(12);
+    }
+  }
+  return true;
+}
+
+bool settings_lock_title(const std::string& game_dir, const std::string& profile_dir,
+                         const std::string& title, const std::string& locked_at) {
+  if (profile_dir.empty()) return false;
+  host_settings eff;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    eff = g_base;
+  }
+  eff.apply_ini(settings_title_profile_text(game_dir, profile_dir));
+  // the game's own argument file beats the profile at launch, so the
+  // snapshot takes its arguments (a locked title then ignores the file)
+  {
+    const std::string a = read_small_file(game_dir + k_sep + "tiramisu_args.txt");
+    std::string args;
+    size_t at = 0;
+    while (at < a.size()) {
+      size_t end = a.find('\n', at);
+      if (end == std::string::npos) end = a.size();
+      std::string ln = trim(a.substr(at, end - at));
+      at = end + 1;
+      if (ln.empty() || ln[0] == '#') continue;
+      if (!args.empty()) args += ' ';
+      args += ln;
+    }
+    if (!args.empty()) eff.launch_args = args;
+  }
+  // keep only what belongs to the game: storage roots, the dashboard's own
+  // switches and the SteamGridDB key stay global
+  std::string body;
+  {
+    const std::string full = eff.to_ini();
+    size_t at = 0;
+    while (at < full.size()) {
+      size_t end = full.find('\n', at);
+      if (end == std::string::npos) end = full.size();
+      const std::string ln = full.substr(at, end - at);
+      at = end + 1;
+      if (ln.empty() || ln[0] == '#') continue;
+      static const char* const k_global[] = {"steamgriddb_api_key=", "network_games_root=",
+                                             "games_storage_root=", "show_qr=", "log_lines=",
+                                             "quick_menu_enabled="};
+      bool skip = false;
+      for (const char* g : k_global) skip = skip || ln.rfind(g, 0) == 0;
+      if (!skip) body += ln + "\n";
+    }
+  }
+  // the installed copy (its folder names the Steam build / version)
+  const size_t gsl = game_dir.find_last_of("/\\");
+  const std::string game_build = gsl == std::string::npos ? game_dir : game_dir.substr(gsl + 1);
+  std::string text;
+  text += "# Locked working settings. While this file exists the game runs with\n";
+  text += "# exactly these settings; app updates and preset changes do not apply.\n";
+  text += "# Unlock the game (or delete this file) to go back to normal settings.\n";
+  text += "# title: " + title + "\n";
+  text += "# app version: " + settings_app_version() + "\n";
+  text += "# locked: " + locked_at + "\n";
+  if (!game_build.empty()) text += "# game build: " + game_build + "\n";
+  text += body;
+  make_dir(profile_dir);
+  return write_ini_atomic(locked_path(profile_dir), text);
+}
+
+bool settings_unlock_title(const std::string& profile_dir) {
+  if (profile_dir.empty()) return false;
+  const std::string p = locked_path(profile_dir);
+  FILE* f = fopen(p.c_str(), "rb");
+  if (!f) return true;
+  fclose(f);
+  return remove(p.c_str()) == 0;
 }
 
 int settings_write_profile_stub(const std::string& dir,

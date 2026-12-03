@@ -21,6 +21,7 @@
 #include "disc_copy.h"
 #include "webxfer.h"
 #include "game_versions.h"
+#include <ctime>
 #include "webxfer_resumable.h"
 #include "crash_report.h"
 #include "web_controls_page.h"
@@ -3343,6 +3344,67 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
       g.rescan_game = name;  // scoped: only this game's entries vanish
     }
     respond(s, "200 OK", "application/json", "{\"deleted\":true}");
+    return false;
+  }
+  // Lock working settings: /api/game-lock/<game> GET (state), POST (lock the
+  // game's current effective settings), DELETE (unlock). /api/verified lists
+  // every locked game with the app version it was verified on.
+  if (strcmp(method, "GET") == 0 && url_path == "/api/verified") {
+    const std::string root = g_local_state_dir + std::string(1, XFER_SEP) + "profiles";
+    std::vector<dir_ent> ents;
+    list_dir_entries(root, &ents);
+    std::string j = "[";
+    for (const auto& e : ents) {
+      if (!e.is_dir) continue;
+      settings_lock_record r;
+      if (!settings_lock_info(root + std::string(1, XFER_SEP) + e.name, &r)) continue;
+      if (j.size() > 1) j += ',';
+      j += "{\"title\":\"" + json_escape(r.title) + "\",\"app_version\":\"" +
+           json_escape(r.app_version) + "\",\"locked_at\":\"" + json_escape(r.locked_at) +
+           "\",\"game_build\":\"" + json_escape(r.game_build) + "\"}";
+    }
+    j += "]";
+    respond(s, "200 OK", "application/json", j);
+    return false;
+  }
+  if ((strcmp(method, "GET") == 0 || strcmp(method, "POST") == 0 ||
+       strcmp(method, "DELETE") == 0) &&
+      url_path.rfind("/api/game-lock/", 0) == 0) {
+    std::string name;
+    if (!sanitize_game_name(url_decode(url_path.substr(15), false), &name)) {
+      respond(s, "400 Bad Request", "text/plain", "Invalid game name");
+      return false;
+    }
+    const auto game = find_game_dir(name);
+    if (game.empty()) {
+      respond(s, "404 Not Found", "text/plain", "Game not found");
+      return false;
+    }
+    const auto profile = settings_title_profile_dir(g_local_state_dir, game);
+    if (strcmp(method, "POST") == 0) {
+      char when[32] = "";
+      const std::time_t now = std::time(nullptr);
+      if (const std::tm* lt = std::localtime(&now)) std::strftime(when, sizeof(when), "%Y-%m-%d %H:%M", lt);
+      if (!settings_lock_title(game, profile, name, when)) {
+        respond(s, "500 Server Error", "text/plain", "Could not save the locked settings");
+        return false;
+      }
+    } else if (strcmp(method, "DELETE") == 0) {
+      if (!settings_unlock_title(profile)) {
+        respond(s, "500 Server Error", "text/plain", "Could not remove the locked settings");
+        return false;
+      }
+    }
+    settings_lock_record r;
+    const bool locked = settings_lock_info(profile, &r);
+    std::string j = std::string("{\"locked\":") + (locked ? "true" : "false");
+    if (locked) {
+      j += ",\"app_version\":\"" + json_escape(r.app_version) + "\",\"locked_at\":\"" +
+           json_escape(r.locked_at) + "\",\"game_build\":\"" + json_escape(r.game_build) +
+           "\",\"launch_args\":\"" + json_escape(r.launch_args) + "\"";
+    }
+    j += "}";
+    respond(s, "200 OK", "application/json", j);
     return false;
   }
   if ((strcmp(method, "GET") == 0 || strcmp(method, "PUT") == 0) &&

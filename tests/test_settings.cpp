@@ -391,6 +391,44 @@ int main() {
     longan::settings_clear_profile();
   }
 
+  // Locked working settings: the snapshot wins over later profile edits and
+  // over the game's argument file, and unlocking restores normal layering.
+  {
+    const std::string game = root + "/Skater XL Steam build 1";
+    const std::string prof = root + "/lockprof";
+    mkdir(game.c_str(), 0777);
+    mkdir(prof.c_str(), 0777);
+    longan::settings_set_app_version("9.8.7.6");
+    longan::settings_write_user_profile(prof, "launch_args=-a\nresolution_scale=70\n");
+    {
+      FILE* f = fopen((game + "/tiramisu_args.txt").c_str(), "wb");
+      fputs("# comment\n-force-d3d12 -screen-width 640\n", f);
+      fclose(f);
+    }
+    CHECK(longan::settings_lock_title(game, prof, "Skater XL", "2026-12-03 10:00"), "lock writes the snapshot");
+    longan::settings_lock_record r;
+    CHECK(longan::settings_lock_info(prof, &r) && r.app_version == "9.8.7.6" &&
+              r.title == "Skater XL" && r.locked_at == "2026-12-03 10:00" &&
+              r.game_build == "Skater XL Steam build 1",
+          "lock record names the app version, time and game build");
+    CHECK(read_file(prof + "/locked.ini").find("steamgriddb_api_key") == std::string::npos,
+          "snapshot leaves out global-only keys");
+    longan::settings_write_user_profile(prof, "launch_args=-b\nresolution_scale=50\n");
+    longan::settings_load_profile(game, prof);
+    const auto st = longan::settings_get();
+    CHECK(longan::settings_title_locked(), "a locked title loads as locked");
+    CHECK(st.launch_args == "-force-d3d12 -screen-width 640",
+          "locked args come from the snapshot (args file captured at lock time)");
+    CHECK(st.resolution_scale == 70, "later profile edits do not change a locked title");
+    longan::settings_clear_profile();
+    CHECK(!longan::settings_title_locked(), "clearing the profile clears the locked flag");
+    CHECK(longan::settings_unlock_title(prof) && !longan::settings_lock_info(prof, nullptr), "unlock removes the snapshot");
+    longan::settings_load_profile(game, prof);
+    CHECK(!longan::settings_title_locked() && longan::settings_get().resolution_scale == 50,
+          "unlocked title follows its profile again");
+    longan::settings_clear_profile();
+  }
+
 #ifdef _WIN32
   RemoveDirectoryA(root.c_str());
 #else

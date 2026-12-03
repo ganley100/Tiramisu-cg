@@ -111,6 +111,22 @@ std::string settings_read_user_json_profile(const std::string& dir);
 // Write a commented starter profile to <dir>/tiramisu.profile.ini, creating
 // <dir> if needed. An existing file is never touched. Returns 1 when written,
 // 0 when one was already there, -1 on I/O failure.
+// ---- locked working settings (per title) ----
+// A snapshot of a title's effective settings in <profile dir>\locked.ini.
+// While it exists, settings_load_profile uses only the snapshot.
+struct settings_lock_record {
+  std::string title, app_version, locked_at, game_build, launch_args;
+};
+std::string settings_title_profile_text(const std::string& game_dir,
+                                        const std::string& user_profile_dir);
+bool settings_lock_title(const std::string& game_dir, const std::string& profile_dir,
+                         const std::string& title, const std::string& locked_at);
+bool settings_unlock_title(const std::string& profile_dir);
+bool settings_lock_info(const std::string& profile_dir, settings_lock_record* out);
+std::string settings_read_locked(const std::string& profile_dir);
+bool settings_title_locked();  // the loaded title profile is a locked one
+void settings_set_app_version(const std::string& v);
+std::string settings_app_version();
 int settings_write_profile_stub(const std::string& dir,
                                 const std::string& title);
 // Which ids in a comma-separated required_services list this host does not
