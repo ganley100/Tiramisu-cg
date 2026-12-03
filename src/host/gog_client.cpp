@@ -16,10 +16,10 @@
 #include <winrt/Windows.Web.Http.Headers.h>
 
 #include <algorithm>
+#include <cstring>
 #include <atomic>
 #include <cctype>
 #include <cstdio>
-#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <map>
@@ -525,15 +525,41 @@ void on_unpack(void* ctx, unsigned long long done, unsigned long long total) {
 // DRM-free install from GOG's offline installer: download setup_*.exe and its
 // .bin parts, unpack them with innoextract (nothing is run), move the game
 // files (the installer's {app}) into the game folder.
-void install_offline(uint64_t id, std::string title, const std::string& games_dir,
+// true when a folder (or one under it, 4 deep) holds a runnable .exe
+bool folder_has_exe(const std::filesystem::path& p, int depth = 0) {
+  std::error_code ec;
+  if (depth > 4) return false;
+  for (const auto& e : std::filesystem::directory_iterator(p, ec)) {
+    const std::wstring n = e.path().filename().wstring();
+    if (!n.empty() && n[0] == L'.') continue;
+    if (e.is_directory(ec)) {
+      if (folder_has_exe(e.path(), depth + 1)) return true;
+    } else if (n.size() > 4 && _wcsicmp(n.c_str() + n.size() - 4, L".exe") == 0 &&
+               _wcsnicmp(n.c_str(), L"unins", 5) != 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Returns false when the offline installer could not give a playable game
+// and the caller should install GOG's build files instead (*why says why);
+// true when it finished (installed, or failed for a reason a fallback would
+// not fix: sign-in, ownership, cancel).
+bool install_offline(uint64_t id, std::string title, const std::string& games_dir,
                      const std::function<void()>& on_done,
-                     const std::function<void(const std::string&)>& fail) {
+                     const std::function<void(const std::string&)>& fail_hard,
+                     std::string* why) {
+  auto fail = [&](const std::string& m) { fail_hard(m); return true; };
   set_item(id, true, 0.01f, "GOG: finding the offline installer…");
   std::string tok, body, err;
   if (!access_token(&tok)) return fail("GOG sign-in expired: sign in again");
   if (!http_text(gog::downloads_url(id), tok, &body, &err)) return fail("GOG downloads: " + err);
   gog::offline_installer oi;
-  if (!gog::pick_offline_installer(body, &oi)) return fail("No Windows offline installer for this game on GOG");
+  if (!gog::pick_offline_installer(body, &oi)) {
+    *why = "GOG offers no Windows offline installer for it";
+    return false;
+  }
   if (title.empty()) title = "GOG Game";
 
   const std::string dir = install_folder(games_dir, title, id, "");
@@ -544,6 +570,14 @@ void install_offline(uint64_t id, std::string title, const std::string& games_di
   write_file(dir + "\\.tiramisu\\gog_install_pending", "1\n");
   write_file(dir + "\\.tiramisu\\gog_source.txt",
              "offline installer " + oi.id + " " + oi.version + "\n");
+  auto soft = [&](const std::string& m) {
+    std::error_code e2;
+    std::filesystem::remove_all(std::filesystem::path(w(dir)), e2);  // nothing playable in it
+    *why = m;
+    log_line(("gog[" + std::to_string(id) + "]: offline installer: " + m +
+              " - falling back to GOG's build files").c_str());
+    return false;
+  };
 
   uint64_t total = 0, done = 0;
   for (const auto& f : oi.files) total += f.size;
@@ -579,6 +613,14 @@ void install_offline(uint64_t id, std::string title, const std::string& games_di
     if (!got) return fail("Offline installer download failed (" + name + "): " + err);
   }
 
+  // 2014-2016 installers keep the game in RAR .bin parts (innoextract would
+  // need an external unrar, which a UWP app cannot start)
+  if (oi.files.size() > 1) {
+    char magic[4] = {};
+    std::ifstream bf(w(stage + "\\setup-1.bin"), std::ios::binary);
+    bf.read(magic, 4);
+    if (!memcmp(magic, "Rar!", 4)) return soft("this older installer keeps the game in RAR parts");
+  }
   set_item(id, true, 0.86f, "86% · unpacking the installer");
   std::error_code ec;
   std::filesystem::remove_all(std::filesystem::path(w(unpack)), ec);
@@ -588,13 +630,14 @@ void install_offline(uint64_t id, std::string title, const std::string& games_di
   const int rc = inno_extract((stage + "\\setup.exe").c_str(), unpack.c_str(), on_unpack, &uc,
                               ierr, sizeof(ierr), ilog, sizeof(ilog));
   if (ilog[0]) log_line(("gog[" + std::to_string(id) + "]: innoextract: " + ilog).c_str());
-  if (rc == 1) return fail(std::string("Could not unpack the GOG installer: ") + ierr);
+  if (rc == 1) return soft(std::string("could not unpack it (") + ierr + ")");
   if (rc == 2) log_line(("gog[" + std::to_string(id) + "]: unpacked with errors: " + ierr).c_str());
 
   // the installer's {app} is the game folder
   namespace fs = std::filesystem;
   const fs::path app = fs::path(w(unpack)) / L"app";
-  if (!fs::is_directory(app, ec)) return fail("The GOG installer had no game files ({app})");
+  if (!fs::is_directory(app, ec)) return soft("it held no game files ({app})");
+  if (!folder_has_exe(app)) return soft("it held no game .exe");
   set_item(id, true, 0.97f, "GOG: moving the game files…");
   for (const auto& e : fs::directory_iterator(app, ec)) {
     const fs::path to = fs::path(w(dir)) / e.path().filename();
@@ -605,7 +648,8 @@ void install_offline(uint64_t id, std::string title, const std::string& games_di
   fs::remove_all(fs::path(w(unpack)), ec);
   fs::remove_all(fs::path(w(stage)), ec);  // the installer itself is not kept
   log_line(("gog[" + std::to_string(id) + "]: offline installer " + oi.version + " unpacked").c_str());
-  finish_install(id, dir, id, false, "", title, on_done, fail);
+  finish_install(id, dir, id, false, "", title, on_done, fail_hard);
+  return true;
 }
 
 // An older-format (generation 1) GOG build: files are byte ranges of one
@@ -735,8 +779,11 @@ void install_worker(uint64_t id, std::function<void()> on_done, uint64_t addon,
     log_line(("gog[" + std::to_string(id) + "]: " + st).c_str());
     set_item(id, false, 0.0f, st);
   };
-  if (offline) return install_offline(id, title, games_dir, on_done, fail);
-  set_item(id, true, 0.01f, "GOG: reading the game's build…");
+  std::string offline_why;
+  if (offline && install_offline(id, title, games_dir, on_done, fail, &offline_why)) return;
+  if (g_cancel) return fail("");
+  set_item(id, true, 0.01f, offline_why.empty() ? std::string("GOG: reading the game's build…")
+           : "DRM-free installer: " + offline_why + " - installing GOG's build files instead (also DRM-free)");
 
   std::string tok;
   if (!access_token(&tok)) return fail("GOG sign-in expired: sign in again");
