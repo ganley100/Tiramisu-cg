@@ -61,6 +61,7 @@ extern "C" int TRT_STDCALL trt_SetEnvironmentVariableW(const u16* name, const u1
 #include "../trt/bridge_esram.h"
 
 #include <winrt/base.h>
+#include <winrt/Windows.ApplicationModel.Activation.h>
 #include <winrt/Windows.ApplicationModel.Core.h>
 #include <winrt/Windows.ApplicationModel.h>
 #include <winrt/Windows.Data.Json.h>
@@ -219,8 +220,17 @@ struct pending_launch_request {
   std::string name;
   std::string directory;  // Steam launches match the validated install path.
   std::string executable;
+  bool from_protocol = false;  // started by shelfue-play: (app exits after)
 };
 pending_launch_request g_pending_launch;
+// Protocol launch (shelfue-play:launch?game=<folder>&exe=<rel exe>): the
+// combined Shelf package starts a game through this app. Set from the
+// Activated event, consumed by the UI loop.
+std::mutex g_proto_mu;
+bool g_proto_pending = false;
+std::string g_proto_game, g_proto_exe;
+// a protocol-started game is running: when it ends the app exits, back to Shelf
+bool g_proto_exit_armed = false;
 // Message from an emulator-app launch (completes off the UI thread).
 std::mutex g_ext_msg_mu;
 std::string g_ext_msg;
@@ -3059,8 +3069,40 @@ struct tiramisu_host
   ULONGLONG m_next_full_rescan_ms = 0;  // periodic root rescan (30 s)
 
   IFrameworkView CreateView() { return *this; }
-  void Initialize(CoreApplicationView const&) {
+  void Initialize(CoreApplicationView const& view) {
     longan::log_line("host view: Initialize called");
+    view.Activated([](CoreApplicationView const&,
+                      winrt::Windows::ApplicationModel::Activation::IActivatedEventArgs const& args) {
+      on_view_activated(args);
+    });
+  }
+  static void on_view_activated(
+      winrt::Windows::ApplicationModel::Activation::IActivatedEventArgs const& args) {
+    using namespace winrt::Windows::ApplicationModel::Activation;
+    try {
+      if (args.Kind() != ActivationKind::Protocol) return;
+      const auto uri = args.as<ProtocolActivatedEventArgs>().Uri();
+      std::string game, exe;
+      for (const auto& e : uri.QueryParsed()) {
+        const std::string k = winrt::to_string(e.Name());
+        if (k == "game") game = winrt::to_string(e.Value());
+        else if (k == "exe") exe = winrt::to_string(e.Value());
+      }
+      const std::string scheme = winrt::to_string(uri.SchemeName());
+      const std::string path = winrt::to_string(uri.Path());
+      longan::log_line(("protocol: " + scheme + ":" + path + " game=" + game +
+                        (exe.empty() ? std::string() : " exe=" + exe)).c_str());
+      if (path != "launch" || game.empty()) {
+        longan::log_line("protocol: error: not a launch?game=... request (ignored)");
+        return;
+      }
+      std::lock_guard<std::mutex> lk(g_proto_mu);
+      g_proto_game = game;
+      g_proto_exe = exe;
+      g_proto_pending = true;
+    } catch (...) {
+      longan::log_line("protocol: error: unreadable activation (ignored)");
+    }
   }
   void Load(hstring const&) {}
   void Uninitialize() {
@@ -4014,6 +4056,55 @@ struct tiramisu_host
       m_mouse_device_available = false;
       longan::log_line("input: MouseDevice registration failed; CoreWindow pointer listener active");
     }
+  }
+
+  // shelfue-play:launch?game=...&exe=...: find the game (name or folder name)
+  // and queue it like pressing A on it; a game already running wins.
+  void protocol_launch(const std::string& game, const std::string& exe) {
+    if (g_guest_running.load() || g_ps3.active) {
+      longan::log_line(("protocol: " + game + " ignored - " + g_running_game_name +
+                        " is already running").c_str());
+      return;
+    }
+    auto folder_of = [](const std::string& d) {
+      const size_t sl = d.find_last_of("/\\");
+      return sl == std::string::npos ? d : d.substr(sl + 1);
+    };
+    auto find = [&]() -> const game_entry* {
+      for (const auto& g : g_games)
+        if (!_stricmp(g.name.c_str(), game.c_str())) return &g;
+      for (const auto& g : g_games)
+        if (g.image.empty() && !g.dir.empty() && !_stricmp(folder_of(g.dir).c_str(), game.c_str()))
+          return &g;
+      return nullptr;
+    };
+    const game_entry* ge = find();
+    if (!ge) {
+      rescan_games();
+      ge = find();
+    }
+    if (!ge) {
+      longan::log_line(("protocol: error: game not found: " + game).c_str());
+      longan::ui_toast(u82ws("Shelf asked for " + game + ", which is not in the game library"), 5.0f);
+      return;
+    }
+    std::string use_exe;
+    if (!exe.empty()) {
+      std::string want = exe;
+      for (char& c : want) if (c == '/') c = '\\';
+      for (const auto& e : ge->exes)
+        if (!_stricmp(e.c_str(), want.c_str())) use_exe = e;
+      if (use_exe.empty())
+        longan::log_line(("protocol: exe " + exe + " is not one of " + ge->name +
+                          "'s executables - using its saved one").c_str());
+    }
+    if (g_setup_active && g_setup_done) {
+      g_setup_active = false;
+      longan::ui_dismiss_first_run();
+    }
+    longan::log_line(("protocol: launching " + ge->name + " (" +
+                      (use_exe.empty() ? ge->exe : use_exe) + ")").c_str());
+    g_pending_launch = {ge->name, ge->image.empty() ? ge->dir : std::string(), use_exe, true};
   }
 
   void Run() {
@@ -5045,6 +5136,25 @@ struct tiramisu_host
             rescan_games_root_only();
           }
         }
+        {
+          std::string pgame, pexe;
+          bool have = false;
+          {
+            std::lock_guard<std::mutex> lk(g_proto_mu);
+            if (g_proto_pending) {
+              have = true;
+              pgame = g_proto_game;
+              pexe = g_proto_exe;
+              g_proto_pending = false;
+            }
+          }
+          if (have) protocol_launch(pgame, pexe);
+        }
+        if (g_proto_exit_armed && !g_guest_running.load() && g_pending_launch.name.empty()) {
+          g_proto_exit_armed = false;
+          longan::log_line("protocol: the game ended - closing, back to Shelf");
+          CoreApplication::Exit();
+        }
         std::string webname;
         if (longan::webxfer_poll_launch(&webname)) {
           g_pending_launch = {webname, {}, {}};
@@ -5209,6 +5319,7 @@ struct tiramisu_host
               }
               g_running_game_name = want;
               g_guest_running.store(true);
+              if (request.from_protocol) g_proto_exit_armed = true;
               const std::string exe = request.executable.empty() ? ge.exe : request.executable;
               const std::string gdir = ge.dir;
               const std::string img = ge.image;
