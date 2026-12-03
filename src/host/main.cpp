@@ -211,7 +211,6 @@ static void apply_title_registry(const std::string& spec) {
 std::thread g_guest_thread;
 extern "C" int trt_sync_suspend_guest_threads(void);
 extern "C" void trt_sync_log_thread_cpu(void* main_thread);
-namespace longan { std::string x86_native_probe(); }
 extern "C" u64 gap_trace_seq(void);
 std::string g_running_game_name;  // guest currently running ("" when idle) — heartbeat + logs
 ULONGLONG g_boot_ms = 0;          // GetTickCount64 at Run() start — heartbeat uptime
@@ -3694,7 +3693,7 @@ struct tiramisu_host
 
   void boot_all() {
     const std::string install = package_install_path();
-    longan::webxfer_set_x86_native_probe(&longan::x86_native_probe);
+    longan::webxfer_set_x86_native_probe(&::longan::x86_native_probe);
     try {
       const auto v = winrt::Windows::ApplicationModel::Package::Current().Id().Version();
       longan::settings_set_app_version(std::to_string(v.Major) + "." + std::to_string(v.Minor) + "." +
