@@ -5,6 +5,7 @@
 #include "gog_content.h"
 #include "host_log.h"
 #include "vendor/miniz.h"
+#include "../../third_party/innoextract-uwp/inno_api.h"
 
 #include <windows.h>
 
@@ -20,6 +21,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <thread>
@@ -38,6 +40,7 @@ struct job {
   std::function<void()> done;
   uint64_t addon = 0;
   std::string build_id;
+  bool offline = false;
 };
 std::deque<job> g_queue;
 uint64_t g_active = 0;
@@ -95,6 +98,58 @@ bool http_text(const std::string& url, const std::string& bearer, std::string* o
   if (!http_get(url, bearer, &b, err)) return false;
   out->assign(b.begin(), b.end());
   return true;
+}
+
+// Stream a (multi-GB) download straight to a file. on_bytes(n) after each
+// block; returning false cancels.
+bool http_download(const std::string& url, const std::string& path,
+                   const std::function<bool(uint64_t)>& on_bytes, std::string* err) {
+  HANDLE h = INVALID_HANDLE_VALUE;
+  bool ok = false;
+  try {
+    using namespace winrt::Windows::Web::Http;
+    using namespace winrt::Windows::Storage::Streams;
+    HttpClient http;
+    auto resp = http.GetAsync(winrt::Windows::Foundation::Uri(w(url)),
+                              HttpCompletionOption::ResponseHeadersRead).get();
+    if (!resp.IsSuccessStatusCode()) {
+      if (err) *err = "HTTP " + std::to_string((int)resp.StatusCode());
+      return false;
+    }
+    IInputStream in = resp.Content().ReadAsInputStreamAsync().get();
+    h = CreateFile2(w(path).c_str(), GENERIC_WRITE, 0, CREATE_ALWAYS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+      if (err) *err = "cannot write " + path;
+      return false;
+    }
+    Buffer buf(1u << 20);
+    ok = true;
+    for (;;) {
+      IBuffer got = in.ReadAsync(buf, buf.Capacity(), InputStreamOptions::Partial).get();
+      const uint32_t n = got.Length();
+      if (!n) break;
+      DWORD wrote = 0;
+      if (!WriteFile(h, got.data(), n, &wrote, nullptr) || wrote != n) {
+        if (err) *err = "disk full?";
+        ok = false;
+        break;
+      }
+      if (!on_bytes(n)) {
+        if (err) *err = "cancelled";
+        ok = false;
+        break;
+      }
+    }
+  } catch (winrt::hresult_error const& e) {
+    if (err) *err = u8(std::wstring(e.message().c_str()));
+    ok = false;
+  } catch (...) {
+    if (err) *err = "network error";
+    ok = false;
+  }
+  if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+  if (!ok) DeleteFileW(w(path).c_str());
+  return ok;
 }
 
 // zlib stream (content-system manifests and chunks) -> bytes
@@ -322,7 +377,7 @@ std::string add_dosbox_staging(const std::string& dir, std::string* err) {
 }
 
 void install_worker(uint64_t id, std::function<void()> on_done, uint64_t addon,
-                    std::string build_id);
+                    std::string build_id, bool offline);
 
 void start_next() {
   job j{0, nullptr};
@@ -334,7 +389,7 @@ void start_next() {
     g_active = j.id;
     g_cancel = false;
   }
-  std::thread(install_worker, j.id, std::move(j.done), j.addon, j.build_id).detach();
+  std::thread(install_worker, j.id, std::move(j.done), j.addon, j.build_id, j.offline).detach();
 }
 
 // Product ids the signed-in account owns (games and DLC).
@@ -343,8 +398,179 @@ bool owned_products(const std::string& tok, std::vector<uint64_t>* out, std::str
   return http_text(gog::owned_url(), tok, &body, err) && gog::parse_owned(body, out);
 }
 
+// ---- launch files from goggame-<id>.info, then the install is done ----
+void finish_install(uint64_t id, const std::string& dir, uint64_t launch_product, bool dos_dep,
+                    const std::string& variant, const std::string& title,
+                    const std::function<void()>& on_done,
+                    const std::function<void(const std::string&)>& fail) {
+  set_item(id, true, 0.97f, "GOG: setting up the launcher…");
+  std::string info;
+  {
+    std::ifstream f(dir + "\\goggame-" + std::to_string(launch_product) + ".info",
+                    std::ios::binary);
+    info.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+  }
+  gog::play_task task;
+  if (gog::parse_goggame_info(info, &task)) {
+    std::string exe = task.path, args = task.arguments;
+    const bool dos = dos_dep;
+    std::string lower = exe;
+    for (char& c : lower) c = (char)tolower((unsigned char)c);
+    if (dos || lower.find("dosbox.exe") != std::string::npos) {
+      set_item(id, true, 0.98f, "GOG: adding 64-bit DOSBox…");
+      std::string e;
+      const std::string dbx = add_dosbox_staging(dir, &e);
+      if (dbx.empty()) return fail("DOS game: could not add DOSBox: " + e);
+      exe = dbx;
+      // GOG's confs stay (same ..\ paths from DOSBOX64\); ours overrides the
+      // video / controller settings; -noconsole is a 0.74-only switch.
+      const size_t nc = args.find("-noconsole");
+      if (nc != std::string::npos) args.erase(nc, 10);
+      args += " -conf \"..\\cgl_dosbox64.conf\"";
+      write_file(dir + "\\tiramisu_input.txt", "controller\n");
+    }
+    write_file(dir + "\\tiramisu_exe.txt", exe + "\n");
+    write_file(dir + "\\tiramisu_args.txt", "# from GOG's play task\n" + args + "\n");
+  } else {
+    log_line(("gog[" + std::to_string(id) + "]: no play task; the Library picks the exe").c_str());
+  }
+  DeleteFileW(w(dir + "\\.tiramisu\\gog_install_pending").c_str());
+  if (variant.empty()) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (gog_item* it = find_locked(id)) {
+      it->installed = true;
+      it->install_dir = dir;
+    }
+  }
+  set_item(id, false, 1.0f, variant.empty() ? "Ready to Play" : title + " installed - it is its own game");
+  log_line(("gog[" + std::to_string(id) + "]: installed " + title + " -> " + dir).c_str());
+  if (on_done) {
+    try { on_done(); } catch (...) {}
+  }
+}
+
+// Folder for an install: the title; another game of that name -> "Title (2)".
+std::string install_folder(const std::string& games_dir, const std::string& title,
+                           uint64_t tile_product, const std::string& variant) {
+  const std::string want = sanitize_dir(title);
+  return games_dir + "\\" + unique_install_name(want, [&](const std::string& n) {
+    const std::string d = games_dir + "\\" + n;
+    if (GetFileAttributesW(w(d).c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    uint64_t other = 0;
+    std::ifstream f(d + "\\.tiramisu\\gog_product.txt");
+    std::string other_variant;
+    {
+      std::ifstream vf(d + "\\.tiramisu\\gog_variant.txt");
+      std::getline(vf, other_variant);
+      if (!other_variant.empty()) other_variant += "\n";
+    }
+    return !((f >> other) && other == tile_product && other_variant == variant);
+  });
+}
+
+// unpack progress -> the item's bar (0.86 .. 0.96)
+struct unpack_ctx {
+  uint64_t id;
+};
+void on_unpack(void* ctx, unsigned long long done, unsigned long long total) {
+  static uint64_t last_ms = 0;
+  const uint64_t now = GetTickCount64();
+  if (now - last_ms < 250 && done < total) return;
+  last_ms = now;
+  const float f = total ? (float)((double)done / (double)total) : 0.0f;
+  char b[96];
+  snprintf(b, sizeof(b), "%d%% · unpacking the installer", (int)((0.86f + 0.10f * f) * 100.0f));
+  set_item(static_cast<unpack_ctx*>(ctx)->id, true, 0.86f + 0.10f * f, b);
+}
+
+// DRM-free install from GOG's offline installer: download setup_*.exe and its
+// .bin parts, unpack them with innoextract (nothing is run), move the game
+// files (the installer's {app}) into the game folder.
+void install_offline(uint64_t id, std::string title, const std::string& games_dir,
+                     const std::function<void()>& on_done,
+                     const std::function<void(const std::string&)>& fail) {
+  set_item(id, true, 0.01f, "GOG: finding the offline installer…");
+  std::string tok, body, err;
+  if (!access_token(&tok)) return fail("GOG sign-in expired: sign in again");
+  if (!http_text(gog::downloads_url(id), tok, &body, &err)) return fail("GOG downloads: " + err);
+  gog::offline_installer oi;
+  if (!gog::pick_offline_installer(body, &oi)) return fail("No Windows offline installer for this game on GOG");
+  if (title.empty()) title = "GOG Game";
+
+  const std::string dir = install_folder(games_dir, title, id, "");
+  const std::string stage = dir + "\\.tiramisu\\installer";
+  const std::string unpack = dir + "\\.tiramisu\\unpack";
+  ensure_dirs(stage);
+  write_file(dir + "\\.tiramisu\\gog_product.txt", std::to_string(id) + "\n");
+  write_file(dir + "\\.tiramisu\\gog_install_pending", "1\n");
+  write_file(dir + "\\.tiramisu\\gog_source.txt",
+             "offline installer " + oi.id + " " + oi.version + "\n");
+
+  uint64_t total = 0, done = 0;
+  for (const auto& f : oi.files) total += f.size;
+  uint64_t last_ms = 0;
+  auto on_bytes = [&](uint64_t n) {
+    done += n;
+    const uint64_t now = GetTickCount64();
+    if (now - last_ms >= 500) {
+      last_ms = now;
+      const float pct = total ? 0.02f + 0.84f * (float)std::min(1.0, (double)done / (double)total) : 0.4f;
+      char b[160];
+      snprintf(b, sizeof(b), "%d%% · offline installer %.1f / %.1f GB", (int)(pct * 100.0f),
+               (double)done / 1073741824.0, (double)total / 1073741824.0);
+      set_item(id, true, pct, b);
+    }
+    return !g_cancel.load();
+  };
+  // setup.exe, setup-1.bin, setup-2.bin... (innoextract finds the parts by name)
+  for (size_t k = 0; k < oi.files.size(); ++k) {
+    if (g_cancel) return fail("");
+    std::string link_body;
+    if (!http_text(oi.files[k].downlink, tok, &link_body, &err))
+      return fail("GOG refused the installer download (do you own this game?) " + err);
+    const std::string url = gog::parse_downlink(link_body);
+    if (url.empty()) return fail("GOG gave no download link for the installer");
+    const std::string name = k == 0 ? "setup.exe" : "setup-" + std::to_string(k) + ".bin";
+    bool got = false;
+    for (int attempt = 0; attempt < 3 && !got && !g_cancel; ++attempt) {
+      const uint64_t before = done;
+      got = http_download(url, stage + "\\" + name, on_bytes, &err);
+      if (!got) done = before;
+    }
+    if (!got) return fail("Offline installer download failed (" + name + "): " + err);
+  }
+
+  set_item(id, true, 0.86f, "86% · unpacking the installer");
+  std::error_code ec;
+  std::filesystem::remove_all(std::filesystem::path(w(unpack)), ec);
+  ensure_dirs(unpack);
+  unpack_ctx uc{id};
+  char ierr[512] = {}, ilog[4096] = {};
+  const int rc = inno_extract((stage + "\\setup.exe").c_str(), unpack.c_str(), on_unpack, &uc,
+                              ierr, sizeof(ierr), ilog, sizeof(ilog));
+  if (ilog[0]) log_line(("gog[" + std::to_string(id) + "]: innoextract: " + ilog).c_str());
+  if (rc == 1) return fail(std::string("Could not unpack the GOG installer: ") + ierr);
+  if (rc == 2) log_line(("gog[" + std::to_string(id) + "]: unpacked with errors: " + ierr).c_str());
+
+  // the installer's {app} is the game folder
+  namespace fs = std::filesystem;
+  const fs::path app = fs::path(w(unpack)) / L"app";
+  if (!fs::is_directory(app, ec)) return fail("The GOG installer had no game files ({app})");
+  set_item(id, true, 0.97f, "GOG: moving the game files…");
+  for (const auto& e : fs::directory_iterator(app, ec)) {
+    const fs::path to = fs::path(w(dir)) / e.path().filename();
+    fs::remove_all(to, ec);
+    fs::rename(e.path(), to, ec);
+    if (ec) return fail("Could not move " + u8(e.path().filename().wstring()) + ": " + ec.message());
+  }
+  fs::remove_all(fs::path(w(unpack)), ec);
+  fs::remove_all(fs::path(w(stage)), ec);  // the installer itself is not kept
+  log_line(("gog[" + std::to_string(id) + "]: offline installer " + oi.version + " unpacked").c_str());
+  finish_install(id, dir, id, false, "", title, on_done, fail);
+}
+
 void install_worker(uint64_t id, std::function<void()> on_done, uint64_t addon,
-                    std::string build_id) {
+                    std::string build_id, bool offline) {
   try { winrt::init_apartment(winrt::apartment_type::multi_threaded); } catch (...) {}
   struct scope {
     ~scope() {
@@ -366,6 +592,7 @@ void install_worker(uint64_t id, std::function<void()> on_done, uint64_t addon,
     log_line(("gog[" + std::to_string(id) + "]: " + st).c_str());
     set_item(id, false, 0.0f, st);
   };
+  if (offline) return install_offline(id, title, games_dir, on_done, fail);
   set_item(id, true, 0.01f, "GOG: reading the game's build…");
 
   std::string tok;
@@ -526,53 +753,10 @@ void install_worker(uint64_t id, std::function<void()> on_done, uint64_t addon,
     }
   }
 
-  // ---- launch files from goggame-<id>.info ----
-  set_item(id, true, 0.97f, "GOG: setting up the launcher…");
-  std::string info;
-  {
-    std::ifstream f(dir + "\\goggame-" + std::to_string(launch_product) + ".info",
-                    std::ios::binary);
-    info.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-  }
-  gog::play_task task;
-  if (gog::parse_goggame_info(info, &task)) {
-    std::string exe = task.path, args = task.arguments;
-    bool dos = false;
-    for (const auto& dep : bm.dependencies)
-      if (dep.rfind("DOSBox", 0) == 0) dos = true;
-    std::string lower = exe;
-    for (char& c : lower) c = (char)tolower((unsigned char)c);
-    if (dos || lower.find("dosbox.exe") != std::string::npos) {
-      set_item(id, true, 0.98f, "GOG: adding 64-bit DOSBox…");
-      std::string e;
-      const std::string dbx = add_dosbox_staging(dir, &e);
-      if (dbx.empty()) return fail("DOS game: could not add DOSBox: " + e);
-      exe = dbx;
-      // GOG's confs stay (same ..\ paths from DOSBOX64\); ours overrides the
-      // video / controller settings; -noconsole is a 0.74-only switch.
-      const size_t nc = args.find("-noconsole");
-      if (nc != std::string::npos) args.erase(nc, 10);
-      args += " -conf \"..\\cgl_dosbox64.conf\"";
-      write_file(dir + "\\tiramisu_input.txt", "controller\n");
-    }
-    write_file(dir + "\\tiramisu_exe.txt", exe + "\n");
-    write_file(dir + "\\tiramisu_args.txt", "# from GOG's play task\n" + args + "\n");
-  } else {
-    log_line(("gog[" + std::to_string(id) + "]: no play task; the Library picks the exe").c_str());
-  }
-  DeleteFileW(w(dir + "\\.tiramisu\\gog_install_pending").c_str());
-  if (variant.empty()) {
-    std::lock_guard<std::mutex> lk(g_mu);
-    if (gog_item* it = find_locked(id)) {
-      it->installed = true;
-      it->install_dir = dir;
-    }
-  }
-  set_item(id, false, 1.0f, variant.empty() ? "Ready to Play" : title + " installed - it is its own game");
-  log_line(("gog[" + std::to_string(id) + "]: installed " + title + " -> " + dir).c_str());
-  if (on_done) {
-    try { on_done(); } catch (...) {}
-  }
+  bool dos_dep = false;
+  for (const auto& dep : bm.dependencies)
+    if (dep.rfind("DOSBox", 0) == 0) dos_dep = true;
+  finish_install(id, dir, launch_product, dos_dep, variant, title, on_done, fail);
 }
 
 }  // namespace
@@ -673,7 +857,7 @@ std::vector<gog_item> gog_client_items() {
 }
 
 bool gog_client_download(uint64_t id, std::function<void()> on_done, uint64_t addon,
-                         const std::string& build_id) {
+                         const std::string& build_id, bool offline) {
   if (build_id.size() > 32 || build_id.find_first_not_of("0123456789") != std::string::npos)
     return false;
   {
@@ -687,7 +871,7 @@ bool gog_client_download(uint64_t id, std::function<void()> on_done, uint64_t ad
     if (g_queue.size() >= 32) return false;
     it->queued = true;
     it->status = "Queued";
-    g_queue.push_back({id, std::move(on_done), addon, build_id});
+    g_queue.push_back({id, std::move(on_done), addon, build_id, offline});
   }
   start_next();
   return true;

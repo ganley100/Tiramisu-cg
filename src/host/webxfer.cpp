@@ -2397,9 +2397,13 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
     // /api/gog/download/<id>/addon/<addon id> or /api/gog/download/<id>/build/<build id>
     uint64_t addon = 0;
     std::string build_id;
+    bool offline = false;
     if (!cancel) {
       const size_t slash = id_s.find('/');
-      if (slash != std::string::npos) {
+      if (slash != std::string::npos && id_s.substr(slash + 1) == "offline") {
+        offline = true;  // /api/gog/download/<id>/offline: the DRM-free offline installer
+        id_s.resize(slash);
+      } else if (slash != std::string::npos) {
         const std::string rest = id_s.substr(slash + 1);
         id_s.resize(slash);
         const size_t s2 = rest.find('/');
@@ -2429,12 +2433,13 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
                                      std::lock_guard<std::mutex> lock(g_mu);
                                      g.rescan_requested = true;
                                      g.rescan_game.clear();
-                                   }, addon, build_id);
+                                   }, addon, build_id, offline);
     respond(s, accepted ? "202 Accepted" : "409 Conflict", "text/plain",
             accepted ? (cancel ? "Cancellation requested"
                                : (addon || !build_id.empty()
                                       ? "GOG install requested - it becomes its own game"
-                                      : "GOG install requested"))
+                                      : offline ? "DRM-free install requested: downloading GOG's offline installer"
+                                                : "GOG install requested"))
                      : (cancel ? "No cancellable GOG download"
                                : "Could not queue the GOG install (signed in? this game already downloading?)"));
     return false;

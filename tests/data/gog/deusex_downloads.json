@@ -1,0 +1,24 @@
+{
+ "id": 1207658995,
+ "title": "Deus Ex\u2122 GOTY Edition",
+ "downloads": {
+  "installers": [
+   {
+    "id": "installer_windows_en",
+    "name": "Deus Ex\u2122 GOTY Edition",
+    "os": "windows",
+    "language": "en",
+    "language_full": "English",
+    "version": "1.112fm(Revision 1.6.3.0)",
+    "total_size": 550502400,
+    "files": [
+     {
+      "id": "en1installer0",
+      "size": 550502400,
+      "downlink": "https://api.gog.com/products/1207658995/downlink/installer/en1installer0"
+     }
+    ]
+   }
+  ]
+ }
+}

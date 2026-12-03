@@ -26,6 +26,8 @@
 #include "mini_json.h"
 
 #include <cstdint>
+#include <algorithm>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -394,6 +396,67 @@ inline std::string chunk_url(const cdn_link& link, const std::string& compressed
       u.replace(at, key.size(), val);
   }
   return u;
+}
+
+// ---- offline installers (GOG's DRM-free setup_*.exe + setup_*-N.bin) ----
+// api.gog.com/products/<id>?expand=downloads -> downloads.installers[], each
+// {id, os, language, version, total_size, files:[{id, size, downlink}]};
+// a file's downlink (signed in) answers {"downlink": <CDN url>, ...}.
+inline std::string downloads_url(uint64_t product_id) {
+  return "https://api.gog.com/products/" + std::to_string(product_id) + "?expand=downloads";
+}
+struct installer_file {
+  std::string id, downlink;
+  uint64_t size = 0;
+};
+struct offline_installer {
+  std::string id, language, version;
+  uint64_t total_size = 0;
+  std::vector<installer_file> files;  // [0] the setup .exe, then its .bin parts in order
+};
+// The Windows installer in English (else the first Windows one).
+inline bool pick_offline_installer(const std::string& text, offline_installer* out) {
+  json::value v;
+  if (!json::parse(text, &v) || !v.is_object()) return false;
+  const json::value& ins = v["downloads"]["installers"];
+  const json::value* best = nullptr;
+  for (size_t i = 0; i < ins.size(); ++i) {
+    const json::value& x = ins[i];
+    if (x["os"].as_string() != "windows" || x["files"].size() == 0) continue;
+    if (!best || (x["language"].as_string() == "en" && (*best)["language"].as_string() != "en"))
+      best = &x;
+  }
+  if (!best) return false;
+  out->id = (*best)["id"].as_string();
+  out->language = (*best)["language"].as_string();
+  out->version = (*best)["version"].as_string();
+  out->total_size = (*best)["total_size"].as_u64();
+  const json::value& fs = (*best)["files"];
+  for (size_t i = 0; i < fs.size(); ++i) {
+    installer_file f;
+    f.id = fs[i]["id"].as_string();
+    f.size = fs[i]["size"].as_u64();
+    f.downlink = fs[i]["downlink"].as_string();
+    if (f.downlink.rfind("https://", 0) != 0) return false;
+    out->files.push_back(f);
+  }
+  // GOG lists them as <lang>1installer0 (the .exe), <lang>1installer1... (the .bins)
+  std::stable_sort(out->files.begin(), out->files.end(),
+                   [](const installer_file& a, const installer_file& b) {
+                     auto num = [](const std::string& s) {
+                       size_t i = s.size();
+                       while (i && s[i - 1] >= '0' && s[i - 1] <= '9') --i;
+                       return atoi(s.c_str() + i);
+                     };
+                     return num(a.id) < num(b.id);
+                   });
+  return !out->files.empty();
+}
+inline std::string parse_downlink(const std::string& text) {
+  json::value v;
+  if (!json::parse(text, &v) || !v.is_object()) return "";
+  const std::string u = v["downlink"].as_string();
+  return u.rfind("https://", 0) == 0 ? u : "";
 }
 
 // ---- launch info: goggame-<id>.info ----

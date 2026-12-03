@@ -75,8 +75,11 @@ std::vector<gog_item> gog_client_items();
 // launched from the add-on's play task ("Deus Ex Revision").
 // `build_id`: that GOG version instead of the newest, as its own game
 // ("Title (GOG version 1.6.0.0)"). Both 0 / "" = the normal install.
+// `offline`: the DRM-free offline installer (setup_*.exe + .bin parts),
+// downloaded and unpacked on the console, in place of the Galaxy files.
 bool gog_client_download(uint64_t id, std::function<void()> on_done = nullptr,
-                         uint64_t addon = 0, const std::string& build_id = "");
+                         uint64_t addon = 0, const std::string& build_id = "",
+                         bool offline = false);
 // Read a game's add-ons (with ownership) and versions from GOG; async,
 // results land in gog_item::addons / versions.
 bool gog_client_fetch_extras(uint64_t id);

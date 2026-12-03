@@ -37,6 +37,10 @@ echo "Mono for UWP: $MONO_LIB"
 
 # Generate the Mono door sources from the tracked interface maps before
 # compiling UWP. This also covers builds that skip the Linux test gate.
+INNO_LIB="$("$here/third_party/innoextract-uwp/build.sh")" \
+  || { echo "ERROR: innoextract for UWP build failed" >&2; exit 4; }
+echo "innoextract for UWP: $INNO_LIB"
+
 bash "$here/third_party/mono-bridges/build-real-bridges.sh" --generate-only
 
 # --- 2. compile + link the host (UWP profile) --------------------------------
@@ -138,7 +142,7 @@ UWP_OBJ_DIR="$out/obj" "$CB/scripts/build.sh" --uwp \
   --link-arg d3d11.lib --link-arg d3d12.lib --link-arg dxgi.lib --link-arg xinput.lib \
   --link-arg d3dcompiler.lib --link-arg xaudio2_8.lib --link-arg ws2_32.lib \
   --link-arg mfplat.lib --link-arg mfreadwrite.lib --link-arg mfuuid.lib \
-  --link-arg bcrypt.lib --link-arg "$MONO_LIB" \
+  --link-arg bcrypt.lib --link-arg "$MONO_LIB" --link-arg "$INNO_LIB" \
   --link-arg /STACK:0x800000 \
   --link-arg "/DEF:$PWD/third_party/mono-bridges/host-bridges.def" \
   -- /MT /O2 /EHsc /DNDEBUG /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN \

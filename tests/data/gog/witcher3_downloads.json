@@ -1,0 +1,139 @@
+{
+ "id": 1207664643,
+ "title": "The Witcher 3: Wild Hunt \u2014 Remastered",
+ "downloads": {
+  "installers": [
+   {
+    "id": "installer_windows_en",
+    "name": "The Witcher 3: Wild Hunt \u2014 Remastered",
+    "os": "windows",
+    "language": "en",
+    "language_full": "English",
+    "version": "5.02",
+    "total_size": 95363792896,
+    "files": [
+     {
+      "id": "en1installer0",
+      "size": 2097152,
+      "downlink": "https://api.gog.com/products/1207664643/downlink/installer/en1installer0"
+     },
+     {
+      "id": "en1installer1",
+      "size": 4291821568,
+      "downlink": "https://api.gog.com/products/1207664643/downlink/installer/en1installer1"
+     },
+     {
+      "id": "en1installer10",
+      "size": 4293918720,
+      "downlink": "https://api.gog.com/products/1207664643/downlink/installer/en1installer10"
+     },
+     {
+      "id": "en1installer11",
+      "size": 4293918720,
+      "downlink": "https://api.gog.com/products/1207664643/downlink/installer/en1installer11"
+     },
+     {
+      "id": "en1installer12",
+      "size": 4293918720,
+      "downlink": "https://api.gog.com/products/1207664643/downlink/installer/en1installer12"
+     },
+     {
+      "id": "en1installer13",
+      "size": 4293918720,
+      "downlink": "https://api.gog.com/products/1207664643/downlink/installer/en1installer13"
+     },
+     {
+      "id": "en1installer14",
+      "size": 4293918720,
+      "downlink": "https://api.gog.com/products/1207664643/downlink/installer/en1installer14"
+     },
+     {
+      "id": "en1installer15",
+      "size": 4293918720,
+      "downlink": "https://api.gog.com/products/1207664643/downlink/installer/en1installer15"
+     },
+     {
+      "id": "en1installer16",
+      "size": 4293918720,
+      "downlink": "https://api.gog.com/products/1207664643/downlink/installer/en1installer16"
+     },
+     {
+      "id": "en1installer17",
+      "size": 4293918720,
+      "downlink": "https://api.gog.com/products/1207664643/downlink/installer/en1installer17"
+     },
+     {
+      "id": "en1installer18",
+      "size": 4293918720,
+      "downlink": "https://api.gog.com/products/1207664643/downlink/installer/en1installer18"
+     },
+     {
+      "id": "en1installer19",
+      "size": 4293918720,
+      "downlink": "https://api.gog.com/products/1207664643/downlink/installer/en1installer19"
+     },
+     {
+      "id": "en1installer2",
+      "size": 4293918720,
+      "downlink": "https://api.gog.com/products/1207664643/downlink/installer/en1installer2"
+     },
+     {
+      "id": "en1installer20",
+      "size": 4293918720,
+      "downlink": "https://api.gog.com/products/1207664643/downlink/installer/en1installer20"
+     },
+     {
+      "id": "en1installer21",
+      "size": 4293918720,
+      "downlink": "https://api.gog.com/products/1207664643/downlink/installer/en1installer21"
+     },
+     {
+      "id": "en1installer22",
+      "size": 4293918720,
+      "downlink": "https://api.gog.com/products/1207664643/downlink/installer/en1installer22"
+     },
+     {
+      "id": "en1installer23",
+      "size": 897581056,
+      "downlink": "https://api.gog.com/products/1207664643/downlink/installer/en1installer23"
+     },
+     {
+      "id": "en1installer3",
+      "size": 4293918720,
+      "downlink": "https://api.gog.com/products/1207664643/downlink/installer/en1installer3"
+     },
+     {
+      "id": "en1installer4",
+      "size": 4293918720,
+      "downlink": "https://api.gog.com/products/1207664643/downlink/installer/en1installer4"
+     },
+     {
+      "id": "en1installer5",
+      "size": 4293918720,
+      "downlink": "https://api.gog.com/products/1207664643/downlink/installer/en1installer5"
+     },
+     {
+      "id": "en1installer6",
+      "size": 4293918720,
+      "downlink": "https://api.gog.com/products/1207664643/downlink/installer/en1installer6"
+     },
+     {
+      "id": "en1installer7",
+      "size": 4293918720,
+      "downlink": "https://api.gog.com/products/1207664643/downlink/installer/en1installer7"
+     },
+     {
+      "id": "en1installer8",
+      "size": 4293918720,
+      "downlink": "https://api.gog.com/products/1207664643/downlink/installer/en1installer8"
+     },
+     {
+      "id": "en1installer9",
+      "size": 4293918720,
+      "downlink": "https://api.gog.com/products/1207664643/downlink/installer/en1installer9"
+     }
+    ]
+   }
+  ]
+ }
+}

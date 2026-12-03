@@ -153,6 +153,26 @@ int main(int argc, char** argv) {
           "ownership: owned product ids");
   }
 
+  // ---- offline installers (DRM-free setup_*.exe + .bin parts) ----
+  {
+    gog::offline_installer oi;
+    CHECK(gog::pick_offline_installer(slurp(dir + "/deusex_downloads.json"), &oi) &&
+              oi.language == "en" && oi.version == "1.112fm(Revision 1.6.3.0)" &&
+              oi.files.size() == 1 && oi.files[0].id == "en1installer0" &&
+              oi.files[0].downlink == "https://api.gog.com/products/1207658995/downlink/installer/en1installer0",
+          "offline installer: Deus Ex's single setup .exe");
+    gog::offline_installer w3;
+    bool ordered = gog::pick_offline_installer(slurp(dir + "/witcher3_downloads.json"), &w3) &&
+                   w3.language == "en" && w3.files.size() == 24;
+    for (size_t k = 0; ordered && k < w3.files.size(); ++k)
+      ordered = w3.files[k].id == "en1installer" + std::to_string(k);
+    CHECK(ordered, "offline installer: English picked, 24 parts put in order (.exe, -1.bin ... -23.bin)");
+    CHECK(gog::parse_downlink(R"({"downlink":"https://gog-cdn-fastly.gog.com/x/setup.exe?t=1","checksum":"https://a"})") ==
+              "https://gog-cdn-fastly.gog.com/x/setup.exe?t=1" &&
+              gog::parse_downlink(R"({"downlink":"file:///c/x"})").empty(),
+          "offline installer: the signed download link");
+  }
+
   printf("%s (%d failures)\n", g_fail ? "FAIL" : "PASS", g_fail);
   return g_fail ? 1 : 0;
 }
