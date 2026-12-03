@@ -96,6 +96,29 @@ int main() {
         CHECK((ctx.regs.edx & (1u << 23)) != 0, "MMX feature bit");
     }
 
+    printf("== BCD adjust (DAA, AAS, AAM, AAD) ==\n");
+    {
+        const uint8_t daa[] = {0x27};
+        put(&ctx, 0x10000, daa, sizeof(daa));
+        ctx.regs.eip = 0x10000; ctx.regs.eax = 0xAE; ctx.regs.eflags = 2;
+        CHECK(x86_step(&ctx) == 0 && (ctx.regs.eax & 0xFF) == 0x14 && (ctx.regs.eflags & X86_CF),
+              "DAA: 0x79+0x35 -> 0x14, carry");
+        const uint8_t aas[] = {0x3F};
+        put(&ctx, 0x10000, aas, sizeof(aas));
+        ctx.regs.eip = 0x10000; ctx.regs.eax = 0x01FF; ctx.regs.eflags = 2 | X86_AF;
+        CHECK(x86_step(&ctx) == 0 && (ctx.regs.eax & 0xFFFF) == 0x0009 && (ctx.regs.eflags & X86_CF),
+              "AAS: borrow adjusts AL to 9 and AH down by one");
+        const uint8_t aam[] = {0xD4, 0x0A};
+        put(&ctx, 0x10000, aam, sizeof(aam));
+        ctx.regs.eip = 0x10000; ctx.regs.eax = 73;
+        CHECK(x86_step(&ctx) == 0 && (ctx.regs.eax & 0xFFFF) == 0x0703 && ctx.regs.eip == 0x10002,
+              "AAM 10: 73 -> AH=7 AL=3");
+        const uint8_t aad[] = {0xD5, 0x0A};
+        put(&ctx, 0x10000, aad, sizeof(aad));
+        ctx.regs.eip = 0x10000; ctx.regs.eax = 0x0703;
+        CHECK(x86_step(&ctx) == 0 && (ctx.regs.eax & 0xFFFF) == 73, "AAD 10: AH=7 AL=3 -> 73");
+    }
+
     printf("== XCHG [mem], reg (0x87 with a memory operand) ==\n");
     {
         x86_mem_write32(&ctx, 0x10400, 0x11223344u);

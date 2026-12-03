@@ -846,6 +846,13 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   tests/test_webxfer.cpp src/host/webxfer.cpp src/host/settings.cpp \
   "$out/wx_miniz.o" "$out/wx_miniz_tdef.o" "$out/wx_miniz_tinfl.o" "$out/wx_miniz_zip.o" \
   -lpthread -o "$out/test_webxfer"
+# the dashboard's script must parse: one syntax error disables every button
+if command -v node >/dev/null 2>&1; then
+  printf '#include <cstdio>\n#include "%s/src/host/web_upload_page.h"\nint main(){fputs(k_upload_page,stdout);}\n' "$PWD" > "$out/dump_page.cpp"
+  clang++ -std=c++20 "$out/dump_page.cpp" -o "$out/dump_page"
+  "$out/dump_page" | python3 -c 'import re,sys; print("\n".join(re.findall(r"<script>(.*?)</script>", sys.stdin.read(), re.S)))' > "$out/dashboard.js"
+  node --check "$out/dashboard.js" && echo "  PASS dashboard script parses"
+fi
 "$out/test_webxfer"
 
 # --- 34. Host settings: persist, clamp, bridge hooks ---

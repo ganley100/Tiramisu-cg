@@ -820,6 +820,36 @@ void x86_halt(x86_context* ctx, uint32_t address) {
     }
 }
 
+static thread_local uint32_t g_eip_ring[64];
+static thread_local uint32_t g_eip_ring_at = 0;
+
+static void x86_dump_eip_ring(x86_context* ctx) {
+    if (!ctx->log) return;
+    // the last 24 non-sequential jumps into the stop address
+    char line[512];
+    int n = snprintf(line, sizeof(line), "x86: path to the stop (oldest first):");
+    uint32_t prev = 0;
+    int shown = 0;
+    for (uint32_t i = 0; i < 64 && n < (int)sizeof(line) - 12; ++i) {
+        const uint32_t e = g_eip_ring[(g_eip_ring_at + i) & 63u];
+        if (!e) continue;
+        const bool jump = prev && (e < prev || e > prev + 16);
+        if (jump || i == 63 || shown == 0) {
+            n += snprintf(line + n, sizeof(line) - n, " %s%08X", jump ? "->" : "", e);
+            ++shown;
+        }
+        prev = e;
+    }
+    ctx->log(line);
+    const uint32_t at = g_eip_ring[(g_eip_ring_at - 1) & 63u];
+    char bytes[160];
+    int b = snprintf(bytes, sizeof(bytes), "x86: bytes at %08X:", at > 8 ? at - 8 : 0);
+    for (uint32_t a = (at > 8 ? at - 8 : 0); a < at + 8 && b < (int)sizeof(bytes) - 4; ++a)
+        b += snprintf(bytes + b, sizeof(bytes) - b, " %02X",
+                      x86_page_mapped(ctx, a >> X86_PAGE_SHIFT) ? ctx->mem.base[a] : 0u);
+    ctx->log(bytes);
+}
+
 int x86_step(x86_context* ctx) {
     if (!ctx->running) return -1;
     static const bool trace_insn = getenv("TRT_X86_TRACE_I") != nullptr;
@@ -863,6 +893,9 @@ int x86_step(x86_context* ctx) {
     }
 
     uint32_t eip_start = ctx->regs.eip;
+    // last instruction addresses, dumped when the engine stops on an
+    // instruction it cannot run (how did execution get there?)
+    g_eip_ring[g_eip_ring_at++ & 63u] = eip_start;
     uint8_t op = x86_mem_read8(ctx, ctx->regs.eip++);
 
     // Prefixes
@@ -3721,7 +3754,72 @@ int x86_step(x86_context* ctx) {
         return 0;
     }
 
+    // ---- BCD adjust: DAA 27, DAS 2F, AAA 37, AAS 3F, AAM D4 ib, AAD D5 ib ----
+    if (op == 0x27 || op == 0x2F) {
+        uint8_t al = (uint8_t)ctx->regs.eax;
+        const uint8_t old_al = al;
+        const bool old_cf = (ctx->regs.eflags & X86_CF) != 0;
+        bool cf = false, af = false;
+        const bool sub = (op == 0x2F);
+        if ((al & 0x0F) > 9 || (ctx->regs.eflags & X86_AF)) {
+            cf = old_cf || (sub ? (al < 6) : (al > 0xF9));
+            al = (uint8_t)(sub ? al - 6 : al + 6);
+            af = true;
+        }
+        if (old_al > 0x99 || old_cf) {
+            al = (uint8_t)(sub ? al - 0x60 : al + 0x60);
+            cf = true;
+        }
+        ctx->regs.eax = (ctx->regs.eax & 0xFFFFFF00u) | al;
+        uint32_t f = ctx->regs.eflags & ~(X86_CF | X86_AF | X86_ZF | X86_SF | X86_PF);
+        if (cf) f |= X86_CF;
+        if (af) f |= X86_AF;
+        if (al == 0) f |= X86_ZF;
+        if (al & 0x80) f |= X86_SF;
+        if (!__builtin_parity(al)) f |= X86_PF;
+        ctx->regs.eflags = f;
+        return 0;
+    }
+    if (op == 0x37 || op == 0x3F) {
+        uint16_t ax = (uint16_t)ctx->regs.eax;
+        uint32_t f = ctx->regs.eflags & ~(X86_CF | X86_AF);
+        if ((ax & 0x0F) > 9 || (ctx->regs.eflags & X86_AF)) {
+            if (op == 0x37) { ax = (uint16_t)(ax + 0x106); }
+            else { ax = (uint16_t)(((uint16_t)(ax - 6) & 0x00FF) | ((uint16_t)((ax >> 8) - 1) << 8)); }
+            f |= X86_CF | X86_AF;
+        }
+        ax &= 0xFF0F;
+        ctx->regs.eax = (ctx->regs.eax & 0xFFFF0000u) | ax;
+        ctx->regs.eflags = f;
+        return 0;
+    }
+    if (op == 0xD4 || op == 0xD5) {
+        const uint8_t base = x86_mem_read8(ctx, ctx->regs.eip++);
+        uint8_t al = (uint8_t)ctx->regs.eax, ah = (uint8_t)(ctx->regs.eax >> 8);
+        if (op == 0xD4) {
+            if (base == 0) {
+                if (x86_raise_seh(ctx, 0xC0000094u, 0, eip_start, 0, nullptr) == 0) return 0;
+                ctx->running = 0;
+                ctx->execution = X86_EXEC_BAD_INSTRUCTION;
+                return -1;
+            }
+            ah = (uint8_t)(al / base);
+            al = (uint8_t)(al % base);
+        } else {
+            al = (uint8_t)(al + ah * base);
+            ah = 0;
+        }
+        ctx->regs.eax = (ctx->regs.eax & 0xFFFF0000u) | ((uint32_t)ah << 8) | al;
+        uint32_t f = ctx->regs.eflags & ~(X86_ZF | X86_SF | X86_PF);
+        if (al == 0) f |= X86_ZF;
+        if (al & 0x80) f |= X86_SF;
+        if (!__builtin_parity(al)) f |= X86_PF;
+        ctx->regs.eflags = f;
+        return 0;
+    }
+
     // ---- Unknown instruction ----
+    x86_dump_eip_ring(ctx);
     char buf[256];
     snprintf(buf, sizeof(buf), "x86: UNHANDLED opcode 0x%02X at EIP=0x%08X (insn #%llu)",
              op, eip_start, (unsigned long long)ctx->insn_count);
