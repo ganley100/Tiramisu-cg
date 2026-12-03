@@ -44,6 +44,8 @@ struct webxfer_storage_volume {
 
 void webxfer_set_external_storage(const std::vector<webxfer_storage_volume>& volumes,
                                   const std::string& broker_status);
+// The dashboard's "Test 32-bit speed mode" button runs this (Windows build).
+void webxfer_set_x86_native_probe(std::string (*fn)());
 bool webxfer_poll_usb_install(std::string* out_item_id, std::string* out_name);
 void webxfer_set_usb_install_status(bool active, const std::string& phase,
                                     uint64_t done_bytes, uint64_t total_bytes,

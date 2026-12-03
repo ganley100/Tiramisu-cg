@@ -216,6 +216,7 @@ void reset_web_controls() {
 }
 
 std::string g_local_state_dir;
+std::string (*g_x86_native_probe)() = nullptr;
 std::string g_games_dir;
 // Optional primary games root / staging chosen by main.cpp (games_storage.h).
 // Empty = LocalState\games and LocalState\incoming.
@@ -3349,6 +3350,13 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
   // Lock working settings: /api/game-lock/<game> GET (state), POST (lock the
   // game's current effective settings), DELETE (unlock). /api/verified lists
   // every locked game with the app version it was verified on.
+  // On-demand test: can the console run 32-bit code natively (fast path
+  // for 32-bit games)? Set by main.cpp on Windows.
+  if (strcmp(method, "POST") == 0 && url_path == "/api/probe-x86-native") {
+    const std::string r = g_x86_native_probe ? g_x86_native_probe() : "not available on this build";
+    respond(s, "200 OK", "text/plain; charset=utf-8", r);
+    return false;
+  }
   if (strcmp(method, "GET") == 0 && url_path == "/api/verified") {
     const std::string root = g_local_state_dir + std::string(1, XFER_SEP) + "profiles";
     std::vector<dir_ent> ents;
@@ -4245,6 +4253,8 @@ bool webxfer_import_portal_zip(const std::string& local_state,
 bool webxfer_sanitize_game_name(const std::string& raw, std::string* out) {
   return sanitize_game_name(raw, out);
 }
+
+void webxfer_set_x86_native_probe(std::string (*fn)()) { g_x86_native_probe = fn; }
 
 void webxfer_set_external_storage(const std::vector<webxfer_storage_volume>& volumes,
                                   const std::string& broker_status) {
