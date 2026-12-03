@@ -1,0 +1,67 @@
+
+{
+    "product" : {
+        "rootGameID" : "1207658924",
+        "timestamp"  : 45240862,
+        "gameIDs"    : [
+            {
+                "standalone" : true,
+                "name"       : {
+                    "en" : "The Witcher Enhanced Edition Director's Cut"
+                },
+                "gameID"     : "1207658924",
+                "dependencies" : [
+                ]
+            }
+        ],
+        "support_commands" : [
+            {
+                "languages" : [
+                    "Neutral"
+                ],
+                "argument"  : "",
+                "gameID"    : "1207658924",
+                "systems"   : [
+                    "Windows"
+                ],
+                "executable" : "/galaxy_the_witcher_enhanced_edition_2.1.0.15.exe"
+            }
+        ],
+        "depots"           : [
+            {
+                "languages" : [
+                    "Neutral"
+                ],
+                "manifest"  : "4cfb51db-c2da-4095-aa1f-98f36f85bf9e.json",
+                "gameIDs"   : [
+                    "1207658924"
+                ],
+                "size"      : "1283232",
+                "systems"   : [
+                    "Windows"
+                ]
+            },
+            {
+                "languages" : [
+                    "English"
+                ],
+                "manifest"  : "59559b04-fe78-4c3a-9cd7-ad33a08f3c0e.json",
+                "gameIDs"   : [
+                    "1207658924"
+                ],
+                "size"      : "14990293297",
+                "systems"   : [
+                    "Windows"
+                ]
+            },
+            {
+                "redist" : "MSVC2005",
+                "executable" : "__redist/MSVC2005/vcredist_x86.exe",
+                "argument"   : "/Q"
+            }
+        ],
+        "installDirectory" : "The Witcher Enhanced Edition",
+        "projectName"      : "The Witcher Enhanced Edition Director's Cut"
+    },
+    "version" : 1
+}

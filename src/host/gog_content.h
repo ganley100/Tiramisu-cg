@@ -27,6 +27,7 @@
 
 #include <cstdint>
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -123,9 +124,19 @@ inline bool parse_library_page(const std::string& text, std::vector<product>* ou
 }
 
 // ---- builds / manifests ----
-inline std::string builds_url(uint64_t product_id) {
-  return "https://content-system.gog.com/products/" + std::to_string(product_id) +
-         "/os/windows/builds?generation=2";
+inline std::string builds_url(uint64_t product_id, int generation = 2,
+                              const std::string& beta_password = "") {
+  std::string u = "https://content-system.gog.com/products/" + std::to_string(product_id) +
+                  "/os/windows/builds?generation=" + std::to_string(generation);
+  if (!beta_password.empty()) {  // private beta branches show with their password
+    static const char* hex = "0123456789ABCDEF";
+    u += "&password=";
+    for (unsigned char c : beta_password) {
+      if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') u += (char)c;
+      else { u += '%'; u += hex[c >> 4]; u += hex[c & 15]; }
+    }
+  }
+  return u;
 }
 inline std::string secure_link_url(uint64_t product_id) {
   return "https://content-system.gog.com/products/" + std::to_string(product_id) +
@@ -170,6 +181,8 @@ inline bool pick_build(const std::string& text, build_ref* out, bool* only_gen1 
 // Every public generation-2 build, newest first (GOG's "versions" of a game).
 struct build_entry {
   std::string link, build_id, version, date;  // date: "YYYY-MM-DD"
+  std::string branch;   // "" = the normal release; else a GOG beta branch
+  int generation = 2;   // 1 = the older format (main.bin), still downloadable
 };
 inline std::vector<build_entry> parse_builds(const std::string& text) {
   std::vector<build_entry> out;
@@ -178,9 +191,13 @@ inline std::vector<build_entry> parse_builds(const std::string& text) {
   const json::value& items = v["items"];
   for (size_t i = 0; i < items.size(); ++i) {
     const json::value& b = items[i];
-    if (b["generation"].as_u64() != 2 || b["link"].as_string().empty()) continue;
-    if (b.has("public") && !b["public"].as_bool()) continue;
+    const uint64_t gen = b["generation"].as_u64();
+    if ((gen != 1 && gen != 2) || b["link"].as_string().rfind("https://", 0) != 0) continue;
     build_entry e;
+    e.generation = (int)gen;
+    e.branch = b["branch"].is_null() ? "" : b["branch"].as_string();
+    // a non-public build of the normal release is GOG's own; betas are listed by branch
+    if (e.branch.empty() && b.has("public") && !b["public"].as_bool()) continue;
     e.link = b["link"].as_string();
     e.build_id = b["build_id"].as_string();
     e.version = b["version_name"].as_string();
@@ -396,6 +413,132 @@ inline std::string chunk_url(const cdn_link& link, const std::string& compressed
       u.replace(at, key.size(), val);
   }
   return u;
+}
+
+// ---- generation 1 ("v1") builds: older GOG builds, still offered ----
+// repository.json (plain JSON, beside it each depot's <uuid>.json) lists depots
+// by language and product; a depot lists files as byte ranges of one big
+// uncompressed <product>/main.bin, fetched with HTTP Range requests through a
+// secure link: products/<id>/secure_link?_version=2&type=depot&path=/windows/<timestamp>/
+struct v1_depot {
+  std::string manifest;  // "<uuid>.json"
+  std::vector<std::string> languages;
+  std::vector<uint64_t> products;
+  uint64_t size = 0;
+};
+struct v1_repository {
+  uint64_t root_product = 0;
+  std::string timestamp, install_dir, title;
+  std::vector<v1_depot> depots;
+  std::vector<std::pair<uint64_t, std::string>> products;  // {id, English name}
+};
+inline bool parse_v1_repository(const std::string& text, v1_repository* out) {
+  json::value v;
+  if (!json::parse(text, &v) || !v.is_object()) return false;
+  const json::value& p = v["product"];
+  out->root_product = p["rootGameID"].as_u64();
+  out->timestamp = p["timestamp"].as_string();
+  out->install_dir = p["installDirectory"].as_string();
+  const json::value& ids = p["gameIDs"];
+  for (size_t i = 0; i < ids.size(); ++i) {
+    const uint64_t id = ids[i]["gameID"].as_u64();
+    const std::string name = ids[i]["name"]["en"].as_string();
+    if (id) out->products.push_back({id, name});
+    if (id == out->root_product) out->title = name;
+  }
+  const json::value& ds = p["depots"];
+  for (size_t i = 0; i < ds.size(); ++i) {
+    v1_depot d;
+    d.manifest = ds[i]["manifest"].as_string();
+    if (d.manifest.empty()) continue;  // a redistributable entry
+    if (d.manifest.find('/') != std::string::npos || d.manifest.find("..") != std::string::npos) return false;
+    d.size = ds[i]["size"].as_u64();
+    for (size_t k = 0; k < ds[i]["languages"].size(); ++k) d.languages.push_back(ds[i]["languages"][k].as_string());
+    for (size_t k = 0; k < ds[i]["gameIDs"].size(); ++k) d.products.push_back(ds[i]["gameIDs"][k].as_u64());
+    out->depots.push_back(d);
+  }
+  return out->root_product != 0 && !out->timestamp.empty() && !out->depots.empty();
+}
+// Base game (+ an add-on) depots, language-neutral or English (else the first language).
+inline std::vector<v1_depot> select_v1_depots(const v1_repository& r, uint64_t addon = 0) {
+  auto wanted = [&](const v1_depot& d) {
+    for (uint64_t p : d.products)
+      if (p == r.root_product || (addon && p == addon)) return true;
+    return false;
+  };
+  bool any_en = false;
+  for (const auto& d : r.depots)
+    for (const auto& l : d.languages)
+      if (wanted(d) && l == "English") any_en = true;
+  std::string fallback;
+  std::vector<v1_depot> out;
+  for (const auto& d : r.depots) {
+    if (!wanted(d)) continue;
+    bool ok = d.languages.empty();
+    for (const auto& l : d.languages) {
+      if (l == "Neutral" || (any_en && l == "English")) ok = true;
+      if (!any_en && l != "Neutral") {
+        if (fallback.empty()) fallback = l;
+        if (l == fallback) ok = true;
+      }
+    }
+    if (ok) out.push_back(d);
+  }
+  return out;
+}
+// A depot manifest's URL: beside repository.json.
+inline std::string v1_depot_url(const std::string& repository_link, const std::string& manifest) {
+  const size_t slash = repository_link.find_last_of('/');
+  return slash == std::string::npos ? "" : repository_link.substr(0, slash + 1) + manifest;
+}
+struct v1_file {
+  std::string path;  // relative, '\\' separated
+  uint64_t offset = 0, size = 0;
+  uint64_t product = 0;  // whose main.bin
+  bool directory = false;
+};
+inline bool parse_v1_depot(const std::string& text, std::vector<v1_file>* out) {
+  json::value v;
+  if (!json::parse(text, &v) || !v.is_object()) return false;
+  const json::value& fs = v["depot"]["files"];
+  for (size_t i = 0; i < fs.size(); ++i) {
+    const json::value& f = fs[i];
+    if (f["support"].as_bool()) continue;  // GOG's own installer helpers
+    v1_file o;
+    if (!safe_rel_path(f["path"].as_string(), &o.path) || o.path.empty()) return false;
+    o.directory = f["directory"].as_bool();
+    if (!o.directory) {
+      o.offset = f["offset"].as_u64();
+      o.size = f["size"].as_u64();
+      const std::string url = f["url"].as_string();  // "<product>/main.bin"
+      o.product = strtoull(url.c_str(), nullptr, 10);
+      if (!o.product || url.find("/main.bin") == std::string::npos) return false;
+    }
+    out->push_back(o);
+  }
+  return true;
+}
+inline std::string v1_secure_link_url(uint64_t product_id, const std::string& timestamp) {
+  return "https://content-system.gog.com/products/" + std::to_string(product_id) +
+         "/secure_link?_version=2&type=depot&path=/windows/" + timestamp + "/";
+}
+// The main.bin URL from a v1 secure link answer: the first endpoint, its
+// {path} + "/main.bin" (as GOG Galaxy and heroic-gogdl build it).
+inline std::string v1_main_bin_url(const std::string& text) {
+  json::value v;
+  if (!json::parse(text, &v) || !v.is_object()) return "";
+  const json::value& urls = v["urls"];
+  if (urls.size() == 0) return "";
+  const json::value& u = urls[(size_t)0];
+  std::string out = u["url_format"].as_string();
+  for (const auto& kv : u["parameters"].obj) {
+    std::string val = kv.second.as_string();
+    if (kv.first == "path") val += "/main.bin";
+    const std::string key = "{" + kv.first + "}";
+    for (size_t at; (at = out.find(key)) != std::string::npos;) out.replace(at, key.size(), val);
+  }
+  if (out.empty()) out = u["url"].as_string() + "/main.bin";
+  return out.rfind("https://", 0) == 0 ? out : "";
 }
 
 // ---- offline installers (GOG's DRM-free setup_*.exe + setup_*-N.bin) ----

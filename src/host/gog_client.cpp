@@ -22,6 +22,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <map>
 #include <fstream>
 #include <mutex>
 #include <thread>
@@ -103,17 +104,26 @@ bool http_text(const std::string& url, const std::string& bearer, std::string* o
 // Stream a (multi-GB) download straight to a file. on_bytes(n) after each
 // block; returning false cancels.
 bool http_download(const std::string& url, const std::string& path,
-                   const std::function<bool(uint64_t)>& on_bytes, std::string* err) {
+                   const std::function<bool(uint64_t)>& on_bytes, std::string* err,
+                   uint64_t range_offset = 0, uint64_t range_size = 0) {
   HANDLE h = INVALID_HANDLE_VALUE;
   bool ok = false;
   try {
     using namespace winrt::Windows::Web::Http;
     using namespace winrt::Windows::Storage::Streams;
     HttpClient http;
-    auto resp = http.GetAsync(winrt::Windows::Foundation::Uri(w(url)),
-                              HttpCompletionOption::ResponseHeadersRead).get();
+    HttpRequestMessage req(HttpMethod::Get(), winrt::Windows::Foundation::Uri(w(url)));
+    if (range_size)  // a byte range of a bigger file (GOG's v1 main.bin)
+      req.Headers().TryAppendWithoutValidation(
+          L"Range", w("bytes=" + std::to_string(range_offset) + "-" +
+                      std::to_string(range_offset + range_size - 1)));
+    auto resp = http.SendRequestAsync(req, HttpCompletionOption::ResponseHeadersRead).get();
     if (!resp.IsSuccessStatusCode()) {
       if (err) *err = "HTTP " + std::to_string((int)resp.StatusCode());
+      return false;
+    }
+    if (range_size && resp.StatusCode() != HttpStatusCode::PartialContent) {
+      if (err) *err = "the server ignored the byte range";
       return false;
     }
     IInputStream in = resp.Content().ReadAsInputStreamAsync().get();
@@ -124,10 +134,17 @@ bool http_download(const std::string& url, const std::string& path,
     }
     Buffer buf(1u << 20);
     ok = true;
+    uint64_t total = 0;
     for (;;) {
       IBuffer got = in.ReadAsync(buf, buf.Capacity(), InputStreamOptions::Partial).get();
       const uint32_t n = got.Length();
       if (!n) break;
+      total += n;
+      if (range_size && total > range_size) {
+        if (err) *err = "more data than the byte range";
+        ok = false;
+        break;
+      }
       DWORD wrote = 0;
       if (!WriteFile(h, got.data(), n, &wrote, nullptr) || wrote != n) {
         if (err) *err = "disk full?";
@@ -150,6 +167,14 @@ bool http_download(const std::string& url, const std::string& path,
   if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
   if (!ok) DeleteFileW(w(path).c_str());
   return ok;
+}
+
+// Beta passwords the user typed, per game (memory only)
+std::map<uint64_t, std::string> g_beta_pw;
+std::string beta_password(uint64_t id) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  auto it = g_beta_pw.find(id);
+  return it == g_beta_pw.end() ? std::string() : it->second;
 }
 
 // zlib stream (content-system manifests and chunks) -> bytes
@@ -392,6 +417,20 @@ void start_next() {
   std::thread(install_worker, j.id, std::move(j.done), j.addon, j.build_id, j.offline).detach();
 }
 
+// Every build GOG offers: the newer format (release + betas), then the older one.
+bool all_builds(uint64_t id, const std::string& tok, std::vector<gog::build_entry>* out,
+                std::string* err) {
+  const std::string pw = beta_password(id);
+  std::string body;
+  if (!http_text(gog::builds_url(id, 2, pw), tok, &body, err)) return false;
+  *out = gog::parse_builds(body);
+  std::string body1, e1;
+  if (http_text(gog::builds_url(id, 1, pw), tok, &body1, &e1))
+    for (auto& b : gog::parse_builds(body1))
+      if (b.generation == 1) out->push_back(b);
+  return true;
+}
+
 // Product ids the signed-in account owns (games and DLC).
 bool owned_products(const std::string& tok, std::vector<uint64_t>* out, std::string* err) {
   std::string body;
@@ -569,6 +608,110 @@ void install_offline(uint64_t id, std::string title, const std::string& games_di
   finish_install(id, dir, id, false, "", title, on_done, fail);
 }
 
+// An older-format (generation 1) GOG build: files are byte ranges of one
+// uncompressed main.bin per product, fetched with HTTP Range requests.
+void install_v1(uint64_t id, const gog::build_entry& b, uint64_t addon, bool own_game,
+                std::string title, const std::string& games_dir, const std::string& tok,
+                const std::function<void()>& on_done,
+                const std::function<void(const std::string&)>& fail) {
+  std::string err, text;
+  set_item(id, true, 0.01f, "GOG: reading the older-format build…");
+  std::vector<uint8_t> raw;
+  if (!http_get(b.link, "", &raw, &err)) return fail("GOG build unreadable " + err);
+  if (raw.size() > 2 && raw[0] == 0x78) {  // some are zlib-packed
+    if (!inflate_zlib(raw, &text)) return fail("GOG build unreadable (zlib)");
+  } else {
+    text.assign(raw.begin(), raw.end());
+  }
+  gog::v1_repository repo;
+  if (!gog::parse_v1_repository(text, &repo)) return fail("GOG build (older format) unreadable");
+  if (title.empty()) title = repo.title;
+  uint64_t launch_product = repo.root_product;
+  if (addon) {
+    std::string addon_name;
+    for (const auto& p : repo.products)
+      if (p.first == addon) addon_name = p.second;
+    if (addon_name.empty()) return fail("That add-on is not part of this GOG build");
+    std::vector<uint64_t> owned;
+    if (!owned_products(tok, &owned, &err)) return fail("Could not check which GOG add-ons you own " + err);
+    if (std::find(owned.begin(), owned.end(), addon) == owned.end())
+      return fail(addon_name + " is not in your GOG account");
+    title = addon_name;
+    launch_product = addon;
+  }
+  if (own_game)
+    title += (b.branch.empty() ? " (GOG version " : " (GOG beta " + b.branch + " ") +
+             (b.version.empty() ? b.build_id : b.version) + ")";
+  const auto depots = gog::select_v1_depots(repo, addon);
+  if (depots.empty()) return fail("No English or language-neutral files in this build");
+
+  set_item(id, true, 0.02f, "GOG: listing files…");
+  std::vector<gog::v1_file> files;
+  uint64_t total = 0;
+  for (const auto& d : depots) {
+    std::string body;
+    if (!http_text(gog::v1_depot_url(b.link, d.manifest), "", &body, &err) ||
+        !gog::parse_v1_depot(body, &files))
+      return fail("GOG depot list unreadable " + err);
+  }
+  for (const auto& f : files) total += f.size;
+  std::map<uint64_t, std::string> main_bin;  // product -> main.bin URL
+  for (const auto& f : files) {
+    if (f.directory || main_bin.count(f.product)) continue;
+    std::string body;
+    if (!http_text(gog::v1_secure_link_url(f.product, repo.timestamp), tok, &body, &err))
+      return fail("GOG download link refused (do you own this game?) " + err);
+    const std::string u = gog::v1_main_bin_url(body);
+    if (u.empty()) return fail("GOG gave no download link for this build");
+    main_bin[f.product] = u;
+  }
+  if (g_cancel) return fail("");
+
+  const uint64_t tile_product = addon ? addon : id;
+  const std::string variant = addon || own_game
+      ? std::to_string(id) + " " + std::to_string(addon) + " " + b.build_id + "\n" : std::string();
+  const std::string dir = install_folder(games_dir, title, tile_product, variant);
+  ensure_dirs(dir + "\\.tiramisu");
+  write_file(dir + "\\.tiramisu\\gog_product.txt", std::to_string(tile_product) + "\n");
+  if (!variant.empty()) write_file(dir + "\\.tiramisu\\gog_variant.txt", variant);
+  write_file(dir + "\\.tiramisu\\gog_install_pending", "1\n");
+  write_file(dir + "\\.tiramisu\\gog_source.txt", "GOG build " + b.build_id + " (older format)\n");
+
+  uint64_t done = 0, last_ms = 0;
+  std::string current;
+  auto on_bytes = [&](uint64_t n) {
+    done += n;
+    const uint64_t now = GetTickCount64();
+    if (now - last_ms >= 500) {
+      last_ms = now;
+      const float pct = total ? 0.03f + 0.93f * (float)std::min(1.0, (double)done / (double)total) : 0.5f;
+      char pb[200];
+      snprintf(pb, sizeof(pb), "%d%% · %s", (int)(pct * 100.0f), current.c_str());
+      set_item(id, true, pct, pb);
+    }
+    return !g_cancel.load();
+  };
+  for (const auto& f : files) {
+    if (g_cancel) return fail("");
+    const std::string path = dir + "\\" + f.path;
+    if (f.directory) { ensure_dirs(path); continue; }
+    ensure_dirs(path.substr(0, path.find_last_of('\\')));
+    if (!f.size) {
+      if (!write_file(path, "")) return fail("cannot write " + f.path);
+      continue;
+    }
+    current = f.path;
+    bool got = false;
+    for (int attempt = 0; attempt < 3 && !got && !g_cancel; ++attempt) {
+      const uint64_t before = done;
+      got = http_download(main_bin[f.product], path, on_bytes, &err, f.offset, f.size);
+      if (!got) done = before;
+    }
+    if (!got) return fail("GOG download failed (" + f.path + "): " + err);
+  }
+  finish_install(id, dir, launch_product, false, variant, title, on_done, fail);
+}
+
 void install_worker(uint64_t id, std::function<void()> on_done, uint64_t addon,
                     std::string build_id, bool offline) {
   try { winrt::init_apartment(winrt::apartment_type::multi_threaded); } catch (...) {}
@@ -598,26 +741,30 @@ void install_worker(uint64_t id, std::function<void()> on_done, uint64_t addon,
   std::string tok;
   if (!access_token(&tok)) return fail("GOG sign-in expired: sign in again");
 
-  std::string body;
+  std::vector<gog::build_entry> builds;
+  if (!all_builds(id, tok, &builds, &err)) return fail("GOG builds: " + err);
   gog::build_ref build;
-  bool only_gen1 = false;
-  if (!http_text(gog::builds_url(id), tok, &body, &err)) return fail("GOG builds: " + err);
-  if (!build_id.empty()) {
-    bool found = false;
-    for (const auto& b : gog::parse_builds(body)) {
-      if (b.build_id != build_id) continue;
-      build.link = b.link;
-      build.build_id = b.build_id;
-      build.version = b.version;
-      build.generation = 2;
-      found = true;
-      break;
+  // that build; or the normal install: the newest release build, the newer
+  // format first (GOG lists newest first in each format)
+  const gog::build_entry* chosen = nullptr;
+  for (int gen : {2, 1}) {
+    for (const auto& b : builds) {
+      if (!build_id.empty() ? b.build_id == build_id
+                            : (b.branch.empty() && b.generation == gen)) {
+        chosen = &b;
+        break;
+      }
     }
-    if (!found) return fail("That GOG version is no longer offered");
-  } else if (!gog::pick_build(body, &build, &only_gen1)) {
-    return fail(only_gen1 ? "This GOG game only has an older build format (not supported yet)"
-                          : "No Windows build of this game on GOG");
+    if (chosen) break;
   }
+  if (!chosen) return fail(!build_id.empty() ? "That GOG version is no longer offered"
+                                             : "No Windows build of this game on GOG");
+  if (chosen->generation == 1)
+    return install_v1(id, *chosen, addon, !build_id.empty(), title, games_dir, tok, on_done, fail);
+  build.link = chosen->link;
+  build.build_id = chosen->build_id;
+  build.version = chosen->version;
+  build.generation = 2;
   std::vector<uint8_t> raw;
   std::string text;
   gog::build_manifest bm;
@@ -640,7 +787,9 @@ void install_worker(uint64_t id, std::function<void()> on_done, uint64_t addon,
     title = addon_name;
     launch_product = addon;
   }
-  if (!build_id.empty()) title += " (GOG version " + (build.version.empty() ? build_id : build.version) + ")";
+  if (!build_id.empty())
+    title += (chosen->branch.empty() ? " (GOG version " : " (GOG beta " + chosen->branch + " ") +
+             (build.version.empty() ? build_id : build.version) + ")";
   const auto depots = gog::select_depots(bm, addon);
   if (depots.empty()) return fail("No English or language-neutral files in this build");
 
@@ -903,20 +1052,37 @@ bool gog_client_fetch_extras(uint64_t id) {
       }
     };
     if (!access_token(&tok)) return finish("GOG sign-in expired: sign in again");
-    if (!http_text(gog::builds_url(id), tok, &body, &err)) return finish("GOG builds: " + err);
-    const auto builds = gog::parse_builds(body);
-    for (const auto& b : builds) versions.push_back({b.build_id, b.version, b.date});
+    std::vector<gog::build_entry> builds;
+    if (!all_builds(id, tok, &builds, &err)) return finish("GOG builds: " + err);
+    for (const auto& b : builds) versions.push_back({b.build_id, b.version, b.date, b.branch, b.generation});
     if (builds.empty()) return finish("No Windows build of this game on GOG");
+    // add-ons: from the newest build's product list (either format)
+    std::vector<std::pair<uint64_t, std::string>> products;
+    uint64_t base = id;
+    const gog::build_entry* newest = &builds[0];
+    for (const auto& b : builds)
+      if (b.branch.empty()) { newest = &b; break; }
     std::vector<uint8_t> raw;
     std::string text;
-    gog::build_manifest bm;
-    if (!http_get(builds[0].link, "", &raw, &err) || !inflate_zlib(raw, &text) ||
-        !gog::parse_build_manifest(text, &bm))
-      return finish("GOG build manifest unreadable " + err);
+    if (!http_get(newest->link, "", &raw, &err)) return finish("GOG build unreadable " + err);
+    if (newest->generation == 2) {
+      gog::build_manifest bm;
+      if (!inflate_zlib(raw, &text) || !gog::parse_build_manifest(text, &bm))
+        return finish("GOG build manifest unreadable");
+      products = bm.products;
+      base = bm.base_product;
+    } else {
+      if (raw.size() > 2 && raw[0] == 0x78) inflate_zlib(raw, &text);
+      else text.assign(raw.begin(), raw.end());
+      gog::v1_repository r;
+      if (!gog::parse_v1_repository(text, &r)) return finish("GOG build (older format) unreadable");
+      products = r.products;
+      base = r.root_product;
+    }
     std::vector<uint64_t> owned;
     const bool have_owned = owned_products(tok, &owned, &err);
-    for (const auto& p : bm.products) {
-      if (p.first == bm.base_product) continue;
+    for (const auto& p : products) {
+      if (p.first == base) continue;
       gog_addon a;
       a.id = p.first;
       a.name = p.second;
@@ -928,6 +1094,12 @@ bool gog_client_fetch_extras(uint64_t id) {
     finish(have_owned ? "" : "Could not check which add-ons you own");
   }).detach();
   return true;
+}
+
+void gog_client_set_beta_password(uint64_t id, const std::string& password) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  if (password.empty()) g_beta_pw.erase(id);
+  else g_beta_pw[id] = password;
 }
 
 bool gog_client_cancel(uint64_t id) {

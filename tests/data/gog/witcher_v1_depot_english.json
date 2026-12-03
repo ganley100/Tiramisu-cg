@@ -1,0 +1,321 @@
+{
+ "version": 1,
+ "depot": {
+  "name": "The Witcher Enhanced Edition Director's Cut",
+  "files": [
+   {
+    "directory": true,
+    "path": "/Data/Sounds"
+   },
+   {
+    "directory": true,
+    "path": "/Data/Textures"
+   },
+   {
+    "directory": true,
+    "path": "/Data/FX"
+   },
+   {
+    "offset": 1283232,
+    "hash": "0d3180d672e08b4c5312dcdafdf6ef36",
+    "url": "1207658924/main.bin",
+    "path": "/release.txt",
+    "size": 3
+   },
+   {
+    "offset": 15214718,
+    "hash": "129706621f0d60543e43df011ec3b117",
+    "url": "1207658924/main.bin",
+    "path": "/installed",
+    "size": 11
+   },
+   {
+    "offset": 13352013069,
+    "hash": "16312902431bdcda949fbb16f053f152",
+    "url": "1207658924/main.bin",
+    "path": "/Data/Scripts/mini_description.lua",
+    "size": 67
+   },
+   {
+    "offset": 393820963,
+    "hash": "02173efea5bcd94eaae05b494dd8aee8",
+    "url": "1207658924/main.bin",
+    "path": "/System/Scripts/mg_dices_trash.luc",
+    "size": 86
+   },
+   {
+    "offset": 399325767,
+    "hash": "643c8b59e8c6096163babf94dccc74eb",
+    "url": "1207658924/main.bin",
+    "path": "/System/Scripts/mg_poker_trash.luc",
+    "size": 86
+   },
+   {
+    "offset": 399393323,
+    "hash": "d5466cb37b97d988e2dfbf97d2182943",
+    "url": "1207658924/main.bin",
+    "path": "/System/Scripts/djinni_startup_local.luc",
+    "size": 92
+   },
+   {
+    "offset": 12077234670,
+    "hash": "145f3343db605ef375edd4f958d1e40f",
+    "url": "1207658924/main.bin",
+    "path": "/Data/Djinni/Icons/readme.txt",
+    "size": 95
+   },
+   {
+    "offset": 13354153465,
+    "hash": "19fcd0b8c9252d127ffdf7f09421f688",
+    "url": "1207658924/main.bin",
+    "path": "/Data/Scripts/Definitions/Abilities/m0_armors.lua",
+    "size": 119
+   },
+   {
+    "offset": 393820825,
+    "hash": "db7279fd3b84efeab19ad3ea7b74eda5",
+    "url": "1207658924/main.bin",
+    "path": "/System/Scripts/gui_debug_list_user.luc",
+    "size": 138
+   },
+   {
+    "offset": 13352750495,
+    "hash": "b99e912fe470d29ca543331ac7591308",
+    "url": "1207658924/main.bin",
+    "path": "/Data/Scripts/dependencies.lua",
+    "size": 191
+   },
+   {
+    "offset": 13354296274,
+    "hash": "b2441c1c715f7958b7ccd8d21c599d25",
+    "url": "1207658924/main.bin",
+    "path": "/Data/Scripts/D'jinni/jumptowp.ncs",
+    "size": 220
+   },
+   {
+    "offset": 13354298108,
+    "hash": "88ab1d770601b0e8484799d0af76b9ae",
+    "url": "1207658924/main.bin",
+    "path": "/Data/Scripts/D'jinni/dbg_spawn.ncs",
+    "size": 224
+   },
+   {
+    "offset": 12077519904,
+    "hash": "353ac359c07a1a36f66e436a36709b0c",
+    "url": "1207658924/main.bin",
+    "path": "/Data/Djinni/Icons/Various/gantttime.png",
+    "size": 228
+   },
+   {
+    "offset": 13354296989,
+    "hash": "afbc4aaa9a3a304bf7ae8efcb3625f7f",
+    "url": "1207658924/main.bin",
+    "path": "/Data/Scripts/D'jinni/jumptowp.nss",
+    "size": 251
+   },
+   {
+    "offset": 68896428,
+    "hash": "b3cb21553d55680fb2033365d8e4e95e",
+    "url": "1207658924/main.bin",
+    "path": "/System/witcher.ini",
+    "size": 267
+   },
+   {
+    "offset": 13354140762,
+    "hash": "ac1a1cc90b2c10f351b5c95e805adb77",
+    "url": "1207658924/main.bin",
+    "path": "/Data/Scripts/Definitions/Abilities/m0_armors.luc",
+    "size": 271
+   },
+   {
+    "offset": 12077582249,
+    "hash": "6188fa81d2398da77532f7107ce363d0",
+    "url": "1207658924/main.bin",
+    "path": "/Data/Djinni/Icons/Various/plusminus.png",
+    "size": 272
+   },
+   {
+    "offset": 14010932246,
+    "hash": "921d402103c2849d588250635fff409f",
+    "url": "1207658924/main.bin",
+    "path": "/Data/Templates/Spawnpoints/m0_spawnpoint.utx",
+    "size": 298
+   },
+   {
+    "offset": 12080812490,
+    "hash": "aca9eaeb87fa3a38620a9786dfecd17e",
+    "url": "1207658924/main.bin",
+    "path": "/Data/Djinni/Textures/djinni_yellow_i.tga",
+    "size": 300
+   },
+   {
+    "offset": 12080826617,
+    "hash": "3bc3296b4a0d32badef439d05e307f75",
+    "url": "1207658924/main.bin",
+    "path": "/Data/Djinni/Textures/djinni_yellow_a.tga",
+    "size": 300
+   },
+   {
+    "offset": 12077715453,
+    "hash": "f3e27f3d57dd587f6c375411874f3bd3",
+    "url": "1207658924/main.bin",
+    "path": "/Data/Djinni/Icons/Various/pushpin_p.ico",
+    "size": 318
+   },
+   {
+    "offset": 12077821769,
+    "hash": "f2f1191a978186c02d5f9b20d06b4a8b",
+    "url": "1207658924/main.bin",
+    "path": "/Data/Djinni/Icons/Various/djinni_play.ico",
+    "size": 318
+   },
+   {
+    "offset": 394617440,
+    "hash": "38eba857b84665d6f44aa75dd0d3f8ea",
+    "url": "1207658924/main.bin",
+    "path": "/System/Scripts/djinni_game_stop.ico",
+    "size": 318
+   },
+   {
+    "offset": 394489376,
+    "hash": "5426e3cf35b1433f58ce7c8efa61c471",
+    "url": "1207658924/main.bin",
+    "path": "/System/Scripts/djinni_playgame.ico",
+    "size": 318
+   },
+   {
+    "offset": 12077369557,
+    "hash": "701d106efd98129b4df2088243d9a9cc",
+    "url": "1207658924/main.bin",
+    "path": "/Data/Djinni/Icons/Various/pushpin_n.ico",
+    "size": 318
+   },
+   {
+    "offset": 12077879462,
+    "hash": "d46e2f8414cb4c16c8828b882a96b191",
+    "url": "1207658924/main.bin",
+    "path": "/Data/Djinni/Icons/Various/djinni_stop.ico",
+    "size": 318
+   },
+   {
+    "offset": 13354418273,
+    "hash": "868c3be5aafec2214f0bb538ce5fabc7",
+    "url": "1207658924/main.bin",
+    "path": "/Data/Scripts/Inc/inc_spawn_groups.nss",
+    "size": 334
+   },
+   {
+    "offset": 13354326961,
+    "hash": "48f363866f2c0f2e8f2accd6976057fd",
+    "url": "1207658924/main.bin",
+    "path": "/Data/Scripts/Inc/inc_cameffects.nss",
+    "size": 367
+   },
+   {
+    "offset": 13353847598,
+    "hash": "99733abd5df85747ab5658934a6b9da7",
+    "url": "1207658924/main.bin",
+    "path": "/Data/Scripts/dumpcutanims.lua",
+    "size": 388
+   },
+   {
+    "offset": 13354297705,
+    "hash": "8a4952ae406966c498d60051650be9cc",
+    "url": "1207658924/main.bin",
+    "path": "/Data/Scripts/D'jinni/jumptowp.ndb",
+    "size": 403
+   },
+   {
+    "offset": 12078026022,
+    "hash": "5fe354989c484200343dfc58e38806ca",
+    "url": "1207658924/main.bin",
+    "path": "/Data/Djinni/Icons/ResIcons/resdocument.png",
+    "size": 436
+   },
+   {
+    "offset": 395263586,
+    "hash": "b5d2254cad7266e03787ae75aa68a5b7",
+    "url": "1207658924/main.bin",
+    "path": "/System/Scripts/fullbright_fx.bfx",
+    "size": 448
+   },
+   {
+    "offset": 14012343851,
+    "hash": "b79178557b84b397257a25dd20b05fde",
+    "url": "1207658924/main.bin",
+    "path": "/Data/Templates/CameraSphere/CamSphere.cam",
+    "size": 455
+   },
+   {
+    "offset": 13354297240,
+    "hash": "f5acd02437299c4a85f972f73a0d23f0",
+    "url": "1207658924/main.bin",
+    "path": "/Data/Scripts/D'jinni/dbg_spawn.nss",
+    "size": 465
+   },
+   {
+    "offset": 13353818258,
+    "hash": "f728835b27acde488c4ce8ef900ab902",
+    "url": "1207658924/main.bin",
+    "path": "/Data/Scripts/Movies.lua",
+    "size": 468
+   },
+   {
+    "offset": 397966868,
+    "hash": "b0573634f2526efcb007391891c21c03",
+    "url": "1207658924/main.bin",
+    "path": "/System/Scripts/red_fx.bfx",
+    "size": 480
+   },
+   {
+    "offset": 13354296494,
+    "hash": "742062d3b875c200d4103dc5ee9729aa",
+    "url": "1207658924/main.bin",
+    "path": "/Data/Scripts/D'jinni/dbg_spawn.ndb",
+    "size": 495
+   },
+   {
+    "offset": 399156082,
+    "hash": "3f1fd689eefd872483a7ea7832f27f4f",
+    "url": "1207658924/main.bin",
+    "path": "/System/Scripts/djinni_cmd_help.luc",
+    "size": 524
+   },
+   {
+    "offset": 12077822087,
+    "hash": "7082f419e1f6fb769e93186ca119d5e5",
+    "url": "1207658924/main.bin",
+    "path": "/Data/Djinni/Icons/Various/ganttdragrect.png",
+    "size": 584
+   },
+   {
+    "offset": 12077458149,
+    "hash": "23a348ca2ea9fb6c9a7fa13389919330",
+    "url": "1207658924/main.bin",
+    "path": "/Data/Djinni/Icons/Various/fill_up.png",
+    "size": 590
+   },
+   {
+    "offset": 1283235,
+    "hash": "92bf7e0d41144ef072b12216b8a24b5d",
+    "url": "1207658924/main.bin",
+    "path": "/goggame-1207658924.info",
+    "size": 956
+   },
+   {
+    "offset": 15090256,
+    "hash": "cba17c968191964745de78e698736ace",
+    "url": "1207658924/main.bin",
+    "path": "/goggame-1207658924.ico",
+    "size": 124462
+   },
+   {
+    "offset": 16155033,
+    "hash": "7e2f66f2fdfd411f5fb12fa2b89a58f0",
+    "url": "1207658924/main.bin",
+    "path": "/goggame-1207658924.dll",
+    "size": 274512
+   }
+  ]
+ }
+}

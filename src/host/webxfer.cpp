@@ -2350,7 +2350,9 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
       for (size_t i = 0; i < it.versions.size(); ++i)
         out += std::string(i ? "," : "") + "{\"build\":\"" + json_escape(it.versions[i].build_id) +
                "\",\"version\":\"" + json_escape(it.versions[i].version) + "\",\"date\":\"" +
-               json_escape(it.versions[i].date) + "\"}";
+               json_escape(it.versions[i].date) + "\",\"branch\":\"" +
+               json_escape(it.versions[i].branch) + "\",\"generation\":" +
+               std::to_string(it.versions[i].generation) + "}";
       out += "]}";
     }
     out += "]";
@@ -2375,6 +2377,30 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
   if (strcmp(method, "POST") == 0 && url_path == "/api/gog/signout") {
     gog_client_sign_out();
     respond(s, "200 OK", "text/plain", "Signed out of GOG");
+    return false;
+  }
+  // /api/gog/betapw/<id>/<URL-encoded beta password> (nothing after the id clears it)
+  if (strcmp(method, "POST") == 0 && url_path.rfind("/api/gog/betapw/", 0) == 0) {
+    std::string id_s = url_path.substr(16), pw;
+    const size_t slash = id_s.find('/');
+    if (slash != std::string::npos) {
+      pw = url_decode(id_s.substr(slash + 1), false);
+      id_s.resize(slash);
+    }
+    uint64_t id = 0;
+    bool ok = !id_s.empty() && id_s.size() <= 20;
+    for (char c : id_s) {
+      if (c < '0' || c > '9') { ok = false; break; }
+      id = id * 10 + (uint64_t)(c - '0');
+    }
+    if (!ok || !id || pw.size() > 128) {
+      respond(s, "400 Bad Request", "text/plain", "Invalid GOG beta password");
+      return false;
+    }
+    gog_client_set_beta_password(id, pw);
+    const bool accepted = gog_client_fetch_extras(id);
+    respond(s, accepted ? "202 Accepted" : "409 Conflict", "text/plain",
+            pw.empty() ? "Beta password cleared" : "Beta password set - reading this game's betas from GOG");
     return false;
   }
   if (strcmp(method, "POST") == 0 && url_path.rfind("/api/gog/extras/", 0) == 0) {

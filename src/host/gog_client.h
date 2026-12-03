@@ -24,6 +24,8 @@ struct gog_addon {
 // One public GOG build ("version") of a game.
 struct gog_version {
   std::string build_id, version, date;
+  std::string branch;   // "" = a normal release; else a GOG beta branch
+  int generation = 2;   // 1 = GOG's older build format
 };
 
 struct gog_item {
@@ -83,6 +85,9 @@ bool gog_client_download(uint64_t id, std::function<void()> on_done = nullptr,
 // Read a game's add-ons (with ownership) and versions from GOG; async,
 // results land in gog_item::addons / versions.
 bool gog_client_fetch_extras(uint64_t id);
+// A private beta's password (GOG Galaxy: Settings > Beta channels): its
+// builds then show in gog_client_fetch_extras() and can be installed.
+void gog_client_set_beta_password(uint64_t id, const std::string& password);
 bool gog_client_cancel(uint64_t id);
 
 }  // namespace longan

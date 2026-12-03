@@ -173,6 +173,54 @@ int main(int argc, char** argv) {
           "offline installer: the signed download link");
   }
 
+  // ---- generation-1 builds (The Witcher EE, 1207658924) and beta branches ----
+  {
+    const auto b1 = gog::parse_builds(slurp(dir + "/witcher_builds_v1.json"));
+    CHECK(b1.size() == 2 && b1[0].generation == 1 && b1[0].version == "1.5" &&
+              b1[0].date == "2015-08-06" && b1[0].branch.empty() &&
+              b1[0].link.find("/v1/manifests/1207658924/windows/45240862/repository.json") != std::string::npos,
+          "v1: older-format builds are listed as versions");
+    const auto beta = gog::parse_builds(R"({"items":[
+      {"build_id":"1","branch":null,"version_name":"2.0","public":true,"date_published":"2024-01-01T00:00:00+0000","generation":2,"link":"https://x/a"},
+      {"build_id":"2","branch":"beta_patch","version_name":"2.1 beta","public":false,"date_published":"2024-02-01T00:00:00+0000","generation":2,"link":"https://x/b"},
+      {"build_id":"3","branch":null,"version_name":"internal","public":false,"generation":2,"link":"https://x/c"},
+      {"build_id":"4","branch":null,"version_name":"x","public":true,"generation":2,"link":"file:///c/x"}]})");
+    CHECK(beta.size() == 2 && beta[1].branch == "beta_patch" && beta[1].build_id == "2",
+          "betas: a branch's builds are listed with the branch name; GOG-internal ones are not");
+    CHECK(gog::builds_url(1, 2, "pa ss&w") ==
+              "https://content-system.gog.com/products/1/os/windows/builds?generation=2&password=pa%20ss%26w",
+          "betas: a beta password goes into the builds query, escaped");
+    gog::v1_repository r;
+    CHECK(gog::parse_v1_repository(slurp(dir + "/witcher_v1_repository.json"), &r) &&
+              r.root_product == 1207658924ull && r.timestamp == "45240862" &&
+              r.title == "The Witcher Enhanced Edition Director's Cut" && r.depots.size() >= 2,
+          "v1: repository.json (timestamp, depots, title)");
+    const auto sel = gog::select_v1_depots(r);
+    bool has_en = false, has_neutral = false;
+    for (const auto& d : sel)
+      for (const auto& l : d.languages) { has_en |= l == "English"; has_neutral |= l == "Neutral"; }
+    CHECK(has_en && has_neutral, "v1: English + language-neutral depots picked");
+    CHECK(gog::v1_depot_url(b1[0].link, "59559b04-fe78-4c3a-9cd7-ad33a08f3c0e.json") ==
+              "https://gog-cdn-fastly.gog.com/content-system/v1/manifests/1207658924/windows/45240862/59559b04-fe78-4c3a-9cd7-ad33a08f3c0e.json",
+          "v1: depot manifest URL beside repository.json");
+    std::vector<gog::v1_file> files;
+    bool ok = gog::parse_v1_depot(slurp(dir + "/witcher_v1_depot_english.json"), &files);
+    bool info = false, dirs = false, ranges = true;
+    for (const auto& f : files) {
+      info |= f.path == "goggame-1207658924.info";
+      dirs |= f.directory;
+      if (!f.directory) ranges &= f.product == 1207658924ull;
+    }
+    CHECK(ok && info && dirs && ranges,
+          "v1: files as main.bin byte ranges, folders, the goggame .info");
+    std::vector<gog::v1_file> bad;
+    CHECK(!gog::parse_v1_depot(R"({"depot":{"files":[{"path":"/../evil.dll","offset":0,"size":1,"url":"1/main.bin"}]}})", &bad),
+          "v1: a path outside the game folder is refused");
+    CHECK(gog::v1_main_bin_url(R"({"urls":[{"endpoint_name":"fastly","url_format":"{base_url}/token=nva={expires_at}~dirs=4~token={token}{path}","parameters":{"base_url":"https://gog-cdn-fastly.gog.com","path":"/content-system/v1/depots/1207658924/windows/45240862","expires_at":"1","token":"T"},"supports_generation":[1,2]}]})") ==
+              "https://gog-cdn-fastly.gog.com/token=nva=1~dirs=4~token=T/content-system/v1/depots/1207658924/windows/45240862/main.bin",
+          "v1: main.bin URL from the secure link");
+  }
+
   printf("%s (%d failures)\n", g_fail ? "FAIL" : "PASS", g_fail);
   return g_fail ? 1 : 0;
 }
