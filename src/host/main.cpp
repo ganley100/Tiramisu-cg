@@ -162,6 +162,52 @@ static int host_heap_validate() {
   return fn(::GetProcessHeap(), 0, nullptr) ? 1 : 0;
 }
 
+// Per-title registry values (settings `registry=`), written into the
+// guest's hive before it starts: "HKCU\\Path\\Name=dword:N" or
+// "...=sz:text", ';'-separated. Skater XL's preset sets Unity's quality level
+// (its Ultra default filled the One S's memory).
+extern "C" int TRT_GUEST_ABI trt_RegCreateKeyExW(u64 hkey, const u16* subkey, u32 reserved, void* cls,
+                                                u32 options, u32 sam, void** out, u32* disposition);
+extern "C" int TRT_GUEST_ABI trt_RegSetValueExW(u64 hkey, const u16* name, u32 reserved, u32 type,
+                                               const u8* data, u32 size);
+extern "C" int TRT_GUEST_ABI trt_RegCloseKey(u64 hkey);
+static void apply_title_registry(const std::string& spec) {
+  size_t at = 0;
+  while (at < spec.size()) {
+    size_t end = spec.find(';', at);
+    if (end == std::string::npos) end = spec.size();
+    std::string e = spec.substr(at, end - at);
+    at = end + 1;
+    while (!e.empty() && e.front() == ' ') e.erase(e.begin());
+    const size_t eq = e.find('=');
+    if (eq == std::string::npos) continue;
+    const std::string path = e.substr(0, eq), val = e.substr(eq + 1);
+    const size_t root_end = path.find('\\'), name_at = path.rfind('\\');
+    if (root_end == std::string::npos || name_at <= root_end) continue;
+    const std::string root = path.substr(0, root_end);
+    const u64 hroot = (root == "HKCU" || root == "HKEY_CURRENT_USER") ? 0x80000001ull
+                      : (root == "HKLM" || root == "HKEY_LOCAL_MACHINE") ? 0x80000002ull : 0;
+    if (!hroot) continue;
+    const std::wstring sub = u82ws(path.substr(root_end + 1, name_at - root_end - 1));
+    const std::wstring name = u82ws(path.substr(name_at + 1));
+    void* hk = nullptr;
+    if (trt_RegCreateKeyExW(hroot, (const u16*)sub.c_str(), 0, nullptr, 0, 0xF003F, &hk, nullptr) != 0)
+      continue;
+    int rc = -1;
+    if (val.rfind("dword:", 0) == 0) {
+      const u32 v = (u32)strtoul(val.c_str() + 6, nullptr, 0);
+      rc = trt_RegSetValueExW((u64)(uintptr_t)hk, (const u16*)name.c_str(), 0, 4 /*REG_DWORD*/,
+                              (const u8*)&v, 4);
+    } else if (val.rfind("sz:", 0) == 0) {
+      const std::wstring t = u82ws(val.substr(3));
+      rc = trt_RegSetValueExW((u64)(uintptr_t)hk, (const u16*)name.c_str(), 0, 1 /*REG_SZ*/,
+                              (const u8*)t.c_str(), (u32)((t.size() + 1) * 2));
+    }
+    trt_RegCloseKey((u64)(uintptr_t)hk);
+    longan::log_line(("host: registry " + path + " = " + val + (rc == 0 ? "" : " (FAILED)")).c_str());
+  }
+}
+
 std::thread g_guest_thread;
 extern "C" int trt_sync_suspend_guest_threads(void);
 extern "C" u64 gap_trace_seq(void);
@@ -2228,6 +2274,7 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
   // Windows wchar_t is UTF-16, which is what the bridge expects.
   static_assert(sizeof(wchar_t) == 2, "wchar_t must be UTF-16");
   trt_registry_set_hive_path((const u16*)L"C:\\registry.hiv");
+  apply_title_registry(longan::settings_get().registry);
 
   trt_resolver rs;
   trt_resolver_default(&rs);

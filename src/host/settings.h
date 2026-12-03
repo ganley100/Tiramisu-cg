@@ -21,6 +21,11 @@ struct host_settings {
   // Per-title launch arguments (also settable in a per-title profile file).
   // A game-shipped tiramisu_args.txt still wins over both.
   std::string launch_args;
+  // Registry values written before the game starts, ';'-separated:
+  //   HKCU\Software\Company\Product\ValueName=dword:0
+  //   HKCU\Software\Company\Product\ValueName=sz:text
+  // (Unity keeps its quality level there: UnityGraphicsQuality_h...).
+  std::string registry;
   // Comma-separated host services a title expects ("xinput,wasapi,steam").
   // A title that needs one we do not have should say so in the log before it
   // fails somewhere confusing; a typo in the list is caught the same way.

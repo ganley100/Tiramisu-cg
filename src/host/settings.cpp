@@ -333,6 +333,9 @@ std::string host_settings::to_ini() const {
   s += "launch_args=";
   s += launch_args;
   s += "\n";
+  s += "registry=";
+  s += registry;
+  s += "\n";
   s += "required_services=";
   s += required_services;
   s += "\n";
@@ -389,6 +392,10 @@ int host_settings::apply_ini(const std::string& text) {
         v = trim(v);
       }
       launch_args = v.size() > 512 ? v.substr(0, 512) : v;
+    } else if (key == "registry") {
+      std::string v = val;
+      if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = trim(v.substr(1, v.size() - 2));
+      registry = v.size() > 1024 ? v.substr(0, 1024) : v;
     } else if (key == "required_services") {
       required_services =
           val.size() > 256 ? val.substr(0, 256) : val;
@@ -478,7 +485,7 @@ bool service_known(const std::string& id) {
 // gate; main.cpp applies `fsb_decode` to it after each ini load.
 static std::string settings_environment_ini() {
   static const char* const k_keys[] = {
-      "default_input",  "launch_args",        "required_services",
+      "default_input",  "launch_args",        "registry",           "required_services",
       "mouse_speed",    "wheel_speed",        "pad_vibration",
       "os_major",       "os_minor",           "os_build",
       "win11_personality", "write_watch",     "steam_auth",
@@ -676,6 +683,19 @@ std::string settings_title_preset_ini(uint32_t app_id, const std::string& title_
   auto contains = [&](const char* needle) {
     return lower.find(needle) != std::string::npos;
   };
+
+  // Skater XL (AppID 962730, Unity 2018.3 HDRP, built for D3D11 only).
+  // The console gives apps D3D11 feature level 10.1, too low for HDRP's
+  // compute shaders, so it runs on D3D12 (12.0); its D3D11 compute shaders
+  // are relabelled on read (unity_compute_retarget.h). At its default Ultra
+  // quality the first level filled the One S's ~5 GB app budget; quality 0
+  // ("Very Low") loads textures at 1/8 resolution.
+  if (app_id == 962730 || contains("skater xl")) {
+    return "default_input=controller\n"
+           "launch_args=\"-force-d3d12 -screen-width 854 -screen-height 480 -screen-fullscreen 0 "
+           "-logFile C:\\Temp\\unity.log\"\n"
+           "registry=HKCU\\Software\\Easy Day Studios\\Skater XL\\UnityGraphicsQuality_h1669003810=dword:0\n";
+  }
 
   // 1. Half-Life (AppID 70, GoldSrc)
   if (app_id == 70 || (contains("half-life") && !contains("half-life 2") && !contains("hl2")) || lower == "hl") {
