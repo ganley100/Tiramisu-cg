@@ -3014,7 +3014,7 @@ static u32 wait_single_impl(u64 handle, u32 ms, bool alertable, void* guest_ret)
       // the sampler fires only after this tid goes silent
       // post-worker-exit.
       spin_note_fast_wait(my_tid);
-      if (s_fast_n <= 32 || (s_fast_n % 100) == 0) {
+      if (s_fast_n <= 32 || (s_fast_n % 20000) == 0) {
         // .225 DIAG: spin return address (ret_off/fn_off now
         // hoisted above spin_tab_count by .228, so the census
         // sees every fast wait, not just the sampled ones).
@@ -3097,7 +3097,7 @@ static u32 wait_single_impl(u64 handle, u32 ms, bool alertable, void* guest_ret)
   if (ms == 0xFFFFFFFFu) {
     static unsigned s_park_logged = 0;
     ++s_park_logged;
-    if (s_park_logged <= 128 || (s_park_logged % 128) == 0) {
+    if (s_park_logged <= 128 || (s_park_logged % 20000) == 0) {
       char pl[256];
       snprintf(pl, sizeof(pl),
                "sync: WAIT-PARK handle=%llx kind=%u tid=%u ms=%u lastset=%u sets=%llu",
@@ -3133,7 +3133,7 @@ static u32 wait_single_impl(u64 handle, u32 ms, bool alertable, void* guest_ret)
       if (ms == 0xFFFFFFFFu) {
         static unsigned s_woke_logged = 0;
         ++s_woke_logged;
-        if (s_woke_logged <= 128 || (s_woke_logged % 128) == 0) {
+        if (s_woke_logged <= 128 || (s_woke_logged % 20000) == 0) {
           char wl[256];
           snprintf(wl, sizeof(wl),
                    "sync: WAIT-WOKE handle=%llx kind=%u tid=%u lastset=%u sets=%llu",
@@ -4637,7 +4637,7 @@ int TRT_STDCALL trt_SetEvent(u64 handle) {
     // setter tid + set count).
     static unsigned s_set_event_logged = 0;
     ++s_set_event_logged;
-    if (s_set_event_logged <= 64 || (s_set_event_logged % 256) == 0) {
+    if (s_set_event_logged <= 64 || (s_set_event_logged % 20000) == 0) {
       char el[192];
       snprintf(el, sizeof(el), "sync: SetEvent handle=%llx tid=%u sets=%llu",
                (unsigned long long)handle, o->last_set_tid,
@@ -4810,7 +4810,7 @@ int TRT_STDCALL trt_ReleaseMutex(u64 handle) {
     static unsigned s_release_mutex_logged = 0;
     ++s_release_mutex_logged;
     if (s_release_mutex_logged <= 64 ||
-        (s_release_mutex_logged % 256) == 0) {
+        (s_release_mutex_logged % 20000) == 0) {
       char rl[192];
       snprintf(rl, sizeof(rl),
                "sync: ReleaseMutex handle=%llx tid=%u releases=%llu",
@@ -4907,7 +4907,7 @@ u64 TRT_STDCALL trt_CreateSemaphoreW(void* attrs, u32 initial, u32 maximum,
     static std::atomic<unsigned> s_sem_create_n{0};
     const unsigned cn =
         s_sem_create_n.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (cn <= 32 || (cn % 128) == 0) {
+    if (cn <= 32 || (cn % 20000) == 0) {
       char sl[256];
       snprintf(sl, sizeof(sl),
                "sync: GAP-SEM-CREATE tid=%u h=0x%llx init=%u max=%u name=%s ret=0x%llx n=%u",
@@ -4968,7 +4968,7 @@ int TRT_STDCALL trt_ReleaseSemaphore(u64 handle, u32 count, u32* previous) {
     static std::atomic<unsigned> s_sem_release_n{0};
     const unsigned rn =
         s_sem_release_n.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (rn <= 32 || (rn % 128) == 0) {
+    if (rn <= 32 || (rn % 20000) == 0) {
       char sl[256];
       snprintf(sl, sizeof(sl),
                "sync: GAP-SEM-RELEASE tid=%u h=0x%llx count=%u prev=%u n=%u",

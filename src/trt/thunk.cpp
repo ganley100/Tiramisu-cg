@@ -1,3 +1,5 @@
+#include <cstring>
+#include <atomic>
 // tiramisu/src/trt/thunk.cpp
 // Per-symbol fail-visible thunks (see thunk.h).
 //
@@ -113,6 +115,16 @@ const trt_backend* trt_core_backend(void) {
 }
 
 void trt_core_log(const char* line) {
+  // String traces (registry/env/file-name answers) help on the way to a
+  // game's first frame; once a game is running they repeat every frame
+  // (Skater XL reads a PlayerPrefs value ~30x/s) and each line is a flushed
+  // disk write, often under the sync lock. Keep the first 4000.
+  if (line && strncmp(line, "strtrace:", 9) == 0) {
+    static std::atomic<unsigned> s_strtrace{0};
+    const unsigned n = s_strtrace.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n > 4000) return;
+    if (n == 4000) line = "strtrace: limit reached, further string traces not logged";
+  }
   void (*log_fn)(const char*) = nullptr;
   {
     std::lock_guard<std::mutex> lk(g_backend_mu);
