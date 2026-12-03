@@ -2247,7 +2247,12 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
     std::ifstream af;
     if (!longan::settings_title_locked()) af.open(game_dir + "\\tiramisu_args.txt");
     if (longan::settings_title_locked())
+    {
       longan::log_line("host: this game's locked working settings are in use");
+      if (longan::settings_locked_args_filled())
+        longan::log_line("host: the locked settings had no launch arguments - using the "
+                         "game's built-in preset arguments");
+    }
     if (af) {
       has_user_args = true;
       std::string args, ln;

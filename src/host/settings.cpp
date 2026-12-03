@@ -27,6 +27,7 @@ host_settings g_live;
 std::string g_profile_ini;
 std::string g_env_ini;
 bool g_title_locked = false;
+bool g_locked_args_filled = false;  // last locked load took the preset's arguments
 // <LocalState>\cache\shaders, resolved in settings_load(). Read by the bridge
 // through trt_settings_shader_cache_dir() so a translation done in one launch
 // is a hit in the next.
@@ -865,13 +866,41 @@ static uint32_t settings_read_appid(const std::string& game_dir) {
   return static_cast<uint32_t>(aid);
 }
 
+bool settings_locked_args_filled() {
+  std::lock_guard<std::mutex> lock(g_mu);
+  return g_locked_args_filled;
+}
+
 int settings_load_profile(const std::string& game_dir, const std::string& user_profile_dir) {
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    g_locked_args_filled = false;
+  }
   // A locked title runs exactly the settings it was locked with: the snapshot
   // replaces the built-in preset and every profile file, so neither an app
   // update (new presets/defaults) nor a later edit changes it.
   {
-    const std::string locked = settings_read_locked(user_profile_dir);
+    std::string locked = settings_read_locked(user_profile_dir);
     if (!locked.empty()) {
+      // A snapshot without launch arguments, for a title whose built-in
+      // preset needs some (Skater XL: -force-d3d12), would start the game
+      // on a renderer it cannot run on; the preset's arguments fill the gap.
+      {
+        host_settings snap;
+        snap.apply_ini(locked);
+        if (snap.launch_args.empty() && !game_dir.empty()) {
+          const size_t sep = game_dir.find_last_of("/\\");
+          host_settings pre;
+          pre.apply_ini(settings_title_preset_ini(
+              settings_read_appid(game_dir),
+              sep == std::string::npos ? game_dir : game_dir.substr(sep + 1)));
+          if (!pre.launch_args.empty()) {
+            if (locked.back() != '\n') locked += '\n';
+            locked += "launch_args=" + pre.launch_args + "\n";
+            g_locked_args_filled = true;
+          }
+        }
+      }
       std::lock_guard<std::mutex> lock(g_mu);
       g_profile_ini = locked;
       g_title_locked = true;

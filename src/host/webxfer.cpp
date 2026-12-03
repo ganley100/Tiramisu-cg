@@ -3173,6 +3173,19 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
           };
       walk(g_local_state_dir + sep + "drive_c", "", 0);
     }
+    // Locked games' settings snapshots (what a locked game really runs with)
+    {
+      std::vector<dir_ent> ents;
+      list_dir_entries(g_local_state_dir + sep + "profiles", &ents);
+      int added = 0;
+      for (const auto& e : ents) {
+        if (!e.is_dir || e.name == "." || e.name == ".." || added >= 32) continue;
+        const std::string d = g_local_state_dir + sep + "profiles" + sep + e.name;
+        zip_add_file_if_present(&zip, d + sep + "locked.ini",
+                                ("profiles/" + e.name + "/locked.ini").c_str(), 64ull * 1024);
+        ++added;
+      }
+    }
     std::string run_game, last_res, last_err;
     {
       std::lock_guard<std::mutex> lk(g_mu);

@@ -125,6 +125,8 @@ bool settings_unlock_title(const std::string& profile_dir);
 bool settings_lock_info(const std::string& profile_dir, settings_lock_record* out);
 std::string settings_read_locked(const std::string& profile_dir);
 bool settings_title_locked();  // the loaded title profile is a locked one
+// the last locked load had no launch arguments and took the preset's
+bool settings_locked_args_filled();
 void settings_set_app_version(const std::string& v);
 std::string settings_app_version();
 int settings_write_profile_stub(const std::string& dir,
