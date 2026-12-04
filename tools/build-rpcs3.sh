@@ -90,8 +90,8 @@ step_core() {
   local f
   for f in "$W"/build-uwp/CMakeFiles/*/CMake{C,CXX}Compiler.cmake; do
     [[ -f "$f" ]] || continue
-    sed -i -e "s|\"CMAKE_\(C\|CXX\)_COMPILER_AR-NOTFOUND\"|\"$tc/zig-ar\"|" \
-           -e "s|\"CMAKE_\(C\|CXX\)_COMPILER_RANLIB-NOTFOUND\"|\"$tc/zig-ranlib\"|" "$f"
+    sed -i -E -e "s#\"CMAKE_(C|CXX)_COMPILER_AR-NOTFOUND\"#\"$tc/zig-ar\"#" \
+              -e "s#\"CMAKE_(C|CXX)_COMPILER_RANLIB-NOTFOUND\"#\"$tc/zig-ranlib\"#" "$f"
   done
   cmake "$W/build-uwp" > /dev/null
   ninja -C "$W/build-uwp" rpcs3core
