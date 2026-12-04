@@ -85,6 +85,15 @@ step_core() {
     -DUSE_DISCORD_RPC=OFF -DUSE_GAMEMODE=OFF -DUSE_LIBEVDEV=OFF \
     -DCMAKE_C_COMPILER_AR="$tc/zig-ar" -DCMAKE_CXX_COMPILER_AR="$tc/zig-ar" \
     -DCMAKE_C_COMPILER_RANLIB="$tc/zig-ranlib" -DCMAKE_CXX_COMPILER_RANLIB="$tc/zig-ranlib"
+  # a build folder configured before the archiver settings above keeps
+  # "-NOTFOUND" in its saved compiler detection, which wins over -D
+  local f
+  for f in "$W"/build-uwp/CMakeFiles/*/CMake{C,CXX}Compiler.cmake; do
+    [[ -f "$f" ]] || continue
+    sed -i -e "s|\"CMAKE_\(C\|CXX\)_COMPILER_AR-NOTFOUND\"|\"$tc/zig-ar\"|" \
+           -e "s|\"CMAKE_\(C\|CXX\)_COMPILER_RANLIB-NOTFOUND\"|\"$tc/zig-ranlib\"|" "$f"
+  done
+  cmake "$W/build-uwp" > /dev/null
   ninja -C "$W/build-uwp" rpcs3core
   cp "$W/build-uwp/uwp/librpcs3core.dll" "$OUT/"
   # runtime files the core reads from the package: overlay icons and fonts
