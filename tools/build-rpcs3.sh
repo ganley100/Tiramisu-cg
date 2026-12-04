@@ -70,6 +70,9 @@ step_ffmpeg() {
 }
 
 step_core() {
+  # LTO targets (rpcs3_emu) archive with CMAKE_<LANG>_COMPILER_AR, which the
+  # toolchain file leaves unset
+  local tc="$SRC/uwp/toolchain"
   local stubs="$here/third_party/rpcs3-uwp/src/uwp_telemetry_off.cpp;$here/third_party/rpcs3-uwp/src/uwp_update_off.cpp"
   cmake -S "$SRC" -B "$W/build-uwp" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$SRC/uwp/toolchain/toolchain-uwp.cmake" -DCMAKE_BUILD_TYPE=Release \
@@ -79,7 +82,9 @@ step_core() {
     -DWITH_LLVM=ON -DBUILD_LLVM=OFF -DSTATIC_LINK_LLVM=ON -DLLVM_DIR="$W/llvm-install/lib/cmake/llvm" \
     -DUSE_NATIVE_INSTRUCTIONS=OFF -DUSE_PRECOMPILED_HEADERS=OFF \
     -DUSE_SDL=OFF -DUSE_FAUDIO=OFF -DUSE_SYSTEM_ZLIB=OFF -DUSE_SYSTEM_CURL=OFF -DUSE_SYSTEM_SDL=OFF \
-    -DUSE_DISCORD_RPC=OFF -DUSE_GAMEMODE=OFF -DUSE_LIBEVDEV=OFF
+    -DUSE_DISCORD_RPC=OFF -DUSE_GAMEMODE=OFF -DUSE_LIBEVDEV=OFF \
+    -DCMAKE_C_COMPILER_AR="$tc/zig-ar" -DCMAKE_CXX_COMPILER_AR="$tc/zig-ar" \
+    -DCMAKE_C_COMPILER_RANLIB="$tc/zig-ranlib" -DCMAKE_CXX_COMPILER_RANLIB="$tc/zig-ranlib"
   ninja -C "$W/build-uwp" rpcs3core
   cp "$W/build-uwp/uwp/librpcs3core.dll" "$OUT/"
   # runtime files the core reads from the package: overlay icons and fonts
