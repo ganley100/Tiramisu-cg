@@ -98,7 +98,7 @@ step_core() {
   done
   cmake "$W/build-uwp" > /dev/null
   ninja -C "$W/build-uwp" rpcs3core
-  cp "$W/build-uwp/uwp/librpcs3core.dll" "$OUT/"
+  cp "$W/build-uwp/bin/librpcs3core.dll" "$OUT/"
   # runtime files the core reads from the package: overlay icons and fonts
   rm -rf "$OUT/Icons" "$OUT/fonts"
   cp -r "$SRC/bin/Icons" "$OUT/Icons"
