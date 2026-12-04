@@ -70,6 +70,8 @@ step_ffmpeg() {
 }
 
 step_core() {
+  # The toolchain gives only .exe links its import libraries (uwp-implibs);
+  # librpcs3core.dll needs them too.
   # LTO targets (rpcs3_emu) archive with CMAKE_<LANG>_COMPILER_AR, which the
   # toolchain file leaves unset
   local tc="$SRC/uwp/toolchain"
@@ -84,7 +86,8 @@ step_core() {
     -DUSE_SDL=OFF -DUSE_FAUDIO=OFF -DUSE_SYSTEM_ZLIB=OFF -DUSE_SYSTEM_CURL=OFF -DUSE_SYSTEM_SDL=OFF \
     -DUSE_DISCORD_RPC=OFF -DUSE_GAMEMODE=OFF -DUSE_LIBEVDEV=OFF \
     -DCMAKE_C_COMPILER_AR="$tc/zig-ar" -DCMAKE_CXX_COMPILER_AR="$tc/zig-ar" \
-    -DCMAKE_C_COMPILER_RANLIB="$tc/zig-ranlib" -DCMAKE_CXX_COMPILER_RANLIB="$tc/zig-ranlib"
+    -DCMAKE_C_COMPILER_RANLIB="$tc/zig-ranlib" -DCMAKE_CXX_COMPILER_RANLIB="$tc/zig-ranlib" \
+    -DCMAKE_SHARED_LINKER_FLAGS="-L$W/build-uwp/uwp-implibs"
   # a build folder configured before the archiver settings above keeps
   # "-NOTFOUND" in its saved compiler detection, which wins over -D
   local f
