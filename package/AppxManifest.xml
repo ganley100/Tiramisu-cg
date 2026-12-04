@@ -23,6 +23,13 @@
         <uap:SplashScreen Image="Assets\SplashScreen.png" BackgroundColor="#000000" />
       </uap:VisualElements>
       <Extensions>
+        <!-- Shelf starts a game here: shelfue-play:launch?game=<name>&exe=<rel exe>;
+             the app closes when that game ends (src/host/main.cpp protocol_launch) -->
+        <uap:Extension Category="windows.protocol">
+          <uap:Protocol Name="shelfue-play">
+            <uap:DisplayName>Chris Game Library</uap:DisplayName>
+          </uap:Protocol>
+        </uap:Extension>
         <uap:Extension Category="windows.fileTypeAssociation">
           <uap:FileTypeAssociation Name="tiramisu-game-files">
             <uap:SupportedFileTypes>
