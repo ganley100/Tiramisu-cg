@@ -4,6 +4,7 @@
 // Decodes and executes x86 instructions. Handles common integer, memory,
 // control flow, and stack operations. API calls are thunked to 64-bit
 // bridges via x86_call_bridge().
+#include <chrono>
 #include "x86_cpu.h"
 #include "images.h"
 
@@ -3997,6 +3998,62 @@ void x86_cpu_reset(x86_context* ctx) {
     x86_cpu_init(ctx);
 }
 
+// First stores into the main image's code: who wrote, from where, and with
+// which registers. Self-decrypting code is legitimate (a few lines); a stray
+// memset/memcpy over .text is the bug this exists to name.
+void x86_note_watch_write(x86_context* ctx, uint32_t addr) {
+    if (ctx->watch_hits >= 6 || !ctx->log) return;
+    ++ctx->watch_hits;
+    char line[420];
+    snprintf(line, sizeof(line),
+             "x86: CODE WRITE #%u into the game's code at %08X (code %08X..%08X) by "
+             "eip=%08X insn #%llu (last bridge: %s); esp=%08X ebp=%08X eax=%08X "
+             "ebx=%08X ecx=%08X edx=%08X esi=%08X edi=%08X",
+             ctx->watch_hits, addr, ctx->watch_lo, ctx->watch_lo + ctx->watch_len - 1,
+             ctx->regs.eip, (unsigned long long)ctx->insn_count,
+             g_x86_last_import[0] ? g_x86_last_import : "(none)",
+             ctx->regs.esp, ctx->regs.ebp, ctx->regs.eax, ctx->regs.ebx,
+             ctx->regs.ecx, ctx->regs.edx, ctx->regs.esi, ctx->regs.edi);
+    ctx->log(line);
+    if (ctx->watch_hits == 1) {
+        // the writer's bytes, for an offline disassembly
+        const uint32_t at = ctx->regs.eip;
+        char bytes[200];
+        int b = snprintf(bytes, sizeof(bytes), "x86: writer bytes at %08X:", at);
+        for (uint32_t a = at; a < at + 32 && b < (int)sizeof(bytes) - 4; ++a)
+            b += snprintf(bytes + b, sizeof(bytes) - b, " %02X",
+                          x86_page_mapped(ctx, a >> X86_PAGE_SHIFT) ? ctx->mem.base[a] : 0u);
+        ctx->log(bytes);
+    }
+}
+
+// Every ~15 s of guest time: instructions, rate, where EIP is, the last
+// bridge. A title that is "running" with no window (Spintires, bundle 59)
+// shows whether it is busy, spinning, or blocked inside one bridge call.
+static void progress_report(x86_context* ctx) {
+    using clk = std::chrono::steady_clock;
+    static thread_local clk::time_point last{};
+    static thread_local uint64_t last_insns = 0;
+    const clk::time_point now = clk::now();
+    if (last == clk::time_point{}) { last = now; last_insns = ctx->insn_count; return; }
+    const double secs = std::chrono::duration<double>(now - last).count();
+    if (secs < 15.0 || !ctx->log) return;
+    const double rate = (double)(ctx->insn_count - last_insns) / secs / 1e6;
+    uint32_t best = 0;
+    for (uint32_t i = 1; i < X86_PROFILE_BUCKETS; ++i)
+        if (g_eip_profile[i] > g_eip_profile[best]) best = i;
+    char line[360];
+    snprintf(line, sizeof(line),
+             "x86: progress %llu insns (%.1f M/s) eip=%08X esp=%08X last bridge: %s; "
+             "hottest 64K region so far 0x%08X (%.0f%%)",
+             (unsigned long long)ctx->insn_count, rate, ctx->regs.eip, ctx->regs.esp,
+             g_x86_last_import[0] ? g_x86_last_import : "(none)", best << 16,
+             g_eip_samples ? 100.0 * g_eip_profile[best] / (double)g_eip_samples : 0.0);
+    ctx->log(line);
+    last = now;
+    last_insns = ctx->insn_count;
+}
+
 int x86_run(x86_context* ctx) {
     ctx->running = 1;
     ctx->execution = X86_EXEC_OK;
@@ -4021,6 +4078,7 @@ int x86_run(x86_context* ctx) {
         hotloop_tick(ctx, hot_limit);
         if ((ctx->insn_count & 63u) == 0) {
             eip_profile_sample(ctx->regs.eip);
+            if ((ctx->insn_count & 0xFFFFFu) == 0) progress_report(ctx);
         }
     }
     ctx->running = 0;
@@ -4102,6 +4160,23 @@ int x86_run_pe32(x86_context* ctx, void* image_base, size_t image_size,
     ctx->image_base = image_base;
     ctx->image_size = (uint32_t)image_size;
     ctx->image_va = guest_base;  // what GetModuleHandle(NULL) must answer
+    {   // watch the first executable section (diagnostics, x86_note_watch_write)
+        const uint32_t pe = x86_mem_read32(ctx, guest_base + 0x3C);
+        const uint32_t nsec = x86_mem_read16(ctx, guest_base + pe + 6);
+        const uint32_t opt = x86_mem_read16(ctx, guest_base + pe + 20);
+        const uint32_t sh = guest_base + pe + 24 + opt;
+        for (uint32_t i = 0; pe && pe < 0x1000 && i < nsec && i < 96; ++i) {
+            const uint32_t chr = x86_mem_read32(ctx, sh + i * 40 + 36);
+            const uint32_t va = x86_mem_read32(ctx, sh + i * 40 + 12);
+            const uint32_t vs = x86_mem_read32(ctx, sh + i * 40 + 8);
+            if ((chr & 0x20000000u) && va && vs && va < image_size) {
+                ctx->watch_lo = guest_base + va;
+                ctx->watch_len = vs;
+                ctx->watch_hits = 0;
+                break;
+            }
+        }
+    }
     x86_mem_write32(ctx, 0x7FFDF000 + 0x08, guest_base); // PEB->ImageBaseAddress
     // A PE32 guest uses the 24-byte i386 CRITICAL_SECTION layout: bridges that
     // initialize one must not write the Win64 40-byte struct over it.

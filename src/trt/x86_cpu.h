@@ -148,7 +148,14 @@ struct x86_context {
     uint32_t seh_sentinel;
     uint32_t command_line_a;  // guest VA, initialized on first query
     uint32_t command_line_w;
+    // Diagnostics: the main image's first executable section. A guest store
+    // into it is logged (writer EIP + registers) - a game that overwrites its
+    // own code (FlatOut Demo, bundle 59) names the culprit store.
+    uint32_t watch_lo, watch_len, watch_hits;
 };
+
+// Out of line: logs a store into the watched code range (first few only).
+void x86_note_watch_write(x86_context* ctx, uint32_t addr);
 
 void x86_halt(x86_context* ctx, uint32_t address);
 
@@ -235,6 +242,7 @@ static inline uint32_t x86_mem_read32(x86_context* ctx, uint32_t addr) {
 }
 
 static inline void x86_note_code_write(x86_context* ctx, uint32_t addr) {
+    if (addr - ctx->watch_lo < ctx->watch_len) x86_note_watch_write(ctx, addr);
     uint32_t page = addr >> X86_PAGE_SHIFT;
     // Only pay for the epoch bump when this page actually holds recompiled
     // code; ordinary data writes never touch it.
