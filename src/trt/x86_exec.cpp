@@ -662,6 +662,28 @@ extern "C" void x86_set_hotloop_limit(uint64_t limit) {
     g_hotloop_override = limit;
 }
 
+// The last bridge calls (symbol, first args, result, caller): dumped at the
+// first store into the game's code and at a stop, so a wrong answer that
+// fed a bad pointer (FlatOut Demo: `this` = image base) is visible.
+struct bridge_ring_entry {
+    char sym[72];
+    uint32_t a0, a1, a2, ret, caller;
+};
+static thread_local bridge_ring_entry g_bridge_ring[24];
+static thread_local uint32_t g_bridge_ring_at = 0;
+
+static void dump_bridge_ring(x86_context* ctx) {
+    if (!ctx->log) return;
+    for (uint32_t i = 0; i < 24; ++i) {
+        const bridge_ring_entry& e = g_bridge_ring[(g_bridge_ring_at + i) % 24u];
+        if (!e.sym[0]) continue;
+        char line[200];
+        snprintf(line, sizeof(line), "x86: recent call %s(%08X, %08X, %08X) -> %08X from %08X",
+                 e.sym, e.a0, e.a1, e.a2, e.ret, e.caller);
+        ctx->log(line);
+    }
+}
+
 static int x86_trap_dispatch(x86_context* ctx) {
     if (!trt_pe32_is_trap(ctx->regs.eip)) return 0;
     int index = (int)((ctx->regs.eip - 0xF0000000u) / 4u);
@@ -680,7 +702,14 @@ static int x86_trap_dispatch(x86_context* ctx) {
              sym[0] ? sym : "#ordinal");
     ctx->insn_count++;
     int nargs = 0, cdecl_call = 0;
+    bridge_ring_entry& slot = g_bridge_ring[g_bridge_ring_at++ % 24u];
+    snprintf(slot.sym, sizeof(slot.sym), "%s", g_x86_last_import);
+    slot.caller = x86_mem_read32(ctx, ctx->regs.esp);
+    slot.a0 = x86_mem_read32(ctx, ctx->regs.esp + 4);
+    slot.a1 = x86_mem_read32(ctx, ctx->regs.esp + 8);
+    slot.a2 = x86_mem_read32(ctx, ctx->regs.esp + 12);
     uint32_t result = x86_dispatch_import(ctx, index, mod, sym, &nargs, &cdecl_call);
+    slot.ret = result;
     ctx->regs.eax = result;
     if (!ctx->running) return 1;
     uint32_t ret = x86_mem_read32(ctx, ctx->regs.esp);
@@ -3821,6 +3850,7 @@ int x86_step(x86_context* ctx) {
 
     // ---- Unknown instruction ----
     x86_dump_eip_ring(ctx);
+    dump_bridge_ring(ctx);
     char buf[256];
     snprintf(buf, sizeof(buf), "x86: UNHANDLED opcode 0x%02X at EIP=0x%08X (insn #%llu)",
              op, eip_start, (unsigned long long)ctx->insn_count);
@@ -4024,6 +4054,15 @@ void x86_note_watch_write(x86_context* ctx, uint32_t addr) {
             b += snprintf(bytes + b, sizeof(bytes) - b, " %02X",
                           x86_page_mapped(ctx, a >> X86_PAGE_SHIFT) ? ctx->mem.base[a] : 0u);
         ctx->log(bytes);
+        // and the code just before it (the loop's setup), then recent calls
+        for (uint32_t from = at - 192; from < at; from += 48) {
+            b = snprintf(bytes, sizeof(bytes), "x86: before writer %08X:", from);
+            for (uint32_t a = from; a < from + 48 && b < (int)sizeof(bytes) - 4; ++a)
+                b += snprintf(bytes + b, sizeof(bytes) - b, " %02X",
+                              x86_page_mapped(ctx, a >> X86_PAGE_SHIFT) ? ctx->mem.base[a] : 0u);
+            ctx->log(bytes);
+        }
+        dump_bridge_ring(ctx);
     }
 }
 
