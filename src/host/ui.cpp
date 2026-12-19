@@ -1191,15 +1191,16 @@ void draw_home_backdrop() {
 // The PS4-style row (tiles, title, details, buttons) for the games in
 // `view` (indices into g_games). Home passes every game; the Library passes
 // the active collection.
-// ---- 2016 Steam library (Library tab): 6-column grid of 460x215 headers ----
+// ---- Library tab: grid of 600x900 portrait covers, 7 per row ----
 struct steam_grid {
   float x0, y0, tile_w, tile_h, gap, vgap;
   int cols, rows_vis, top_row;
 };
 int g_lib_grid_top = 0;  // first visible grid row (kept across frames)
-// Every category uses 460x215 banners (Steam header, SteamGridDB header,
-// else the box art cropped); the box-art layout below stays for reference.
-inline bool lib_banner_mode() { return true; }
+// Every category uses 600x900 portrait covers (the Steam / SteamGridDB
+// poster; a game with only wide art gets a portrait card built from it,
+// cover_art.cpp portrait_from_wide). The 460x215 banner layout stays below.
+inline bool lib_banner_mode() { return false; }
 inline steam_grid steam_grid_get(int sel_pos) {
   steam_grid g{};
   g.x0 = sx(52.0f);

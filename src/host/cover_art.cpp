@@ -219,11 +219,75 @@ std::string clean_search_name(const std::string& raw) {
   return s;
 }
 
+// Bilinear sample of a BGRA image at (x, y) in source pixels.
+static void sample_bgra(const std::vector<uint8_t>& src, unsigned w, unsigned h, float x,
+                        float y, uint8_t out[4]) {
+  x = std::min(std::max(x, 0.0f), (float)(w - 1));
+  y = std::min(std::max(y, 0.0f), (float)(h - 1));
+  const unsigned x0 = (unsigned)x, y0 = (unsigned)y;
+  const unsigned x1 = std::min(x0 + 1, w - 1), y1 = std::min(y0 + 1, h - 1);
+  const float fx = x - x0, fy = y - y0;
+  for (int c = 0; c < 4; ++c) {
+    const float a = src[(y0 * w + x0) * 4 + c], b = src[(y0 * w + x1) * 4 + c];
+    const float d = src[(y1 * w + x0) * 4 + c], e = src[(y1 * w + x1) * 4 + c];
+    out[c] = (uint8_t)((a + (b - a) * fx) * (1 - fy) + (d + (e - d) * fx) * fy + 0.5f);
+  }
+}
+
+// Every card is a 600x900 portrait. Wide art (a game with no poster
+// anywhere: Steam header/capsule, a demo, a PS3/Xbox banner) becomes one:
+// the art fills the card blurred and darkened, and sits sharp, full width,
+// in the middle.
+static void portrait_from_wide(std::vector<uint8_t>* bgra, unsigned* w, unsigned* h) {
+  const unsigned sw = *w, sh = *h;
+  if (!sw || !sh || sw * 4 <= sh * 3 + sh / 10) return;  // already portrait-ish
+  constexpr unsigned W = 600, H = 900, BW = 30, BH = 45;
+  const std::vector<uint8_t>& src = *bgra;
+  // background: center crop to 2:3, sampled down to 30x45 (a cheap blur)
+  const float crop_w = std::min((float)sw, sh * 2.0f / 3.0f);
+  const float cx0 = (sw - crop_w) / 2.0f;
+  std::vector<uint8_t> small(BW * BH * 4);
+  for (unsigned y = 0; y < BH; ++y)
+    for (unsigned x = 0; x < BW; ++x) {
+      unsigned acc[4] = {0, 0, 0, 0};
+      for (int sy = 0; sy < 4; ++sy)
+        for (int sx = 0; sx < 4; ++sx) {
+          uint8_t px[4];
+          sample_bgra(src, sw, sh, cx0 + (x + (sx + 0.5f) / 4) * crop_w / BW,
+                      (y + (sy + 0.5f) / 4) * sh / BH, px);
+          for (int c = 0; c < 4; ++c) acc[c] += px[c];
+        }
+      for (int c = 0; c < 4; ++c) small[(y * BW + x) * 4 + c] = (uint8_t)(acc[c] / 16);
+    }
+  std::vector<uint8_t> out((size_t)W * H * 4);
+  for (unsigned y = 0; y < H; ++y)
+    for (unsigned x = 0; x < W; ++x) {
+      uint8_t px[4];
+      sample_bgra(small, BW, BH, (x + 0.5f) * BW / W - 0.5f, (y + 0.5f) * BH / H - 0.5f, px);
+      uint8_t* o = &out[((size_t)y * W + x) * 4];
+      for (int c = 0; c < 3; ++c) o[c] = (uint8_t)(px[c] * 0.45f);
+      o[3] = 255;
+    }
+  // foreground: full width, centered
+  const unsigned fh = std::max(1u, (unsigned)((uint64_t)sh * W / sw));
+  const unsigned top = fh < H ? (H - fh) / 2 : 0;
+  for (unsigned y = 0; y < fh && top + y < H; ++y)
+    for (unsigned x = 0; x < W; ++x) {
+      uint8_t* o = &out[((size_t)(top + y) * W + x) * 4];
+      sample_bgra(src, sw, sh, (x + 0.5f) * sw / W - 0.5f, (y + 0.5f) * sh / fh - 0.5f, o);
+      o[3] = 255;
+    }
+  bgra->swap(out);
+  *w = W;
+  *h = H;
+}
+
 void store_decoded_cover(const std::string& game_name, const uint8_t* raw,
                          size_t raw_len, const std::string& disk_path) {
   std::vector<uint8_t> bgra;
   unsigned w = 0, h = 0;
   if (!decode_to_bgra(raw, raw_len, &bgra, &w, &h)) return;
+  portrait_from_wide(&bgra, &w, &h);
   std::lock_guard<std::mutex> lk(g_mu);
   auto& e = g_cache[lower_key(game_name)];
   e.bgra = std::move(bgra);
@@ -683,6 +747,7 @@ void cover_worker_loop() {
 
     // Fetch full Steam appdetails once if needed (gives hashed header, HD background_raw, 1080p screenshots)
     std::string ad_header, ad_bg_raw, ad_ss0;
+    uint32_t ad_fullgame = 0;  // a demo's full game (its poster art)
     auto query_appdetails = [&]() {
       if (!ad_header.empty() || !ad_bg_raw.empty() || !ad_ss0.empty() || resolved_id == 0) return;
       std::string ad_resp;
@@ -698,6 +763,16 @@ void cover_worker_loop() {
             auto entry = root.GetNamedObject(w_id);
             if (entry.HasKey(L"data")) {
               auto data = entry.GetNamedObject(L"data");
+              if (data.HasKey(L"fullgame")) {
+                // demos: {"appid":"6220","name":"FlatOut"}
+                auto fg = data.GetNamedObject(L"fullgame");
+                if (fg.HasKey(L"appid")) {
+                  const auto v = fg.GetNamedValue(L"appid");
+                  ad_fullgame = v.ValueType() == winrt::Windows::Data::Json::JsonValueType::String
+                                    ? (uint32_t)wcstoul(v.GetString().c_str(), nullptr, 10)
+                                    : (uint32_t)v.GetNumber();
+                }
+              }
               if (data.HasKey(L"header_image")) {
                 ad_header = u16to8(std::wstring(data.GetNamedString(L"header_image").c_str()));
               }
@@ -767,6 +842,48 @@ void cover_worker_loop() {
           if (!u.empty() && http_get_bytes(u, &img_bytes)) {
             got_poster = true;
             log_line(("cover_art: SteamGridDB poster for " + job.game_name).c_str());
+          } else {
+            img_bytes.clear();
+          }
+        }
+      }
+      // b2) a demo has no poster of its own: its full game's (FlatOut Demo ->
+      //     FlatOut), from Steam, then SteamGridDB
+      if (img_bytes.empty() && resolved_id > 0) {
+        query_appdetails();
+        if (ad_fullgame && ad_fullgame != resolved_id) {
+          const std::string fid = std::to_string(ad_fullgame);
+          for (const char* file : {"library_600x900_2x.jpg", "library_600x900.jpg"}) {
+            if (http_get_bytes("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/" +
+                                   fid + "/" + file, &img_bytes)) {
+              got_poster = true;
+              break;
+            }
+            img_bytes.clear();
+          }
+          if (img_bytes.empty() && !sgdb_key.empty()) {
+            const std::string u = sgdb_first_url(sgdb_art_url("grids", 0, ad_fullgame), sgdb_key);
+            if (!u.empty() && http_get_bytes(u, &img_bytes)) got_poster = true;
+            else img_bytes.clear();
+          }
+          if (got_poster)
+            log_line(("cover_art: poster for " + job.game_name + " from its full game (appid=" +
+                      fid + ")").c_str());
+        }
+      }
+      // b3) SteamGridDB by title, when the app id had no grid
+      if (img_bytes.empty() && resolved_id > 0 && !sgdb_key.empty()) {
+        std::string title = parse_game_version(job.game_name).base;
+        for (const char* tail : {" Demo", " demo", " (Demo)"}) {  // FlatOut Demo -> FlatOut
+          const size_t n = strlen(tail);
+          if (title.size() > n && title.compare(title.size() - n, n, tail) == 0)
+            title.resize(title.size() - n);
+        }
+        if (const uint32_t gid = sgdb_find_game(title, job.platform, sgdb_key)) {
+          const std::string u = sgdb_first_url(sgdb_art_url("grids", gid, 0), sgdb_key);
+          if (!u.empty() && http_get_bytes(u, &img_bytes)) {
+            got_poster = true;
+            log_line(("cover_art: SteamGridDB poster (by title) for " + job.game_name).c_str());
           } else {
             img_bytes.clear();
           }
