@@ -25,6 +25,7 @@
 #include "emulator_cores.h"
 #include "external_emulators.h"
 #include "ps3_core.h"
+#include "retro_core.h"
 #include "platforms.h"
 #include "crash_report.h"
 #include "../trt/trt.h"
@@ -826,6 +827,7 @@ struct ps3_session {
   uint32_t w = 0, h = 0;
   uint64_t serial = 0;
   bool have_frame = false;
+  bool retro = false;           // a libretro core session (DOS...), not RPCS3
 } g_ps3;
 
 std::string ps3_firmware_marker() { return g_local_state + "\\ps3\\firmware_installed"; }
@@ -886,6 +888,74 @@ bool ps3_start_session(const game_entry& g) {
   }
   longan::log_line(("ps3: booting " + g.name).c_str());
   return true;
+}
+
+// libretro core sessions (DOS games on DOSBox Pure, ...) share the PS3
+// session's screen path: the core thread makes frames, this loop shows them.
+bool retro_start_session(const game_entry& g) {
+  const char* core = longan::retro_core::core_name_for(g.platform);
+  if (!*core) return false;
+  const std::string content = !g.image.empty() ? g.image : g.dir + "\\" + g.exe;
+  g_ps3 = ps3_session{};
+  g_ps3.active = true;
+  g_ps3.retro = true;
+  g_ps3.title = u82ws(g.name);
+  g_ps3.status = L"Starting " + u82ws(core) + L"…";
+  CreateDirectoryA((g_local_state + "\\retro").c_str(), nullptr);
+  if (!longan::retro_core::start(g.platform, content, g_local_state + "\\retro\\system",
+                                 g_local_state + "\\retro\\saves")) {
+    ps3_end_session(u82ws(std::string(core) + " could not start"));
+    return true;
+  }
+  longan::log_line(("retro: starting " + g.name + " on " + core).c_str());
+  return true;
+}
+
+void retro_session_tick() {
+  switch (longan::retro_core::current_state()) {
+    case longan::retro_core::state::starting:
+      break;
+    case longan::retro_core::state::running:
+      g_ps3.booted = true;
+      if (!g_ps3.stop_sent) g_ps3.status = L"";
+      break;
+    case longan::retro_core::state::failed:
+      longan::retro_core::stop();
+      ps3_end_session(L"The emulator could not start this game (see the log)");
+      return;
+    case longan::retro_core::state::idle:
+      longan::retro_core::stop();
+      ps3_end_session(L"");
+      return;
+  }
+  std::string msg;
+  if (longan::retro_core::take_message(&msg)) longan::ui_toast(u82ws(msg), 3.0f);
+  // View + Menu held: quit back to the library.
+  XINPUT_STATE xs{};
+  if (XInputGetState(0, &xs) == ERROR_SUCCESS) {
+    const u16 b = xs.Gamepad.wButtons;
+    if ((b & XINPUT_GAMEPAD_BACK) && (b & XINPUT_GAMEPAD_START) && !g_ps3.stop_sent) {
+      g_ps3.stop_sent = true;
+      g_ps3.status = L"Stopping…";
+      longan::log_line("retro: stop requested (View + Menu)");
+      longan::retro_core::stop();
+      ps3_end_session(L"");
+      return;
+    }
+  }
+  bool fresh = false;
+  uint32_t w = 0, h = 0;
+  if (longan::retro_core::frame(&g_ps3.px, &w, &h, &g_ps3.serial)) {
+    g_ps3.w = w;
+    g_ps3.h = h;
+    g_ps3.have_frame = true;
+    fresh = true;
+  }
+  longan::swapchain_restore_d3d11();
+  longan::swapchain_restore_launcher_format();
+  longan::ui_render_core_frame(g_ps3.have_frame ? g_ps3.px.data() : nullptr, g_ps3.w, g_ps3.h,
+                               fresh, g_ps3.title, g_ps3.status);
+  longan::swapchain_present();
 }
 
 // One loop pass while a PS3 session is active: firmware progress, core state,
@@ -5194,6 +5264,9 @@ struct tiramisu_host
           if (emu != g_games.end() && emu->platform == longan::kPlatformPS3 &&
               ps3_start_session(*emu)) {
             g_pending_launch = {};  // RPCS3 core built in: the session takes over
+          } else if (emu != g_games.end() && emu->platform != longan::kPlatformPC &&
+                     retro_start_session(*emu)) {
+            g_pending_launch = {};  // a libretro core built in (DOS...): it takes over
           } else if (emu != g_games.end() && (emu->platform == longan::kPlatformXbox ||
                                               emu->platform == longan::kPlatformXbox360)) {
             // Xbox / Xbox 360: hand the game to the emulator app on the console.
@@ -5382,7 +5455,8 @@ struct tiramisu_host
         continue;
       }
       if (g_ps3.active) {
-        ps3_session_tick();
+        if (g_ps3.retro) retro_session_tick();
+        else ps3_session_tick();
         continue;
       }
       if (g_guest_running.load() && g_quick_menu_open) {

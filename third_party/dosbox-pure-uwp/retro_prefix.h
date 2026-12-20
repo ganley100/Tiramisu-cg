@@ -1,0 +1,27 @@
+/* Force-included into every DOSBox Pure source: the libretro entry points get
+   a dbp_ prefix so several libretro cores can be linked into one app. */
+#define retro_set_environment dbp_retro_set_environment
+#define retro_set_video_refresh dbp_retro_set_video_refresh
+#define retro_set_audio_sample dbp_retro_set_audio_sample
+#define retro_set_audio_sample_batch dbp_retro_set_audio_sample_batch
+#define retro_set_input_poll dbp_retro_set_input_poll
+#define retro_set_input_state dbp_retro_set_input_state
+#define retro_init dbp_retro_init
+#define retro_deinit dbp_retro_deinit
+#define retro_api_version dbp_retro_api_version
+#define retro_get_system_info dbp_retro_get_system_info
+#define retro_get_system_av_info dbp_retro_get_system_av_info
+#define retro_set_controller_port_device dbp_retro_set_controller_port_device
+#define retro_reset dbp_retro_reset
+#define retro_run dbp_retro_run
+#define retro_serialize_size dbp_retro_serialize_size
+#define retro_serialize dbp_retro_serialize
+#define retro_unserialize dbp_retro_unserialize
+#define retro_cheat_reset dbp_retro_cheat_reset
+#define retro_cheat_set dbp_retro_cheat_set
+#define retro_load_game dbp_retro_load_game
+#define retro_load_game_special dbp_retro_load_game_special
+#define retro_unload_game dbp_retro_unload_game
+#define retro_get_region dbp_retro_get_region
+#define retro_get_memory_data dbp_retro_get_memory_data
+#define retro_get_memory_size dbp_retro_get_memory_size

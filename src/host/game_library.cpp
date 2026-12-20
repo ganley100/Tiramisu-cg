@@ -164,8 +164,14 @@ void scan_compat_stream(std::istream& f, char* out, unsigned cap) {
     // 16-bit engine yet, so it cannot start.
     snprintf(out, cap, "Windows 16-bit (not supported yet)"); return;
   }
+  if (e_lfanew + 2 <= got && hdr[e_lfanew] == 'L' &&
+      (hdr[e_lfanew + 1] == 'E' || hdr[e_lfanew + 1] == 'X')) {
+    // LE/LX: a DOS-extender (DOS/4GW) program.
+    snprintf(out, cap, "DOS program (DOS/4GW)"); return;
+  }
   if (e_lfanew + 24 > got || hdr[e_lfanew] != 'P' || hdr[e_lfanew + 1] != 'E') {
-    snprintf(out, cap, "compat: PE signature missing"); return;
+    // MZ with no Windows header behind it: a plain MS-DOS program.
+    snprintf(out, cap, "DOS program"); return;
   }
   const uint16_t machine = (uint16_t)(hdr[e_lfanew + 4] | (hdr[e_lfanew + 5] << 8));
   const uint16_t num_sec = (uint16_t)(hdr[e_lfanew + 6] | (hdr[e_lfanew + 7] << 8));
@@ -643,7 +649,12 @@ void scan_game_entry(
     scan_compat(gdir + "\\" + ge.exe, compat, (unsigned)sizeof(compat));
   }
   ge.compat = compat;
-  if (ge.image.empty() && !ge.dir.empty() && !ge.exe.empty()) {
+  if (ge.image.empty() && strncmp(compat, "DOS program", 11) == 0) {
+    ge.platform = kPlatformDOS;
+    ge.input_mode = "controller";
+    log_line(("shelf: " + ge.name + " is a DOS game (" + ge.exe + ")").c_str());
+  }
+  if (ge.image.empty() && !ge.dir.empty() && !ge.exe.empty() && ge.platform == kPlatformPC) {
     trt_engine_profile prof;
     if (trt_synthesize_engine(ge.dir.c_str(), ge.exe.c_str(), &prof)) {
       ge.engine_name = trt_engine_type_name(prof.engine_type);
@@ -710,6 +721,7 @@ std::wstring infer_engine_label(const game_entry& ge) {
   if (ge.platform == kPlatformPS3) return L"PlayStation 3";
   if (ge.platform == kPlatformXbox360) return L"Xbox 360";
   if (ge.platform == kPlatformXbox) return L"Original Xbox";
+  if (ge.platform == kPlatformDOS) return L"MS-DOS (DOSBox Pure)";
   const std::string c = lower_ascii(ge.compat);
   if (c.find("anti-cheat") != std::string::npos) return L"Anti-Cheat (Blocked)";
   if (ge.synthesized && !ge.engine_name.empty()) {

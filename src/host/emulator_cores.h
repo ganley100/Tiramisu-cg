@@ -20,6 +20,10 @@ struct emulator_core_info {
 };
 
 inline emulator_core_info emulator_core_for(const std::string& platform) {
+  if (platform == kPlatformDOS) {
+    // DOSBox Pure (GPL-2.0+), linked in as a libretro core (retro_core.h).
+    return {kPlatformDOS, "DOSBox Pure", true, "DOS games run on DOSBox Pure"};
+  }
   if (platform == kPlatformPS3) {
     // Port in progress: docs/rpcs3-port.md.
     return {kPlatformPS3, "RPCS3", false,
