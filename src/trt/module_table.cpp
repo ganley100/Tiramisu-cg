@@ -34,7 +34,7 @@ bool name_eq(const char* a, const char* b) {
 }
 
 struct builtin_mod {
-  char name[32];
+  char name[96];  // api-ms-win-* names run past 32 chars: a truncated name never matched again, so every launch re-added it until the table was full
   trt_route route;
   // the function table is OWNED by the module: several bridges add to the
   // same module (kernel32 gets memory, thread, system and core functions),
