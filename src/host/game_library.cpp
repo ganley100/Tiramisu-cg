@@ -160,9 +160,9 @@ void scan_compat_stream(std::istream& f, char* out, unsigned cap) {
   uint32_t e_lfanew = 0;
   memcpy(&e_lfanew, hdr + 0x3C, 4);
   if (e_lfanew + 2 <= got && hdr[e_lfanew] == 'N' && hdr[e_lfanew + 1] == 'E') {
-    // NE: a 16-bit Windows (3.x) program. Listed with its icon; there is no
-    // 16-bit engine yet, so it cannot start.
-    snprintf(out, cap, "Windows 16-bit (not supported yet)"); return;
+    // NE: a 16-bit Windows (3.x) program. It runs inside the user's own
+    // Windows 3.1 on DOSBox Pure.
+    snprintf(out, cap, "Windows 3.x program"); return;
   }
   if (e_lfanew + 2 <= got && hdr[e_lfanew] == 'L' &&
       (hdr[e_lfanew + 1] == 'E' || hdr[e_lfanew + 1] == 'X')) {
@@ -654,6 +654,10 @@ void scan_game_entry(
     ge.input_mode = "controller";
     log_line(("shelf: " + ge.name + " is a DOS game (" + ge.exe + ")").c_str());
   }
+  if (ge.image.empty() && strncmp(compat, "Windows 3.x program", 19) == 0) {
+    ge.platform = kPlatformWin16;
+    log_line(("shelf: " + ge.name + " is a Windows 3.x game (" + ge.exe + ")").c_str());
+  }
   if (ge.image.empty() && !ge.dir.empty() && !ge.exe.empty() && ge.platform == kPlatformPC) {
     trt_engine_profile prof;
     if (trt_synthesize_engine(ge.dir.c_str(), ge.exe.c_str(), &prof)) {
@@ -722,6 +726,7 @@ std::wstring infer_engine_label(const game_entry& ge) {
   if (ge.platform == kPlatformXbox360) return L"Xbox 360";
   if (ge.platform == kPlatformXbox) return L"Original Xbox";
   if (ge.platform == kPlatformDOS) return L"MS-DOS (DOSBox Pure)";
+  if (ge.platform == kPlatformWin16) return L"Windows 3.x (DOSBox Pure)";
   const std::string c = lower_ascii(ge.compat);
   if (c.find("anti-cheat") != std::string::npos) return L"Anti-Cheat (Blocked)";
   if (ge.synthesized && !ge.engine_name.empty()) {

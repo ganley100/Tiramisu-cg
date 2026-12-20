@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <xinput.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdarg>
@@ -70,6 +71,7 @@ struct core_api {
 
 const core_api k_cores[] = {
     CORE_ENTRY(kPlatformDOS, "DOSBox Pure", dbp_),
+    CORE_ENTRY(kPlatformWin16, "DOSBox Pure", dbp_),  // content: a generated .conf
 };
 
 const core_api* find_core(const std::string& platform) {
@@ -415,8 +417,15 @@ void pump_keyboard() {
 // ---- the core thread -----------------------------------------------------------
 void core_thread() {
   const core_api* c = g_core;
+  // Linked-in cores are never unloaded the way a frontend dlclose()s a core
+  // DLL, and DOSBox Pure crashes when init runs again after deinit. So each
+  // core is initialised once per app run and only games load and unload.
+  static std::vector<void (*)(void)> inited;  // by init entry: platforms can share a core
   c->set_environment(environment);
-  c->init();
+  if (std::find(inited.begin(), inited.end(), c->init) == inited.end()) {
+    c->init();
+    inited.push_back(c->init);
+  }
   c->set_video_refresh(video_refresh);
   c->set_audio_sample(audio_sample);
   c->set_audio_sample_batch(audio_batch);
@@ -446,7 +455,6 @@ void core_thread() {
       si.library_version ? si.library_version : "", g_content.c_str());
   if (!c->load_game(&gi)) {
     log("retro: %s did not accept %s", c->name, g_content.c_str());
-    c->deinit();
     g_state = (int)state::failed;
     return;
   }
@@ -471,7 +479,6 @@ void core_thread() {
     else if (now - next > std::chrono::milliseconds(100)) next = now;  // fell behind: no catch-up burst
   }
   c->unload_game();
-  c->deinit();
   audio_stop_voice(k_voice);
   log("retro: %s stopped", c->name);
   g_state = (int)state::idle;

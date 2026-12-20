@@ -892,10 +892,118 @@ bool ps3_start_session(const game_entry& g) {
 
 // libretro core sessions (DOS games on DOSBox Pure, ...) share the PS3
 // session's screen path: the core thread makes frames, this loop shows them.
+// The user's own Windows 3.1 for 16-bit games: a folder holding
+// WINDOWS\WIN.COM (a copy of a Windows 3.1 C: drive) in the games folder or
+// in LocalState\retro\win31.
+std::string find_win31_root() {
+  auto has_win = [](const std::string& d) {
+    return GetFileAttributesA((d + "\\WINDOWS\\WIN.COM").c_str()) != INVALID_FILE_ATTRIBUTES;
+  };
+  const std::string ls = g_local_state + "\\retro\\win31";
+  if (has_win(ls)) return ls;
+  WIN32_FIND_DATAA fd;
+  HANDLE h = FindFirstFileA((g_games_dir + "\\*").c_str(), &fd);
+  std::string found;
+  if (h != INVALID_HANDLE_VALUE) {
+    do {
+      if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && fd.cFileName[0] != '.' &&
+          has_win(g_games_dir + "\\" + fd.cFileName)) {
+        found = g_games_dir + "\\" + fd.cFileName;
+        break;
+      }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+  }
+  return found;
+}
+
+// DOS 8.3 form of one path component, the way DOSBox shortens long names
+// ("Long Name.exe" -> "LONGNA~1.EXE").
+std::string dos83(const std::string& name) {
+  std::string base = name, ext;
+  const size_t dot = name.rfind('.');
+  if (dot != std::string::npos && dot > 0) {
+    base = name.substr(0, dot);
+    ext = name.substr(dot + 1);
+  }
+  auto clean = [](const std::string& x) {
+    std::string o;
+    for (char c : x)
+      if (c != ' ' && c != '.') o += (char)toupper((unsigned char)c);
+    return o;
+  };
+  const std::string b = clean(base), e = clean(ext);
+  const bool fits = base.size() <= 8 && ext.size() <= 3 && b.size() == base.size() &&
+                    e.size() == ext.size() && name.find(' ') == std::string::npos;
+  if (fits) return e.empty() ? b : b + "." + e;
+  return b.substr(0, 6) + "~1" + (e.empty() ? "" : "." + e.substr(0, 3));
+}
+
+std::string dos83_path(const std::string& rel) {
+  std::string out, part;
+  for (size_t i = 0; i <= rel.size(); ++i) {
+    if (i == rel.size() || rel[i] == '\\' || rel[i] == '/') {
+      if (!part.empty()) out += (out.empty() ? "" : "\\") + dos83(part);
+      part.clear();
+    } else {
+      part += rel[i];
+    }
+  }
+  return out;
+}
+
+// A Windows 3.x game: a DOSBox .conf that mounts the user's Windows 3.1 as C:
+// and the game as D:, then starts it with WIN. Quitting Windows ends the session.
+std::string win16_conf(const game_entry& g, const std::string& win_root, std::string* err) {
+  const std::string dir = g_local_state + "\\retro\\win16";
+  CreateDirectoryA(dir.c_str(), nullptr);
+  std::string key;
+  for (char c : g.name) key += isalnum((unsigned char)c) ? c : '_';
+  const std::string conf = dir + "\\" + key + ".conf";
+  std::string run;
+  if (_stricmp(g.dir.c_str(), win_root.c_str()) == 0)
+    run = "win";  // the Windows 3.1 folder itself: open Program Manager
+  else
+    run = "win d:\\" + dos83_path(g.exe);
+  FILE* f = fopen(conf.c_str(), "wb");
+  if (!f) {
+    *err = "could not write " + conf;
+    return std::string();
+  }
+  fprintf(f,
+          "[dosbox]\r\nmachine=svga_s3\r\nmemsize=16\r\n"
+          "[cpu]\r\ncputype=386\r\ncycles=max\r\n"
+          "[autoexec]\r\n"
+          "mount c \"%s\"\r\n"
+          "mount d \"%s\"\r\n"
+          "c:\r\ncd \\WINDOWS\r\n%s\r\nexit\r\n",
+          win_root.c_str(), g.dir.c_str(), run.c_str());
+  fclose(f);
+  longan::log_line(("retro: win16 " + g.name + " -> " + run + " (Windows in " + win_root + ")").c_str());
+  return conf;
+}
+
 bool retro_start_session(const game_entry& g) {
   const char* core = longan::retro_core::core_name_for(g.platform);
   if (!*core) return false;
-  const std::string content = !g.image.empty() ? g.image : g.dir + "\\" + g.exe;
+  std::string content = !g.image.empty() ? g.image : g.dir + "\\" + g.exe;
+  if (g.platform == longan::kPlatformWin16) {
+    const std::string win_root = find_win31_root();
+    if (win_root.empty()) {
+      longan::ui_sfx_back();
+      longan::ui_toast(L"Windows 3.x games need your own Windows 3.1: upload a folder with "
+                       L"WINDOWS\\WIN.COM inside (a copy of its C: drive), then press Play again",
+                       6.0f);
+      longan::log_line(("retro: " + g.name + " needs Windows 3.1 (no WINDOWS\\WIN.COM found)").c_str());
+      return true;  // handled: the message says what to do
+    }
+    std::string err;
+    content = win16_conf(g, win_root, &err);
+    if (content.empty()) {
+      longan::ui_toast(u82ws("Could not start " + g.name + ": " + err), 4.0f);
+      return true;
+    }
+  }
   g_ps3 = ps3_session{};
   g_ps3.active = true;
   g_ps3.retro = true;

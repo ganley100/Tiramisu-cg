@@ -24,6 +24,10 @@ inline emulator_core_info emulator_core_for(const std::string& platform) {
     // DOSBox Pure (GPL-2.0+), linked in as a libretro core (retro_core.h).
     return {kPlatformDOS, "DOSBox Pure", true, "DOS games run on DOSBox Pure"};
   }
+  if (platform == kPlatformWin16) {
+    // Windows 3.x programs run inside the user's own Windows 3.1, in DOSBox Pure.
+    return {kPlatformWin16, "DOSBox Pure", true, "Windows 3.x games run in Windows 3.1 on DOSBox Pure"};
+  }
   if (platform == kPlatformPS3) {
     // Port in progress: docs/rpcs3-port.md.
     return {kPlatformPS3, "RPCS3", false,

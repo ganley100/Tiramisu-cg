@@ -22,10 +22,11 @@ inline constexpr const char* kPlatformPS3 = "ps3";
 inline constexpr const char* kPlatformXbox360 = "xbox360";
 inline constexpr const char* kPlatformXbox = "xbox";  // original Xbox
 inline constexpr const char* kPlatformDOS = "dos";    // MS-DOS (DOSBox Pure core)
+inline constexpr const char* kPlatformWin16 = "win16";  // Windows 3.x, in DOSBox Pure
 
 // Shelf order of platform collections.
 inline const std::vector<std::string>& platform_order() {
-  static const std::vector<std::string> order = {kPlatformPC, kPlatformDOS, kPlatformXbox360,
+  static const std::vector<std::string> order = {kPlatformPC, kPlatformDOS, kPlatformWin16, kPlatformXbox360,
                                                   kPlatformXbox, kPlatformPS3};
   return order;
 }
@@ -35,6 +36,7 @@ inline const wchar_t* platform_label(const std::string& id) {
   if (id == kPlatformXbox360) return L"X360";
   if (id == kPlatformXbox) return L"XBOX";
   if (id == kPlatformDOS) return L"DOS";
+  if (id == kPlatformWin16) return L"WIN 3.x";
   return L"PC";
 }
 
