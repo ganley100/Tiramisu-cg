@@ -1244,12 +1244,13 @@ inline steam_grid steam_grid_get(int sel_pos) {
     g.tile_w = (g_w - 2.0f * g.x0 - (float)(g.cols - 1) * g.gap) / (float)g.cols;
     g.tile_h = g.tile_w * 215.0f / 460.0f;
   } else {
-    // Console categories: 7 tall box-art covers (2:3) per row, two rows.
-    g.cols = 7;
-    g.gap = sx(26.0f);
-    g.vgap = sy(22.0f);
-    g.tile_h = sy(214.0f);
-    g.tile_w = g.tile_h * 2.0f / 3.0f;
+    // Icon grid: each game is its exe icon at actual size (32x32 at 1080p),
+    // packed 20 to a row like a Windows desktop.
+    g.cols = 20;
+    g.gap = sx(12.0f);
+    g.vgap = sy(12.0f);
+    g.tile_w = (g_w - 2.0f * g.x0 - (float)(g.cols - 1) * g.gap) / (float)g.cols;
+    g.tile_h = std::min(g.tile_w, sy(64.0f));
   }
   const float bottom = sy(640.0f);  // the title strip starts here
   g.rows_vis = std::max(1, (int)((bottom - g.y0 + g.vgap) / (g.tile_h + g.vgap)));
@@ -1333,12 +1334,12 @@ void draw_steam_grid(const std::vector<int>& view) {
       float w = G.tile_w, h = G.tile_h;
       const D2D1_COLOR_F acc = platform_rgb(g_games[i].platform);
       // Icon only: the game's own exe icon, alone and centered in its cell -
-      // no tile, no cover, no badges. Every icon is the same size (a 32x32
-      // icon at a whole multiple, pixel-sharp; any other size scaled to
-      // match). Selection highlights just the icon.
-      const float side = 32.0f * std::max(1.0f, std::floor(std::min(w, h) * 0.6f / 32.0f));
+      // no tile, no cover, no badges. Every icon is drawn at 32x32 (larger
+      // icons scaled down). Selection puts a small box around the icon.
+      // Actual size: 32 px at 1080p (a whole multiple at higher resolutions).
+      const float side = 32.0f * std::max(1.0f, std::floor(g_h / 1080.0f + 0.5f));
       const float ix = std::floor(x + (w - side) * 0.5f), iy = std::floor(y + (h - side) * 0.5f);
-      const float pad = sc(6.0f), rad = sc(6.0f);
+      const float pad = sc(4.0f), rad = sc(4.0f);
       if (is_sel) {
         fill_rrect(ix - pad, iy - pad, side + pad * 2, side + pad * 2, rad, tmp_brush(acc, 0.22f));
         for (int k = 3; k >= 1; --k)  // soft glow
@@ -1364,7 +1365,7 @@ void draw_steam_grid(const std::vector<int>& view) {
         wchar_t letter[2] = {L'?', 0};
         for (wchar_t ch : g_games[i].name)
           if (iswalnum(ch)) { letter[0] = (wchar_t)towupper(ch); break; }
-        text_out_line(g_f_body, ix, iy, side, side, letter, g_br_white,
+        text_out_line(g_f_small, ix, iy, side, side, letter, g_br_white,
                       DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
       }
     }
