@@ -5,6 +5,7 @@
 //   GET  /                                      -> Mobile + Desktop Web Dashboard
 //   GET  /games                                 -> JSON array of games + exes + config
 //   GET  /api/status                            -> JSON live status & upload progress
+//   POST /api/cover-url/<name> (body: image link) -> Set a game's cover from a link
 //   GET  /api/logs                              -> Tail of tiramisu.log
 //   GET  /api/backup-saves                      -> Download .zip of drive_c + profiles + settings
 //   POST /api/restore-saves                     -> Restore drive_c + profiles + settings from .zip
@@ -2133,6 +2134,43 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
 #endif
     respond(s, "404 Not Found", "text/plain", "no cover");
     return false;
+  }
+
+  // POST /api/cover-url/<name>, body = an image link: the cover from that link
+  if (strcmp(method, "POST") == 0 && url_path.rfind("/api/cover-url/", 0) == 0) {
+#ifdef TIRAMISU_UWP_HOST
+    std::string name;
+    if (!sanitize_game_name(url_decode(url_path.substr(15), false), &name) ||
+        content_len == 0 || content_len > 4096) {
+      respond(s, "400 Bad Request", "text/plain", "bad cover link request");
+      return false;
+    }
+    if (expect_100) send_all(s, "HTTP/1.1 100 Continue\r\n\r\n", 25);
+    std::string body;
+    size_t take_pre = std::min<size_t>(pre_len, (size_t)content_len);
+    if (take_pre) body.append(pre, take_pre);
+    char btmp[1024];
+    while (body.size() < content_len && !g_stop) {
+      int n = recv(s, btmp, (int)std::min<uint64_t>(content_len - body.size(), sizeof(btmp)), 0);
+      if (n <= 0) break;
+      body.append(btmp, (size_t)n);
+    }
+    while (!body.empty() && (body.back() == '\n' || body.back() == '\r' || body.back() == ' '))
+      body.pop_back();
+    while (!body.empty() && body.front() == ' ') body.erase(0, 1);
+    std::string err;
+    if (!body.empty()) {
+      if (cover_art_save_from_url(name, body, &err)) {
+        respond(s, "200 OK", "application/json", "{\"ok\":true}");
+        return false;
+      }
+    }
+    respond(s, "400 Bad Request", "text/plain", err.empty() ? "no link" : err.c_str());
+    return false;
+#else
+    respond(s, "400 Bad Request", "text/plain", "not available");
+    return false;
+#endif
   }
 
   if ((strcmp(method, "PUT") == 0 || strcmp(method, "POST") == 0) &&

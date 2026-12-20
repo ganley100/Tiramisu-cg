@@ -21,6 +21,9 @@ void cover_art_request(const std::string& game_name,
                        const std::string& platform = "pc");
 
 // Save custom uploaded cover bytes (JPEG/PNG) to disk and decode immediately.
+// Download an image link (pasted on the web page) and save it as the cover.
+bool cover_art_save_from_url(const std::string& game_name, const std::string& url,
+                             std::string* err);
 bool cover_art_save_bytes(const std::string& game_name, const uint8_t* data,
                           size_t len);
 

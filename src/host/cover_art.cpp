@@ -1259,6 +1259,7 @@ bool cover_art_save_bytes(const std::string& game_name, const uint8_t* data,
   std::vector<uint8_t> bgra;
   unsigned w = 0, h = 0;
   if (!decode_to_bgra(data, len, &bgra, &w, &h)) return false;
+  portrait_from_wide(&bgra, &w, &h);
 
   std::string save_path;
   {
@@ -1285,6 +1286,36 @@ bool cover_art_save_bytes(const std::string& game_name, const uint8_t* data,
     e.version++;
     if (!save_path.empty()) e.disk_path = save_path;
   }
+  return true;
+}
+
+// A cover from a link the user pasted on the web page (any image URL: a
+// SteamDB asset, Steam's CDN, SteamGridDB...). Downloaded here, then saved
+// exactly like an uploaded cover.
+bool cover_art_save_from_url(const std::string& game_name, const std::string& url,
+                             std::string* err) {
+  if (url.rfind("https://", 0) != 0 && url.rfind("http://", 0) != 0) {
+    if (err) *err = "the link must start with https://";
+    return false;
+  }
+  if (url.size() > 2048 || url.find_first_of(" \r\n\t") != std::string::npos) {
+    if (err) *err = "that does not look like a link";
+    return false;
+  }
+  std::vector<uint8_t> bytes;
+  if (!http_get_bytes(url, &bytes) || bytes.empty()) {
+    if (err) *err = "could not download that link";
+    return false;
+  }
+  if (bytes.size() > 16u * 1024 * 1024) {
+    if (err) *err = "that image is over 16 MB";
+    return false;
+  }
+  if (!cover_art_save_bytes(game_name, bytes.data(), bytes.size())) {
+    if (err) *err = "the link is not a JPEG or PNG image (copy the image's own address)";
+    return false;
+  }
+  log_line(("cover_art: cover for " + game_name + " set from a pasted link").c_str());
   return true;
 }
 
