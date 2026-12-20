@@ -47,6 +47,10 @@ bool cover_art_get_header_bgra(const std::string& game_name,
 
 // Square Library tile (SteamGridDB 1024x1024 / 512x512, or a square.jpg/.png
 // in the game folder). No fallback here: the UI crops the poster when absent.
+// The game's own exe icon (read from the exe's resources on a worker).
+void cover_art_request_icon(const std::string& game_name, const std::string& exe_path);
+bool cover_art_get_icon_bgra(const std::string& game_name, std::vector<uint8_t>* out_bgra,
+                             unsigned* out_w, unsigned* out_h, uint64_t* out_version);
 bool cover_art_get_square_bgra(const std::string& game_name,
                                std::vector<uint8_t>* out_bgra, unsigned* out_w,
                                unsigned* out_h, uint64_t* out_version);

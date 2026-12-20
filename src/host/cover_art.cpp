@@ -7,6 +7,7 @@
 #include "platforms.h"
 #include "settings.h"
 #include "steamgriddb.h"
+#include "exe_icon.h"
 #include "vendor/stb_image.h"
 
 #include <windows.h>
@@ -1201,6 +1202,12 @@ void cover_worker_loop() {
 
 } // namespace
 
+// For exe_icon.cpp (PNG-compressed icon images).
+bool cover_art_decode_image(const uint8_t* d, size_t n, std::vector<uint8_t>* out,
+                            unsigned* w, unsigned* h) {
+  return decode_to_bgra(d, n, out, w, h);
+}
+
 void cover_art_reset_queue() {
   std::lock_guard<std::mutex> lk(g_mu);
   g_queued.clear();
@@ -1395,6 +1402,63 @@ std::string cover_art_disk_path(const std::string& game_name) {
     }
   }
   return {};
+}
+
+// ---- The game's own exe icon (Library tab tiles) ----
+namespace {
+std::unordered_map<std::string, cover_entry> g_icon_cache;
+std::deque<std::pair<std::string, std::string>> g_icon_jobs;  // name, exe path
+std::unordered_map<std::string, std::string> g_icon_done;     // key -> exe path read
+bool g_icon_worker = false;
+
+void icon_worker() {
+  while (true) {
+    std::pair<std::string, std::string> job;
+    {
+      std::lock_guard<std::mutex> lk(g_mu);
+      if (g_icon_jobs.empty()) {
+        g_icon_worker = false;
+        return;
+      }
+      job = std::move(g_icon_jobs.front());
+      g_icon_jobs.pop_front();
+    }
+    std::vector<uint8_t> bgra;
+    unsigned w = 0, h = 0;
+    if (!exe_icon_bgra(job.second, &bgra, &w, &h)) continue;
+    std::lock_guard<std::mutex> lk(g_mu);
+    auto& e = g_icon_cache[lower_key(job.first)];
+    e.bgra = std::move(bgra);
+    e.w = w;
+    e.h = h;
+    e.version++;
+  }
+}
+}  // namespace
+
+void cover_art_request_icon(const std::string& game_name, const std::string& exe_path) {
+  if (game_name.empty() || exe_path.empty()) return;
+  std::lock_guard<std::mutex> lk(g_mu);
+  std::string& done = g_icon_done[lower_key(game_name)];
+  if (done == exe_path) return;  // already read (or queued) for this exe
+  done = exe_path;
+  g_icon_jobs.emplace_back(game_name, exe_path);
+  if (!g_icon_worker) {
+    g_icon_worker = true;
+    std::thread(icon_worker).detach();
+  }
+}
+
+bool cover_art_get_icon_bgra(const std::string& game_name, std::vector<uint8_t>* out_bgra,
+                             unsigned* out_w, unsigned* out_h, uint64_t* out_version) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  auto it = g_icon_cache.find(lower_key(game_name));
+  if (it == g_icon_cache.end() || it->second.bgra.empty()) return false;
+  if (out_version) *out_version = it->second.version;
+  if (out_w) *out_w = it->second.w;
+  if (out_h) *out_h = it->second.h;
+  if (out_bgra) *out_bgra = it->second.bgra;
+  return true;
 }
 
 } // namespace longan

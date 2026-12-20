@@ -663,6 +663,8 @@ void scan_game_entry(
       if (sf >> v) appid = static_cast<uint32_t>(v);
     }
     cover_art_request(ge.name, ge.dir, appid);
+    if (!ge.exe.empty() && ge.image.empty())
+      cover_art_request_icon(ge.name, ge.dir + "\\" + ge.exe);
   }
   games.push_back(std::move(ge));
 }

@@ -83,6 +83,7 @@ std::unordered_map<std::string, gpu_cover> g_cover_bmps;
 std::unordered_map<std::string, gpu_cover> g_hero_bmps;
 std::unordered_map<std::string, gpu_cover> g_square_bmps;  // Library square tiles
 std::unordered_map<std::string, gpu_cover> g_header_bmps;  // 460x215 Steam headers
+std::unordered_map<std::string, gpu_cover> g_icon_bmps;    // the game exe's own icon
 ID2D1Bitmap* g_boot_bmp = nullptr;
 uint64_t g_boot_frame_ver = 0;
 
@@ -691,6 +692,35 @@ ID2D1Bitmap* get_square_bitmap(const std::string& key_utf8) {
   if (SUCCEEDED(g_ctx->CreateBitmap(D2D1::SizeU(w, h), bgra.data(), w * 4,
                                     props, &bmp))) {
     auto& entry = g_square_bmps[key_utf8];
+    if (entry.bmp) entry.bmp->Release();
+    entry.bmp = bmp;
+    entry.version = ver;
+    entry.w = w;
+    entry.h = h;
+    return bmp;
+  }
+  return nullptr;
+}
+
+// The game exe's own icon (nullptr when it has none / not read yet).
+ID2D1Bitmap* get_icon_bitmap(const std::string& key_utf8) {
+  if (key_utf8.empty() || !g_ctx) return nullptr;
+  std::vector<uint8_t> bgra;
+  unsigned w = 0, h = 0;
+  uint64_t ver = 0;
+  auto it = g_icon_bmps.find(key_utf8);
+  if (!cover_art_get_icon_bgra(key_utf8, nullptr, &w, &h, &ver))
+    return (it != g_icon_bmps.end()) ? it->second.bmp : nullptr;
+  if (it != g_icon_bmps.end() && it->second.bmp && it->second.version == ver &&
+      it->second.w == w && it->second.h == h)
+    return it->second.bmp;
+  if (!cover_art_get_icon_bgra(key_utf8, &bgra, &w, &h, &ver) || w == 0 || h == 0)
+    return nullptr;
+  D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+      D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+  ID2D1Bitmap* bmp = nullptr;
+  if (SUCCEEDED(g_ctx->CreateBitmap(D2D1::SizeU(w, h), bgra.data(), w * 4, props, &bmp))) {
+    auto& entry = g_icon_bmps[key_utf8];
     if (entry.bmp) entry.bmp->Release();
     entry.bmp = bmp;
     entry.version = ver;
@@ -1310,6 +1340,41 @@ void draw_steam_grid(const std::vector<int>& view) {
       }
       const std::string& key = g_games[i].key_utf8;
       const bool banner = lib_banner_mode();
+      // The game's own exe icon: centered on a dark tile, the name under it
+      // (a game with no icon, or a console title, keeps its cover)
+      if (ID2D1Bitmap* ico = get_icon_bitmap(key)) {
+        const float rad = sc(5.0f);
+        fill_rrect(x, y, w, h, rad, steam_brush(kSteamTop));
+        fill_rrect(x, y, w, h, rad, tmp_brush(acc, 0.10f));
+        const D2D1_SIZE_U px = ico->GetPixelSize();
+        float side = w * 0.62f;
+        // small icons stay sharp: whole multiples of their pixel size
+        if (px.width && px.width < 128) {
+          const float k = std::max(1.0f, std::floor(side / (float)px.width));
+          side = (float)px.width * k;
+        }
+        const float ix = x + (w - side) * 0.5f, iy = y + h * 0.40f - side * 0.5f;
+        g_ctx->DrawBitmap(ico, D2D1::RectF(ix, iy, ix + side, iy + side), 1.0f,
+                          px.width >= 128 ? D2D1_BITMAP_INTERPOLATION_MODE_LINEAR
+                                          : D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+        text_out_line(g_f_body, x + sx(6.0f), y + h * 0.72f, w - sx(12.0f), h * 0.24f,
+                      g_games[i].name.c_str(), g_br_white, DWRITE_TEXT_ALIGNMENT_CENTER,
+                      DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
+        if (g_games[i].is_external) {
+          fill_rrect(x + w - sx(44.0f), y + h - sy(24.0f), sx(38.0f), sy(18.0f), sy(4.0f),
+                     steam_brush(kSteamTop));
+          text_out_line(g_f_btn, x + w - sx(44.0f), y + h - sy(24.0f), sx(38.0f), sy(18.0f),
+                        L"USB", g_br_white, DWRITE_TEXT_ALIGNMENT_CENTER,
+                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+        if (is_sel)
+          stroke_rrect(x - sc(1.5f), y - sc(1.5f), w + sc(3.0f), h + sc(3.0f), rad + sc(1.5f),
+                       tmp_brush(acc), sc(3.5f));
+        else
+          stroke_rrect(x, y, w, h, rad, tmp_brush(acc, ptr_in(x, y, w, h) ? 0.9f : 0.35f),
+                       sc(1.5f));
+        continue;
+      }
       ID2D1Bitmap* hdr = banner ? get_header_bitmap(key) : nullptr;
       ID2D1Bitmap* cov = hdr ? nullptr : get_cover_bitmap(key);
       ID2D1Bitmap* hero = (cov || hdr) ? nullptr : get_hero_bitmap(key);
