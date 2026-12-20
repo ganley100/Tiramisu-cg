@@ -159,6 +159,11 @@ void scan_compat_stream(std::istream& f, char* out, unsigned cap) {
   }
   uint32_t e_lfanew = 0;
   memcpy(&e_lfanew, hdr + 0x3C, 4);
+  if (e_lfanew + 2 <= got && hdr[e_lfanew] == 'N' && hdr[e_lfanew + 1] == 'E') {
+    // NE: a 16-bit Windows (3.x) program. Listed with its icon; there is no
+    // 16-bit engine yet, so it cannot start.
+    snprintf(out, cap, "Windows 16-bit (not supported yet)"); return;
+  }
   if (e_lfanew + 24 > got || hdr[e_lfanew] != 'P' || hdr[e_lfanew + 1] != 'E') {
     snprintf(out, cap, "compat: PE signature missing"); return;
   }

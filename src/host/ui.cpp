@@ -1340,26 +1340,19 @@ void draw_steam_grid(const std::vector<int>& view) {
       }
       const std::string& key = g_games[i].key_utf8;
       const bool banner = lib_banner_mode();
-      // The game's own exe icon: centered on a dark tile, the name under it
-      // (a game with no icon, or a console title, keeps its cover)
+      // The game's own exe icon, alone and centered: every icon is drawn at
+      // the same size (a 32x32 icon at a whole multiple, pixel-sharp; any
+      // other size scaled to match)
       if (ID2D1Bitmap* ico = get_icon_bitmap(key)) {
         const float rad = sc(5.0f);
         fill_rrect(x, y, w, h, rad, steam_brush(kSteamTop));
         fill_rrect(x, y, w, h, rad, tmp_brush(acc, 0.10f));
         const D2D1_SIZE_U px = ico->GetPixelSize();
-        float side = w * 0.62f;
-        // small icons stay sharp: whole multiples of their pixel size
-        if (px.width && px.width < 128) {
-          const float k = std::max(1.0f, std::floor(side / (float)px.width));
-          side = (float)px.width * k;
-        }
-        const float ix = x + (w - side) * 0.5f, iy = y + h * 0.40f - side * 0.5f;
+        const float side = 32.0f * std::max(1.0f, std::floor(G.tile_w * 0.6f / 32.0f));
+        const float ix = std::floor(x + (w - side) * 0.5f), iy = std::floor(y + (h - side) * 0.5f);
         g_ctx->DrawBitmap(ico, D2D1::RectF(ix, iy, ix + side, iy + side), 1.0f,
-                          px.width >= 128 ? D2D1_BITMAP_INTERPOLATION_MODE_LINEAR
-                                          : D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
-        text_out_line(g_f_body, x + sx(6.0f), y + h * 0.72f, w - sx(12.0f), h * 0.24f,
-                      g_games[i].name.c_str(), g_br_white, DWRITE_TEXT_ALIGNMENT_CENTER,
-                      DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
+                          px.width <= 32 ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+                                         : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
         if (g_games[i].is_external) {
           fill_rrect(x + w - sx(44.0f), y + h - sy(24.0f), sx(38.0f), sy(18.0f), sy(4.0f),
                      steam_brush(kSteamTop));

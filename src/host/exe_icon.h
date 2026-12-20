@@ -1,6 +1,6 @@
-// Extract a Windows executable's own icon (its first RT_GROUP_ICON, largest
-// image) as premultiplied BGRA. Reads only the PE headers and the resource
-// section with seeks, so a 100 MB game exe costs a few KB of I/O.
+// Extract a Windows executable's own icon (its first RT_GROUP_ICON: the 32x32
+// image, else the largest; PE and 16-bit NE) as premultiplied BGRA. Reads only
+// the headers and resources with seeks, so a 100 MB game exe costs a few KB.
 #pragma once
 #include <cstdint>
 #include <string>

@@ -137,6 +137,58 @@ bool icon_image_to_bgra(const uint8_t* d, size_t n, std::vector<uint8_t>* bgra, 
   return true;
 }
 
+namespace {
+// The best entry of a GRPICONDIR (PE: 14-byte entries, NE: same layout):
+// a 32x32 image when there is one (deepest colour), else the largest.
+int pick_icon(const std::vector<uint8_t>& grp) {
+  if (grp.size() < 6) return -1;
+  const unsigned count = grp[4] | (grp[5] << 8);
+  int best_id = -1, best_score = -1;
+  for (unsigned i = 0; i < count && 6 + i * 14 + 14 <= grp.size(); ++i) {
+    const uint8_t* e = &grp[6 + i * 14];
+    const int ew = e[0] ? e[0] : 256, eh = e[1] ? e[1] : 256;
+    int bits = e[6] | (e[7] << 8);
+    if (!bits && e[2]) bits = e[2] <= 2 ? 1 : e[2] <= 16 ? 4 : 8;  // colour count
+    const int score = (ew == 32 && eh == 32 ? 1000000 : 0) + ew * 64 + bits;
+    if (score > best_score) { best_score = score; best_id = e[12] | (e[13] << 8); }
+  }
+  return best_id;
+}
+
+// NE (16-bit Windows): resource table of (type, count, entries) blocks;
+// offsets and lengths are in units of 1 << align_shift.
+bool ne_resource(pe_file& pe, long long ne, uint16_t type, int id, std::vector<uint8_t>* out) {
+  bool ok = true;
+  const long long rt = ne + pe.u16(ne + 0x24, &ok);
+  const unsigned shift = pe.u16(rt, &ok);
+  if (!ok || shift > 16) return false;
+  long long p = rt + 2;
+  for (int guard = 0; guard < 256; ++guard) {
+    const uint16_t t = pe.u16(p, &ok);
+    if (!ok || t == 0) return false;
+    const uint16_t count = pe.u16(p + 2, &ok);
+    if (!ok || count > 4096) return false;
+    const long long entries = p + 8;
+    if (t == (0x8000 | type)) {
+      for (uint16_t i = 0; i < count; ++i) {
+        const long long e = entries + i * 12;
+        const uint16_t rid = pe.u16(e + 6, &ok);
+        if (!ok) return false;
+        if (id >= 0 && rid != (0x8000 | id)) continue;
+        const long long off = (long long)pe.u16(e, &ok) << shift;
+        const long long len = (long long)pe.u16(e + 2, &ok) << shift;
+        if (!ok || len <= 0 || len > 1024 * 1024) return false;
+        out->resize((size_t)len);
+        return pe.read(off, out->data(), (size_t)len);
+      }
+      return false;
+    }
+    p = entries + (long long)count * 12;
+  }
+  return false;
+}
+}  // namespace
+
 bool exe_icon_bgra(const std::string& exe_path, std::vector<uint8_t>* bgra, unsigned* w,
                    unsigned* h) {
   pe_file pe;
@@ -147,6 +199,13 @@ bool exe_icon_bgra(const std::string& exe_path, std::vector<uint8_t>* bgra, unsi
   bool ok = true;
   if (pe.u16(0, &ok) != 0x5A4D || !ok) return false;
   const long long nt = pe.u32(0x3C, &ok);
+  if (ok && pe.u16(nt, &ok) == 0x454E) {  // "NE": 16-bit Windows
+    std::vector<uint8_t> grp, img;
+    if (!ne_resource(pe, nt, 14 /*RT_GROUP_ICON*/, -1, &grp)) return false;
+    const int id = pick_icon(grp);
+    if (id < 0 || !ne_resource(pe, nt, 3 /*RT_ICON*/, id, &img)) return false;
+    return icon_image_to_bgra(img.data(), img.size(), bgra, w, h);
+  }
   if (!ok || pe.u32(nt, &ok) != 0x00004550u) return false;
   const uint16_t nsec = pe.u16(nt + 6, &ok), optsz = pe.u16(nt + 20, &ok);
   const uint16_t magic = pe.u16(nt + 24, &ok);
@@ -166,14 +225,7 @@ bool exe_icon_bgra(const std::string& exe_path, std::vector<uint8_t>* bgra, unsi
   // the first icon group (the exe's own icon in Explorer), any id
   std::vector<uint8_t> grp;
   if (!resource_bytes(pe, base, 14 /*RT_GROUP_ICON*/, -1, &grp) || grp.size() < 6) return false;
-  const unsigned count = grp[4] | (grp[5] << 8);
-  int best_id = -1, best_score = -1;
-  for (unsigned i = 0; i < count && 6 + i * 14 + 14 <= grp.size(); ++i) {
-    const uint8_t* e = &grp[6 + i * 14];
-    const int ew = e[0] ? e[0] : 256, bits = e[6] | (e[7] << 8);
-    const int score = ew * 64 + bits;  // biggest, then deepest colour
-    if (score > best_score) { best_score = score; best_id = e[12] | (e[13] << 8); }
-  }
+  const int best_id = pick_icon(grp);
   if (best_id < 0) return false;
   std::vector<uint8_t> img;
   if (!resource_bytes(pe, base, 3 /*RT_ICON*/, best_id, &img)) return false;
