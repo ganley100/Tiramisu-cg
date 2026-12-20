@@ -654,6 +654,14 @@ bool install_offline(uint64_t id, std::string title, const std::string& games_di
 
 // An older-format (generation 1) GOG build: files are byte ranges of one
 // uncompressed main.bin per product, fetched with HTTP Range requests.
+// An older version's publish date (YYYY-MM-DD -> .tiramisu\build_date.txt,
+// YYYYMMDD): its cover art comes from back then (cover_art.cpp).
+static void write_build_date(const std::string& dir, const std::string& date) {
+  std::string d;
+  for (char c : date) if (c >= '0' && c <= '9') d += c;
+  if (d.size() == 8) write_file(dir + "\\.tiramisu\\build_date.txt", d + "\n");
+}
+
 void install_v1(uint64_t id, const gog::build_entry& b, uint64_t addon, bool own_game,
                 std::string title, const std::string& games_dir, const std::string& tok,
                 const std::function<void()>& on_done,
@@ -720,6 +728,7 @@ void install_v1(uint64_t id, const gog::build_entry& b, uint64_t addon, bool own
   if (!variant.empty()) write_file(dir + "\\.tiramisu\\gog_variant.txt", variant);
   write_file(dir + "\\.tiramisu\\gog_install_pending", "1\n");
   write_file(dir + "\\.tiramisu\\gog_source.txt", "GOG build " + b.build_id + " (older format)\n");
+  if (own_game) write_build_date(dir, b.date);
 
   uint64_t done = 0, last_ms = 0;
   std::string current;
@@ -885,6 +894,7 @@ void install_worker(uint64_t id, std::function<void()> on_done, uint64_t addon,
   write_file(dir + "\\.tiramisu\\gog_product.txt", std::to_string(tile_product) + "\n");
   if (!variant.empty()) write_file(dir + "\\.tiramisu\\gog_variant.txt", variant);
   write_file(dir + "\\.tiramisu\\gog_install_pending", "1\n");
+  if (!build_id.empty()) write_build_date(dir, chosen->date);
 
   uint64_t done = 0;
   auto progress = [&](const std::string& what) {

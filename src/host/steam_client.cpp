@@ -1168,7 +1168,8 @@ bool depot_file_has_complete_chunks(depot_file_t* file) {
 
 bool parse_manifest_blob(const std::vector<uint8_t>& blob,
                          const uint8_t depot_key[32],
-                         std::vector<depot_file_t>* files, std::string* err) {
+                         std::vector<depot_file_t>* files, std::string* err,
+                         uint32_t* created = nullptr) {
   std::vector<uint8_t> inner;
   if (blob.size() >= 2 && blob[0] == 'P' && blob[1] == 'K') {
     if (!decompress_steam_payload(blob.data(), blob.size(), 0, &inner, err))
@@ -1199,6 +1200,10 @@ bool parse_manifest_blob(const std::vector<uint8_t>& blob,
           uint64_t v = 0;
           mr.read_varint(&v);
           filenames_encrypted = (v != 0);
+        } else if (f == 3 && wt == 0) {  // creation_time (unix seconds)
+          uint64_t v = 0;
+          mr.read_varint(&v);
+          if (created) *created = (uint32_t)v;
         } else {
           mr.skip(wt);
         }
@@ -2482,6 +2487,7 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
       }
 
       std::vector<depot_download_t> downloads;
+      uint32_t build_created = 0;  // newest depot manifest's creation time
       for (auto depot : content.depots) {
         const uint32_t depot_id = depot.id;
         auto fail_depot = [&](const std::string& msg) {
@@ -2660,9 +2666,12 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
         if (manifest_blob.empty()) return fail_depot("manifest CDN failed: " + dl_err);
 
         std::string perr;
-        if (!parse_manifest_blob(manifest_blob, download.key.data(), &download.files, &perr)) {
+        uint32_t created = 0;
+        if (!parse_manifest_blob(manifest_blob, download.key.data(), &download.files, &perr,
+                                 &created)) {
           return fail_depot("manifest parse failed: " + perr);
         }
+        build_created = std::max(build_created, created);
 
         downloads.push_back(std::move(download));
       }
@@ -2836,6 +2845,18 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
       if (separate) {
         std::ofstream bf(install_dir + "\\.tiramisu\\steam_branch.txt", std::ios::trunc);
         bf << branch << '\n';
+      }
+      // the build's date (YYYYMMDD): an old build gets the cover art of its day
+      if (separate && build_created) {
+        CreateDirectoryA((install_dir + "\\.tiramisu").c_str(), nullptr);
+        const time_t t = (time_t)build_created;
+        struct tm tmv {};
+        gmtime_s(&tmv, &t);
+        char d[16];
+        strftime(d, sizeof(d), "%Y%m%d", &tmv);
+        std::ofstream df(install_dir + "\\.tiramisu\\build_date.txt", std::ios::trunc);
+        df << d << '\n';
+        log_line(("steam_dl[" + std::to_string(app_id) + "]: build dated " + d).c_str());
       }
       std::ofstream appid_file(install_dir + "\\steam_appid.txt", std::ios::trunc);
       appid_file << app_id << '\n';

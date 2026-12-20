@@ -642,7 +642,28 @@ void cover_worker_loop() {
     // GOG games: art by their GOG product id, never a Steam search by name
     const uint64_t gog_id = job.platform == kPlatformPC ? gog_product_of(job.game_dir) : 0;
     if (gog_id) reset_gog_art_once(job.game_name, job.game_dir);
-    const bool have_cover = try_load_local_cover(job.game_name, job.game_dir);
+    // An older version (a Steam build / branch, a GOG older build) gets the
+    // cover art from its own day: .tiramisu\build_date.txt (YYYYMMDD) is
+    // written at install; without one the earliest art on record is used.
+    std::string era_when;
+    bool old_version = false;
+    std::string era_marker;
+    if (!job.game_dir.empty()) {
+      std::ifstream bd(job.game_dir + "\\.tiramisu\\build_date.txt");
+      std::string d;
+      if (bd >> d && d.size() == 8 && d.find_first_not_of("0123456789") == std::string::npos)
+        era_when = d;
+      old_version = !era_when.empty() ||
+                    GetFileAttributesA((job.game_dir + "\\.tiramisu\\steam_branch.txt").c_str()) !=
+                        INVALID_FILE_ATTRIBUTES;
+      if (old_version && era_when.empty()) era_when = "20050101";
+      std::lock_guard<std::mutex> lk(g_mu);
+      if (old_version && !g_covers_dir.empty())
+        era_marker = g_covers_dir + "\\" + sanitize_key(job.game_name) + "_era.txt";
+    }
+    const bool era_pending = !era_marker.empty() &&
+        GetFileAttributesA(era_marker.c_str()) == INVALID_FILE_ATTRIBUTES;
+    const bool have_cover = !era_pending && try_load_local_cover(job.game_name, job.game_dir);
     const bool have_hero = try_load_local_hero(job.game_name, job.game_dir);
     const bool have_square = try_load_local_square(job.game_name, job.game_dir);
     // Square tiles only come from SteamGridDB, so without a key they are
@@ -675,7 +696,10 @@ void cover_worker_loop() {
       }
       return sgdb_id;
     };
-    if (resolved_id == 0 && on_steam) {
+    // a GOG older version: its Steam app id, only to find the Steam art of
+    // that day in the Internet Archive (never kept as the game's app id)
+    const bool era_lookup = gog_id && era_pending;
+    if (resolved_id == 0 && (on_steam || era_lookup)) {
       // a tagged version ("... (Legacy)") uses the game's own art
       std::string term = clean_search_name(parse_game_version(job.game_name).base);
       std::string escaped;
@@ -718,6 +742,12 @@ void cover_worker_loop() {
         } catch (...) {
         }
       }
+    }
+
+    uint32_t era_appid = resolved_id;
+    if (gog_id) {
+      resolved_id = 0;
+      fallback_img_url.clear();
     }
 
     // Persist resolved real Steam AppID (replacing missing or 480 placeholder)
@@ -826,8 +856,53 @@ void cover_worker_loop() {
 
       std::vector<uint8_t> img_bytes;
       bool got_poster = false;
+      // 0) an older version: the art of its day from the Internet Archive -
+      //    the 600x900 poster saved closest to the build date (Steam has had
+      //    posters since 2019), else the Steam banner of that day, which
+      //    store_decoded_cover turns into a portrait card
+      if (era_pending && era_appid) {
+        const std::string id_s = std::to_string(era_appid);
+        auto wayback = [&](const char* file) -> bool {
+          std::string best_url, best_ts;
+          for (const char* host : {"cdn.akamai.steamstatic.com", "steamcdn-a.akamaihd.net",
+                                   "shared.fastly.steamstatic.com/store_item_assets",
+                                   "cdn.cloudflare.steamstatic.com"}) {
+            const std::string orig = std::string(host) + "/steam/apps/" + id_s + "/" + file;
+            std::vector<uint8_t> js;
+            if (!http_get_bytes("https://archive.org/wayback/available?url=" + orig +
+                                    "&timestamp=" + era_when, &js))
+              continue;
+            json::value v;
+            if (!json::parse(std::string(js.begin(), js.end()), &v)) continue;
+            const json::value& c = v["archived_snapshots"]["closest"];
+            const std::string ts = c["timestamp"].as_string();
+            if (!c["available"].as_bool() || c["status"].as_string() != "200" || ts.size() != 14)
+              continue;
+            auto dist = [&](const std::string& t) {
+              const double a = atof(t.substr(0, 8).c_str()), b = atof(era_when.c_str());
+              return a > b ? a - b : b - a;
+            };
+            if (best_ts.empty() || dist(ts) < dist(best_ts)) {
+              best_ts = ts;
+              best_url = "https://web.archive.org/web/" + ts + "id_/https://" + orig;
+            }
+          }
+          if (best_url.empty() || !http_get_bytes(best_url, &img_bytes) || img_bytes.size() < 1000) {
+            img_bytes.clear();
+            return false;
+          }
+          log_line(("cover_art: " + std::string(file) + " from " + best_ts.substr(0, 8) +
+                    " for the older version " + job.game_name + " (built " + era_when + ")")
+                       .c_str());
+          return true;
+        };
+        const bool poster_era = atoi(era_when.substr(0, 4).c_str()) >= 2019;
+        got_poster = (poster_era && (wayback("library_600x900_2x.jpg") ||
+                                     wayback("library_600x900.jpg"))) ||
+                     wayback("header.jpg");
+      }
       // a) Steam's own 600x900 poster
-      for (size_t i = 0; i < poster_urls; ++i) {
+      for (size_t i = 0; img_bytes.empty() && i < poster_urls; ++i) {
         if (http_get_bytes(urls[i], &img_bytes)) {
           got_poster = true;
           break;
@@ -919,6 +994,12 @@ void cover_worker_loop() {
         }
         store_decoded_cover(job.game_name, img_bytes.data(), img_bytes.size(),
                             save_path);
+        if (era_pending) {  // looked up once; the cached art is the era's (or today's)
+          if (FILE* mf = fopen(era_marker.c_str(), "wb")) {
+            fprintf(mf, "%s\n", era_when.c_str());
+            fclose(mf);
+          }
+        }
         char msg[192];
         snprintf(msg, sizeof(msg),
                  "cover_art: fetched %s %s (appid=%u, %zu bytes)",
