@@ -7,6 +7,7 @@
 #include "disc_media.h"
 
 #include "game_library.h"
+#include "../trt/iso.h"
 #include "host_log.h"
 #include "ui.h"
 
@@ -147,7 +148,8 @@ bool is_game_archive_ext(const std::string& low_name, std::string* out_kind) {
            low_name.compare(low_name.size() - n, n, ext) == 0;
   };
   if (ends(".zip")) { if (out_kind) *out_kind = "zip"; return true; }
-  if (ends(".iso") || ends(".img") || ends(".bin") || ends(".cue")) {
+  if (ends(".iso") || ends(".img") || ends(".bin") || ends(".cue") || ends(".mdf") ||
+      ends(".nrg")) {
     if (out_kind) *out_kind = "iso";
     return true;
   }
@@ -1013,14 +1015,30 @@ void usb_install_worker(webxfer_usb_item item, std::string target_name,
     }
   } else if (item.kind == "iso") {
     std::string ext = ".iso";
-    const size_t dot = item.path.rfind('.');
-    if (dot != std::string::npos) ext = lower_ascii(item.path.substr(dot));
+    std::string src_path = item.path;
+    size_t dot = src_path.rfind('.');
+    if (dot != std::string::npos) ext = lower_ascii(src_path.substr(dot));
+    // A .cue is only a text sheet: the disc itself is the track it names
+    // (the .bin). Copy that, so the digital copy works without the stick.
+    if (ext == ".cue" && !src_path.empty()) {
+      char track[1200] = {};
+      if (trt_iso_cue_track(src_path.c_str(), track, sizeof(track))) {
+        src_path = track;
+        dot = src_path.rfind('.');
+        ext = dot == std::string::npos ? ".bin" : lower_ascii(src_path.substr(dot));
+        total = 0;
+        WIN32_FILE_ATTRIBUTE_DATA fa{};
+        if (GetFileAttributesExW(host_u82ws(src_path).c_str(), GetFileExInfoStandard, &fa))
+          total = ((uint64_t)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+        log_line(("usb: " + item.path + " is a cue sheet - copying its disc track " + src_path).c_str());
+      }
+    }
     const std::string stage_iso = stage + "\\" + target_name + ext;
     const std::string dst_iso = g_games_dir + "\\" + target_name + ext;
     if (bfile && !item.win32_readable) {
       ok = broker_copy_file_stream(bfile, stage_iso, total, &done, target_name, &err);
-    } else if (!item.path.empty()) {
-      ok = win32_copy_file_progress(item.path, stage_iso, total, &done,
+    } else if (!src_path.empty()) {
+      ok = win32_copy_file_progress(src_path, stage_iso, total, &done,
                                     "Copying " + target_name, target_name + ext, &err);
     }
     if (ok) {

@@ -2266,7 +2266,8 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
         extension = xfer_lower(filename.substr(dot));
         filename.resize(dot);
       }
-      if (extension != ".iso" && extension != ".img" && extension != ".bin") {
+      if (extension != ".iso" && extension != ".img" && extension != ".bin" &&
+          extension != ".mdf" && extension != ".nrg") {
         extension = ".zip";
       }
       if (trim_ws(name).empty()) name = filename;

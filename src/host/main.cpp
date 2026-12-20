@@ -1147,7 +1147,8 @@ void rescan_one_game(const std::string& name) {
                                    const std::string tail =
                                        lower_ascii(ge.image.substr(gdir.size()));
                                    return tail == ".iso" || tail == ".bin" ||
-                                          tail == ".img";
+                                          tail == ".img" || tail == ".mdf" ||
+                                          tail == ".nrg";
                                  }
                                  return false;
                                }),
@@ -1156,7 +1157,7 @@ void rescan_one_game(const std::string& name) {
   if (attrs != INVALID_FILE_ATTRIBUTES)
     longan::scan_game_entry(g_games, groot, name,
                             (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0, 0, prev_choice);
-  for (const char* ext : {".iso", ".bin", ".img", ".cue"}) {
+  for (const char* ext : {".iso", ".bin", ".img", ".cue", ".mdf", ".nrg"}) {
     const std::string img = gdir + ext;
     DWORD ia = GetFileAttributesA(img.c_str());
     if (ia != INVALID_FILE_ATTRIBUTES &&
