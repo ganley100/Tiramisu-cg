@@ -38,6 +38,9 @@
   #include <stdexcept>
   #include "steam_client.h"
 #include "gog_client.h"
+#ifdef TIRAMISU_UWP_HOST
+#include "disc_install.h"
+#endif
   #include "vendor/qrcodegen.h"
   #include <winrt/base.h>
   #include <winrt/Windows.Foundation.h>
@@ -2136,6 +2139,51 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
     return false;
   }
 
+  // GET /api/discs: disc images on the Xbox drive and what installs them.
+  // POST /api/disc-install {"rel":..., "name":...}: unpack an InstallShield
+  // CD into a game folder (progress in /api/status download_phase).
+  if (strcmp(method, "GET") == 0 && url_path == "/api/discs") {
+#ifdef TIRAMISU_UWP_HOST
+    std::string j = "[";
+    for (const disc_image_info& d : disc_install_list(g_games_dir)) {
+      if (j.size() > 1) j += ",";
+      j += "{\"rel\":\"" + json_escape(d.rel) + "\",\"label\":\"" + json_escape(d.label) +
+           "\",\"installer\":\"" + json_escape(d.installer) + "\",\"bytes\":" +
+           std::to_string(d.bytes) + ",\"installed\":" + (d.installed ? "true" : "false") + "}";
+    }
+    j += "]";
+    respond(s, "200 OK", "application/json", j.c_str());
+#else
+    respond(s, "200 OK", "application/json", "[]");
+#endif
+    return false;
+  }
+  if (strcmp(method, "POST") == 0 && url_path == "/api/disc-install") {
+#ifdef TIRAMISU_UWP_HOST
+    std::string body;
+    if (content_len == 0 || content_len > 4096 ||
+        !recv_exact_all(s, pre, pre_len, content_len, &body)) {
+      respond(s, "400 Bad Request", "text/plain", "Invalid disc install request");
+      return false;
+    }
+    std::string rel, name, err;
+    parse_json_str_field(body, "rel", &rel);
+    parse_json_str_field(body, "name", &name);
+    if (!name.empty() && !sanitize_game_name(name, &name)) {
+      respond(s, "400 Bad Request", "text/plain", "Enter a valid game name");
+      return false;
+    }
+    if (!disc_install_start(g_games_dir, rel, name, &err)) {
+      respond(s, "409 Conflict", "text/plain", err.c_str());
+      return false;
+    }
+    respond(s, "202 Accepted", "application/json", "{\"ok\":true}");
+#else
+    respond(s, "400 Bad Request", "text/plain", "not available");
+#endif
+    return false;
+  }
+
   // POST /api/cover-url/<name>, body = an image link: the cover from that link
   if (strcmp(method, "POST") == 0 && url_path.rfind("/api/cover-url/", 0) == 0) {
 #ifdef TIRAMISU_UWP_HOST
@@ -3011,6 +3059,22 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
       last_upload = g.last_upload;
       last_error = g.last_error;
       download_phase = g_url_phase;
+#ifdef TIRAMISU_UWP_HOST
+      {
+        std::string dgame, derr;
+        if (disc_install_take_result(&dgame, &derr)) {
+          if (derr.empty()) {
+            g.last_upload = dgame + " installed from disc";
+            g.last_error.clear();
+            g.rescan_requested = true;
+            g.rescan_game = dgame;
+          } else {
+            g.last_error = dgame + ": " + derr;
+          }
+        }
+        if (download_phase.empty()) disc_install_phase(&download_phase);
+      }
+#endif
       if (download_phase.empty()) {
         std::lock_guard<std::mutex> ulk(g_usb_install_mu);
         if (g_usb_install_active.load() || g_usb_install_requested) {

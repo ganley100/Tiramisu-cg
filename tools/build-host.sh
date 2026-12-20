@@ -40,6 +40,10 @@ echo "Mono for UWP: $MONO_LIB"
 INNO_LIB="$("$here/third_party/innoextract-uwp/build.sh")" \
   || { echo "ERROR: innoextract for UWP build failed" >&2; exit 4; }
 echo "innoextract for UWP: $INNO_LIB"
+UNSHIELD_LIB="$("$here/third_party/unshield-uwp/build.sh")" \
+  || { echo "ERROR: unshield for UWP build failed" >&2; exit 4; }
+UNSHIELD_INC="$(dirname "$(dirname "$UNSHIELD_LIB")")/src/lib"
+echo "unshield for UWP: $UNSHIELD_LIB"
 
 bash "$here/third_party/mono-bridges/build-real-bridges.sh" --generate-only
 
@@ -86,10 +90,11 @@ UWP_OBJ_DIR="$out/obj" "$CB/scripts/build.sh" --uwp \
   -I third_party/mono/usr/include/mono-2.0 \
   -I third_party/faudio-src/include \
   -I third_party/faudio-src/src \
+  -I "$UNSHIELD_INC" \
   src/host/main.cpp src/host/game_library.cpp src/host/usb_storage.cpp src/host/disc_copy.cpp src/host/ps3_core.cpp src/host/portal_drop.cpp \
   src/host/host_log.cpp src/host/swapchain.cpp \
   src/host/ui.cpp src/host/webxfer.cpp src/host/audio.cpp src/host/settings.cpp \
-  src/host/crash_report.cpp src/host/steam_client.cpp src/host/gog_client.cpp src/host/steam_install.cpp src/host/cover_art.cpp src/host/exe_icon.cpp \
+  src/host/crash_report.cpp src/host/steam_client.cpp src/host/gog_client.cpp src/host/steam_install.cpp src/host/cover_art.cpp src/host/exe_icon.cpp src/host/disc_install.cpp \
   src/host/boot_anim.cpp src/host/console_detect.cpp src/host/x86_native_probe.cpp \
   src/trt/pe_loader.cpp src/trt/module_table.cpp src/trt/vfs.cpp src/trt/vfs_remote.cpp src/trt/iso.cpp \
   src/trt/dynamic_api.cpp src/trt/engine_synthesizer.cpp \
@@ -145,7 +150,7 @@ UWP_OBJ_DIR="$out/obj" "$CB/scripts/build.sh" --uwp \
   --link-arg d3d11.lib --link-arg d3d12.lib --link-arg dxgi.lib --link-arg xinput.lib \
   --link-arg d3dcompiler.lib --link-arg xaudio2_8.lib --link-arg ws2_32.lib \
   --link-arg mfplat.lib --link-arg mfreadwrite.lib --link-arg mfuuid.lib \
-  --link-arg bcrypt.lib --link-arg "$MONO_LIB" --link-arg "$INNO_LIB" \
+  --link-arg bcrypt.lib --link-arg "$MONO_LIB" --link-arg "$INNO_LIB" --link-arg "$UNSHIELD_LIB" \
   --link-arg /STACK:0x800000 \
   --link-arg "/DEF:$PWD/third_party/mono-bridges/host-bridges.def" \
   -- /MT /O2 "/clang:-march=${TRT_MARCH:-btver2}" /EHsc /DNDEBUG /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN \
