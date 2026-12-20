@@ -1244,13 +1244,13 @@ inline steam_grid steam_grid_get(int sel_pos) {
     g.tile_w = (g_w - 2.0f * g.x0 - (float)(g.cols - 1) * g.gap) / (float)g.cols;
     g.tile_h = g.tile_w * 215.0f / 460.0f;
   } else {
-    // Icon grid: each game is its exe icon at 2x (64 px at 1080p,
-    // pixel-sharp), 15 to a row.
-    g.cols = 15;
+    // Icon grid: each game is its exe icon at 4x (128 px at 1080p,
+    // pixel-sharp), 8 large icons to a row, three rows on screen.
+    g.cols = 8;
     g.gap = sx(12.0f);
-    g.vgap = sy(12.0f);
+    g.vgap = sy(14.0f);
     g.tile_w = (g_w - 2.0f * g.x0 - (float)(g.cols - 1) * g.gap) / (float)g.cols;
-    g.tile_h = std::min(g.tile_w, sy(84.0f));
+    g.tile_h = std::min(g.tile_w, sy(118.0f));
   }
   const float bottom = sy(640.0f);  // the title strip starts here
   g.rows_vis = std::max(1, (int)((bottom - g.y0 + g.vgap) / (g.tile_h + g.vgap)));
@@ -1336,10 +1336,10 @@ void draw_steam_grid(const std::vector<int>& view) {
       // Icon only: the game's own exe icon, alone and centered in its cell -
       // no tile, no cover, no badges. Every icon is drawn the same size
       // (32x32 icons doubled). Selection puts a small box around the icon.
-      // 2x: 64 px at 1080p (a whole multiple of 32 at any resolution).
-      const float side = 64.0f * std::max(1.0f, std::floor(g_h / 1080.0f + 0.5f));
+      // 4x: 128 px at 1080p (a whole multiple of 32 at any resolution).
+      const float side = 128.0f * std::max(1.0f, std::floor(g_h / 1080.0f + 0.5f));
       const float ix = std::floor(x + (w - side) * 0.5f), iy = std::floor(y + (h - side) * 0.5f);
-      const float pad = sc(4.0f), rad = sc(4.0f);
+      const float pad = sc(6.0f), rad = sc(8.0f);
       if (is_sel) {
         fill_rrect(ix - pad, iy - pad, side + pad * 2, side + pad * 2, rad, tmp_brush(acc, 0.22f));
         for (int k = 3; k >= 1; --k)  // soft glow
@@ -1365,7 +1365,7 @@ void draw_steam_grid(const std::vector<int>& view) {
         wchar_t letter[2] = {L'?', 0};
         for (wchar_t ch : g_games[i].name)
           if (iswalnum(ch)) { letter[0] = (wchar_t)towupper(ch); break; }
-        text_out_line(g_f_body, ix, iy, side, side, letter, g_br_white,
+        text_out_line(g_f_stat, ix, iy, side, side, letter, g_br_white,
                       DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
       }
     }
