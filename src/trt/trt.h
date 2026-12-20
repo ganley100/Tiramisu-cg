@@ -296,6 +296,9 @@ struct trt_iso;
 void trt_vfs_set_iso_cache_root(const char* host_dir);
 int trt_vfs_mount_image(const char* drive_prefix, const char* host_image);
 void trt_vfs_unmount_image(const char* drive_prefix);
+// Is a disc image in drive `letter` (any case)? Fills its volume label
+// (may be empty). Used to answer GetDriveType (CD-ROM) and the disc label.
+int trt_vfs_drive_disc(char letter, char* label, size_t label_cap);
 struct trt_iso* trt_vfs_image_for_guest_utf16(const u16* guest_path,
                                              char* rel_out, size_t rel_cap);
 int trt_vfs_is_image_utf16(const u16* guest_path);

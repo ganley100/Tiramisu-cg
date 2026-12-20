@@ -18,6 +18,7 @@ struct game_entry {
   std::string dir;    // full root directory of this game (LocalState or USB)
   std::string exe;    // selected relative path inside game_dir (or the image)
   std::string image;  // disc image (.iso/.bin/.img) when the game ships on one
+  std::string disc;   // a disc image beside an installed game: in drive D: while it runs
   std::vector<std::string> exes;
   int exe_idx = 0;
   std::string compat;      // static PE analysis, shown before launch

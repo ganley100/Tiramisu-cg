@@ -157,6 +157,7 @@ std::string iso_name_clean(const uint8_t* p, size_t n) {
 struct sector_map {
   uint32_t stride = 2048;
   uint32_t user_off = 0;
+  uint64_t base = 0;  // bytes before sector 0 (a Nero .nrg's 150-sector pregap)
 };
 
 }  // namespace
@@ -189,7 +190,7 @@ bool rd_at(const trt_iso* iso, uint64_t off, void* buf, size_t len) {
 // Read one 2048-byte logical sector (LBA) out of the image, honouring the
 // sector stride of a raw dump.
 bool rd_sector(trt_iso* iso, uint64_t lba, void* out) {
-  const uint64_t off = lba * iso->sm.stride + iso->sm.user_off;
+  const uint64_t off = iso->sm.base + lba * iso->sm.stride + iso->sm.user_off;
   if (off + k_block > iso->image_bytes) return false;
   return rd_at(iso, off, out, k_block);
 }
@@ -542,12 +543,15 @@ bool open_udf(trt_iso* iso) {
 bool detect_sector_map(trt_iso* iso) {
   // cooked 2048 (ISO9660/UDF), raw 2352 (mode1: user data at +16),
   // 2336 (mode2: +8), 2352 mode2 form1 (+24).
-  static const sector_map cands[] = {
-      {2048, 0}, {2352, 16}, {2336, 8}, {2352, 24},
+  // Each also behind a Nero .nrg pregap (150 sectors: 307200 cooked bytes,
+  // 352800 raw); an Alcohol .mdf is a plain cooked or raw dump.
+  static const sector_map layouts[] = {
+      {2048, 0, 0}, {2352, 16, 0}, {2336, 8, 0}, {2352, 24, 0},
+      {2048, 0, 307200}, {2352, 16, 352800}, {2352, 24, 352800}, {2336, 8, 350400},
   };
   uint8_t buf[k_block];
-  for (const sector_map& sm : cands) {
-    const uint64_t off = 16ull * sm.stride + sm.user_off;
+  for (const sector_map& sm : layouts) {
+    const uint64_t off = sm.base + 16ull * sm.stride + sm.user_off;
     if (off + k_block > iso->image_bytes) continue;
     if (!rd_at(iso, off, buf, k_block)) continue;
     if (memcmp(buf + 1, "CD001", 5) == 0) {
@@ -558,7 +562,7 @@ bool detect_sector_map(trt_iso* iso) {
       // UDF: block 256 anchor, tag id 2
       uint8_t av[k_block];
       if (off + 256ull * k_block + k_block <= iso->image_bytes &&
-          rd_at(iso, 256ull * k_block, av, k_block) && rd16(av) == 2) {
+          rd_at(iso, sm.base + 256ull * k_block, av, k_block) && rd16(av) == 2) {
         iso->sm = sm;
         return true;
       }
@@ -676,7 +680,7 @@ uint32_t trt_iso_read(const trt_iso* iso, const char* path, uint64_t off,
   uint32_t done = 0;
   uint64_t base = 0;  // image offset of the current extent's first byte
   for (const extent& e : n->ext) {
-    const uint64_t ext_off = e.lba * iso->sm.stride + iso->sm.user_off;
+    const uint64_t ext_off = iso->sm.base + e.lba * iso->sm.stride + iso->sm.user_off;
     const uint64_t ext_end = base + e.len;
     if (off >= ext_end) {
       base = ext_end;
@@ -845,6 +849,7 @@ int image_rank(const char* name) {
   if (ext_is(dot, ".cue")) return 3;
   if (ext_is(dot, ".bin")) return 2;
   if (ext_is(dot, ".img")) return 1;
+  if (ext_is(dot, ".mdf") || ext_is(dot, ".nrg")) return 1;
   return 0;
 }
 
@@ -908,6 +913,22 @@ int trt_iso_find_image_in_dir(const char* host_dir, char* out, size_t out_cap) {
   int best_rank = 0;
   out[0] = 0;
   return find_image_rec(host_dir, 0, out, out_cap, &best_rank);
+}
+
+int trt_iso_volume_label(const trt_iso* iso, char* out, size_t out_cap) {
+  if (!out || !out_cap) return 0;
+  out[0] = 0;
+  if (!iso) return 0;
+  uint8_t sec[k_block];
+  if (!rd_sector(const_cast<trt_iso*>(iso), 16, sec) || memcmp(sec + 1, "CD001", 5) != 0 ||
+      sec[0] != 1)
+    return 0;
+  size_t n = 32;
+  while (n > 0 && (sec[40 + n - 1] == ' ' || sec[40 + n - 1] == 0)) --n;
+  if (n >= out_cap) n = out_cap - 1;
+  memcpy(out, sec + 40, n);
+  out[n] = 0;
+  return n > 0;
 }
 
 int trt_iso_cue_track(const char* cue_path, char* out_path, size_t out_cap) {

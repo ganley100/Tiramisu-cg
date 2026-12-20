@@ -766,6 +766,17 @@ void trt_vfs_unmount_image(const char* drive_prefix) {
   vfs_unlock();
 }
 
+int trt_vfs_drive_disc(char letter, char* label, size_t label_cap) {
+  if (label && label_cap) label[0] = 0;
+  const char p[3] = {lower_of(letter), ':', 0};
+  vfs_lock();
+  vfs_image* im = image_find_locked(p);
+  const int found = im && im->iso ? 1 : 0;
+  if (found && label && label_cap) trt_iso_volume_label(im->iso, label, label_cap);
+  vfs_unlock();
+  return found;
+}
+
 // Resolve a guest path to (image, in-image path). Returns the image or null.
 static trt_iso* image_lookup_locked(const char* guest_utf8, char* rel_out,
                                     size_t rel_cap, char* drive_out = nullptr) {

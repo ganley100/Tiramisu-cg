@@ -1968,7 +1968,8 @@ static void apply_bridge_launch_settings() {
 
 guest_run_result run_game(const std::string& name, const std::string& exe,
                           const std::string& game_dir,
-                          const std::string& image = std::string()) {
+                          const std::string& image = std::string(),
+                          const std::string& disc = std::string()) {
   struct launch_profile_scope {
     ~launch_profile_scope() {
       longan::settings_clear_profile();
@@ -2205,6 +2206,18 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
       snprintf(r.detail, sizeof(r.detail), "Could not mount the selected disc image");
       return r;
     }
+  }
+  // An installed game's disc (an image beside it): in drive D: as a CD-ROM,
+  // so the game finds its disc. The game still runs from its folder.
+  if (image.empty() && !disc.empty()) {
+    const std::string cache_root = g_local_state + "\\iso-cache";
+    trt_vfs_set_iso_cache_root(cache_root.c_str());
+    char dline[700];
+    if (trt_vfs_mount_image("d:", disc.c_str()))
+      snprintf(dline, sizeof(dline), "trt: disc in drive D: %s", disc.c_str());
+    else
+      snprintf(dline, sizeof(dline), "trt: could not put disc image %s in drive D:", disc.c_str());
+    longan::log_line(dline);
   }
   checkpoint_phase(longan::launch_phase::mounted);
   trt_bridge_set_exe_path(guest_exe.c_str());
@@ -5323,7 +5336,8 @@ struct tiramisu_host
               const std::string exe = request.executable.empty() ? ge.exe : request.executable;
               const std::string gdir = ge.dir;
               const std::string img = ge.image;
-              g_guest_thread = std::thread([want, exe, gdir, img]() {
+              const std::string disc = ge.disc;
+              g_guest_thread = std::thread([want, exe, gdir, img, disc]() {
                 // the guest main thread's stack reserve is VA for its
                 // lifetime (1 MB Windows default) — charge it here, where
                 // the thread is created, and discharge it in the tail
@@ -5331,7 +5345,7 @@ struct tiramisu_host
                 // force-kill path resets the whole budget instead)
                 const bool stack_charged =
                     trt_mem_budget_charge_va(1024ull * 1024ull) == 0;
-                const auto gr = run_game(want, exe, gdir, img);
+                const auto gr = run_game(want, exe, gdir, img, disc);
                 char line[192];
                 snprintf(line, sizeof(line), "launch %s: rc=%s (%s)",
                          want.c_str(), trt_errstr(gr.map_rc), gr.detail);

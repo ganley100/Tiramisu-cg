@@ -63,6 +63,11 @@ int trt_iso_extract_dir(const trt_iso* iso, const char* rel_dir,
 // Returns 1 when found.
 int trt_iso_find_image_in_dir(const char* host_dir, char* out, size_t out_cap);
 
+// The ISO9660 volume label (primary volume descriptor, trailing blanks
+// trimmed). Games check it to tell their disc from another. Returns 1 when
+// the image has one.
+int trt_iso_volume_label(const trt_iso* iso, char* out, size_t out_cap);
+
 // Resolve a .cue sheet's first FILE track (the mountable image). Returns 1 and
 // fills out_path when the sheet names a track.
 int trt_iso_cue_track(const char* cue_path, char* out_path, size_t out_cap);

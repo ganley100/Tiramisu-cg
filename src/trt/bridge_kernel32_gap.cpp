@@ -431,9 +431,10 @@ int TRT_STDCALL trt_CreateSymbolicLinkW(const u16* link, const u16* target,
 
 // ---- drives -------------------------------------------------------------------
 u32 TRT_STDCALL trt_GetDriveTypeW(const u16* root) {
-  // every mounted VFS path is a fixed disk; the CRT's _wgetcwd and game
-  // asset code only distinguish DRIVE_FIXED(3) from DRIVE_NO_ROOT_DIR(1)
-  (void)root;
+  // A drive holding a disc image is a CD-ROM (an older game looks for its
+  // disc that way); every other mounted VFS path is a fixed disk.
+  if (root && root[0] && root[0] < 128 && trt_vfs_drive_disc((char)root[0], nullptr, 0))
+    return 5;  // DRIVE_CDROM
   return 3;  // DRIVE_FIXED
 }
 
@@ -1653,12 +1654,36 @@ int TRT_STDCALL trt_GetVolumeInformationW(const u16* root, u16* vol, u32 vol_sz,
                                           u32* serial, u32* max_comp,
                                           u32* fs_flags, u16* fs_name,
                                           u32 fs_sz) {
-  (void)root;
-  if (vol && vol_sz > 0) gap_ascii_to_u16("TIRAMISU", vol, (int)vol_sz);
-  if (serial) *serial = 0x54525431u;
-  if (max_comp) *max_comp = 255u;
-  if (fs_flags) *fs_flags = 0x0000001Fu;
-  if (fs_name && fs_sz > 0) gap_ascii_to_u16("NTFS", fs_name, (int)fs_sz);
+  // the disc in a CD drive answers with its own label (games compare it)
+  char disc_label[40];
+  const bool disc = root && root[0] && root[0] < 128 &&
+                    trt_vfs_drive_disc((char)root[0], disc_label, sizeof(disc_label));
+  if (vol && vol_sz > 0) gap_ascii_to_u16(disc ? disc_label : "TIRAMISU", vol, (int)vol_sz);
+  if (serial) *serial = disc ? 0x43443031u : 0x54525431u;
+  if (max_comp) *max_comp = disc ? 110u : 255u;
+  if (fs_flags) *fs_flags = disc ? 0x00080005u /*read-only, case, unicode*/ : 0x0000001Fu;
+  if (fs_name && fs_sz > 0) gap_ascii_to_u16(disc ? "CDFS" : "NTFS", fs_name, (int)fs_sz);
+  return 1;
+}
+
+int TRT_STDCALL trt_GetVolumeInformationA(const char* root, char* vol, u32 vol_sz,
+                                          u32* serial, u32* max_comp,
+                                          u32* fs_flags, char* fs_name,
+                                          u32 fs_sz) {
+  u16 wroot[8] = {};
+  for (int i = 0; root && root[i] && i < 7; ++i) wroot[i] = (u16)(u8)root[i];
+  u16 wvol[64] = {}, wfs[16] = {};
+  if (!trt_GetVolumeInformationW(root ? wroot : nullptr, wvol, 64, serial, max_comp, fs_flags,
+                                 wfs, 16))
+    return 0;
+  auto narrow = [](const u16* in, char* out, u32 cap) {
+    if (!out || !cap) return;
+    u32 i = 0;
+    for (; in[i] && i + 1 < cap; ++i) out[i] = (char)in[i];
+    out[i] = 0;
+  };
+  narrow(wvol, vol, vol_sz);
+  narrow(wfs, fs_name, fs_sz);
   return 1;
 }
 
@@ -3953,6 +3978,7 @@ static const trt_named_fn k_gap_fns[] = {
   {"SetHandleInformation", (void*)&trt_SetHandleInformation},
   {"GetDiskFreeSpaceExW", (void*)&trt_GetDiskFreeSpaceExW},
   {"GetVolumeInformationW", (void*)&trt_GetVolumeInformationW},
+  {"GetVolumeInformationA", (void*)&trt_GetVolumeInformationA},
   {"GetLogicalDrives", (void*)&trt_GetLogicalDrives},
   {"GetLargePageMinimum", (void*)&trt_GetLargePageMinimum},
   {"GlobalMemoryStatusEx", (void*)&trt_GlobalMemoryStatusEx},

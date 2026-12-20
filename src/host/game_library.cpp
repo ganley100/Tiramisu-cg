@@ -345,7 +345,9 @@ void scan_game_entry(
     const size_t dot = n.rfind('.');
     if (dot == std::string::npos) return;
     const std::string ext = lower_ascii(n.substr(dot));
-    if (ext != ".iso" && ext != ".bin" && ext != ".img" && ext != ".cue") return;
+    if (ext != ".iso" && ext != ".bin" && ext != ".img" && ext != ".cue" && ext != ".mdf" &&
+        ext != ".nrg")
+      return;
     std::string img_path = root + "\\" + n;
     if (ext == ".cue") {
       char track[1200] = {};
@@ -522,6 +524,7 @@ void scan_game_entry(
   std::vector<exe_cand> cands;
   collect_exes_rec(gdir, "", n, 0, &cands);
   std::string image_path;
+  std::string disc_path;  // the game's disc, kept in drive D: (CD checks, CD audio/data)
   if (steam_install.state != steam_install_state::ready) {
     char img[1024] = {};
     if (trt_iso_find_image_in_dir(gdir.c_str(), img, sizeof(img))) {
@@ -552,17 +555,19 @@ void scan_game_entry(
         } else {
           char line[800];
           snprintf(line, sizeof(line),
-                   "shelf: %s runs from its folder exe over disc image %s "
-                   "(the image is not mounted)",
+                   "shelf: %s runs from its folder exe; disc image %s goes in drive D:",
                    n.c_str(), img);
           log_line(line);
+          disc_path = img;
         }
       } else {
         char line[700];
         snprintf(line, sizeof(line),
-                 "shelf: %s holds a disc image but no runnable exe inside it",
+                 "shelf: %s holds a disc image with no exe inside (a data disc): "
+                 "it goes in drive D:",
                  img);
         log_line(line);
+        disc_path = img;
       }
     }
   }
@@ -628,6 +633,7 @@ void scan_game_entry(
   }
   ge.exe = ge.exes[ge.exe_idx];
   ge.image = image_path;
+  if (image_path.empty()) ge.disc = disc_path;
   char compat[280];
   if (!ge.image.empty()) {
     trt_iso* iso = trt_iso_open(ge.image.c_str());
