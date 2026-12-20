@@ -1222,16 +1222,15 @@ void draw_home_backdrop() {
 // The PS4-style row (tiles, title, details, buttons) for the games in
 // `view` (indices into g_games). Home passes every game; the Library passes
 // the active collection.
-// ---- Library tab: grid of 600x900 portrait covers, 7 per row ----
+// ---- 2016 Steam library (Library tab): 6-column grid of 460x215 headers ----
 struct steam_grid {
   float x0, y0, tile_w, tile_h, gap, vgap;
   int cols, rows_vis, top_row;
 };
 int g_lib_grid_top = 0;  // first visible grid row (kept across frames)
-// Every category uses 600x900 portrait covers (the Steam / SteamGridDB
-// poster; a game with only wide art gets a portrait card built from it,
-// cover_art.cpp portrait_from_wide). The 460x215 banner layout stays below.
-inline bool lib_banner_mode() { return false; }
+// Every category uses 460x215 banners (Steam header, SteamGridDB header,
+// else the box art cropped); the box-art layout below stays for reference.
+inline bool lib_banner_mode() { return true; }
 inline steam_grid steam_grid_get(int sel_pos) {
   steam_grid g{};
   g.x0 = sx(52.0f);
@@ -1244,13 +1243,12 @@ inline steam_grid steam_grid_get(int sel_pos) {
     g.tile_w = (g_w - 2.0f * g.x0 - (float)(g.cols - 1) * g.gap) / (float)g.cols;
     g.tile_h = g.tile_w * 215.0f / 460.0f;
   } else {
-    // Icon grid: each game is its exe icon at 4x (128 px at 1080p,
-    // pixel-sharp), 8 large icons to a row, three rows on screen.
-    g.cols = 8;
-    g.gap = sx(12.0f);
-    g.vgap = sy(14.0f);
-    g.tile_w = (g_w - 2.0f * g.x0 - (float)(g.cols - 1) * g.gap) / (float)g.cols;
-    g.tile_h = std::min(g.tile_w, sy(118.0f));
+    // Console categories: 7 tall box-art covers (2:3) per row, two rows.
+    g.cols = 7;
+    g.gap = sx(26.0f);
+    g.vgap = sy(22.0f);
+    g.tile_h = sy(214.0f);
+    g.tile_w = g.tile_h * 2.0f / 3.0f;
   }
   const float bottom = sy(640.0f);  // the title strip starts here
   g.rows_vis = std::max(1, (int)((bottom - g.y0 + g.vgap) / (g.tile_h + g.vgap)));
@@ -1333,40 +1331,41 @@ void draw_steam_grid(const std::vector<int>& view) {
       float y = G.y0 + (float)r * (G.tile_h + G.vgap);
       float w = G.tile_w, h = G.tile_h;
       const D2D1_COLOR_F acc = platform_rgb(g_games[i].platform);
-      // Icon only: the game's own exe icon, alone and centered in its cell -
-      // no tile, no cover, no badges. Every icon is drawn the same size
-      // (32x32 icons doubled). Selection puts a small box around the icon.
-      // 4x: 128 px at 1080p (a whole multiple of 32 at any resolution).
-      const float side = 128.0f * std::max(1.0f, std::floor(g_h / 1080.0f + 0.5f));
-      const float ix = std::floor(x + (w - side) * 0.5f), iy = std::floor(y + (h - side) * 0.5f);
-      const float pad = sc(6.0f), rad = sc(8.0f);
-      if (is_sel) {
-        fill_rrect(ix - pad, iy - pad, side + pad * 2, side + pad * 2, rad, tmp_brush(acc, 0.22f));
+      if (is_sel) {  // the selected cover grows a little
+        const float k = lib_banner_mode() ? 0.04f : 0.08f;
+        x -= w * k * 0.5f; y -= h * k * 0.5f; w *= 1.0f + k; h *= 1.0f + k;
         for (int k = 3; k >= 1; --k)  // soft glow
-          stroke_rrect(ix - pad - sc(2.0f * k), iy - pad - sc(2.0f * k),
-                       side + pad * 2 + sc(4.0f * k), side + pad * 2 + sc(4.0f * k),
-                       rad + sc(2.0f * k), tmp_brush(acc, 0.12f * (4 - k)), sc(3.0f));
-        stroke_rrect(ix - pad, iy - pad, side + pad * 2, side + pad * 2, rad, tmp_brush(acc),
-                     sc(3.0f));
-      } else if (ptr_in(x, y, w, h)) {
-        stroke_rrect(ix - pad, iy - pad, side + pad * 2, side + pad * 2, rad,
-                     tmp_brush(acc, 0.6f), sc(1.5f));
+          stroke_rrect(x - sc(2.0f * k), y - sc(2.0f * k), w + sc(4.0f * k), h + sc(4.0f * k),
+                       sc(6.0f + 2.0f * k), tmp_brush(acc, 0.12f * (4 - k)), sc(3.0f));
       }
-      if (ID2D1Bitmap* ico = get_icon_bitmap(g_games[i].key_utf8)) {
-        const D2D1_SIZE_U px = ico->GetPixelSize();
-        g_ctx->DrawBitmap(ico, D2D1::RectF(ix, iy, ix + side, iy + side), 1.0f,
-                          px.width <= 32 ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
-                                         : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+      const std::string& key = g_games[i].key_utf8;
+      const bool banner = lib_banner_mode();
+      ID2D1Bitmap* hdr = banner ? get_header_bitmap(key) : nullptr;
+      ID2D1Bitmap* cov = hdr ? nullptr : get_cover_bitmap(key);
+      ID2D1Bitmap* hero = (cov || hdr) ? nullptr : get_hero_bitmap(key);
+      if (!banner && !cov && !hero) hdr = get_header_bitmap(key);
+      const float rad = sc(banner ? 3.0f : 5.0f);
+      fill_rrect(x, y, w, h, rad, steam_brush(kSteamTop));
+      if (hdr) draw_clipped_cover(hdr, x, y, w, h, rad, 1.0f, false);
+      else if (cov) draw_clipped_cover(cov, x, y, w, h, rad, 1.0f, false, !banner);
+      else if (hero) draw_clipped_cover(hero, x, y, w, h, rad, 1.0f, false);
+      else
+        text_out_line(g_f_body, x + sx(8.0f), y, w - sx(16.0f), h, g_games[i].name.c_str(),
+                      g_br_white, DWRITE_TEXT_ALIGNMENT_CENTER,
+                      DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+      if (g_games[i].is_external) {
+        fill_rrect(x + w - sx(44.0f), y + h - sy(24.0f), sx(38.0f), sy(18.0f), sy(4.0f),
+                   steam_brush(kSteamTop));
+        text_out_line(g_f_btn, x + w - sx(44.0f), y + h - sy(24.0f), sx(38.0f), sy(18.0f),
+                      L"USB", g_br_white, DWRITE_TEXT_ALIGNMENT_CENTER,
+                      DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+      }
+      if (is_sel) {
+        stroke_rrect(x - sc(1.5f), y - sc(1.5f), w + sc(3.0f), h + sc(3.0f), rad + sc(1.5f),
+                     tmp_brush(acc), sc(3.5f));
       } else {
-        // No icon in the exe (or not a Windows game): a plain stand-in icon
-        // at the same size, the game's first letter on its platform colour.
-        const float m = side * 0.08f;
-        fill_rrect(ix + m, iy + m, side - 2 * m, side - 2 * m, side * 0.18f, tmp_brush(acc, 0.85f));
-        wchar_t letter[2] = {L'?', 0};
-        for (wchar_t ch : g_games[i].name)
-          if (iswalnum(ch)) { letter[0] = (wchar_t)towupper(ch); break; }
-        text_out_line(g_f_stat, ix, iy, side, side, letter, g_br_white,
-                      DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        stroke_rrect(x, y, w, h, rad, tmp_brush(acc, ptr_in(x, y, w, h) ? 0.9f : 0.35f),
+                     sc(1.5f));
       }
     }
   }
