@@ -2,7 +2,7 @@
 // BUILTIN bridges for:
 //   1. combase.dll + api-ms-win-core-winrt* (RoInitialize, RoActivateInstance,
 //      RoGetActivationFactory, HSTRING lifecycle, CoTaskMem*, CoCreateInstance)
-//   2. dwrite.dll (DWriteCreateFactory fail-visible)
+//   2. dwrite.dll (DWriteCreateFactory -> the console's real DirectWrite)
 //   3. uiautomationcore.dll (11 UIA exports fail-visible no-op)
 //   4. shcore.dll (DPI / monitor scale factor helpers)
 //   5. version.dll (GetFileVersionInfo* + VerQueryValue* with real minimal
@@ -308,9 +308,28 @@ i32 TRT_GUEST_ABI wrt_RoGetBufferMarshaler(void** bufferMarshaler) {
 
 i32 TRT_GUEST_ABI dw_DWriteCreateFactory(u32 factoryType, const void* iid,
                                          void** factory) {
-  (void)factoryType; (void)iid;
   if (factory) *factory = nullptr;
-  log_line("dwrite: DWriteCreateFactory -> E_NOINTERFACE (no DirectWrite on console)");
+#if defined(_WIN32)
+  // The console has DirectWrite (an AppContainer may load dwrite.dll; the
+  // host's own UI draws its text with it): hand the game the real factory.
+  // Text-drawing launchers and recomp menus (D2D + DWrite) need it to
+  // draw anything at all.
+  using create_fn = HRESULT(WINAPI*)(u32, const void*, void**);
+  static create_fn real = [] {
+    HMODULE m = LoadLibraryW(L"dwrite.dll");
+    return m ? (create_fn)(void*)GetProcAddress(m, "DWriteCreateFactory") : nullptr;
+  }();
+  if (real && factory) {
+    const HRESULT hr = real(factoryType, iid, factory);
+    char line[96];
+    snprintf(line, sizeof(line), "dwrite: DWriteCreateFactory(type=%u) -> console DirectWrite hr=0x%08lx",
+             factoryType, (unsigned long)hr);
+    log_line(line);
+    return (i32)hr;
+  }
+#endif
+  (void)factoryType; (void)iid;
+  log_line("dwrite: DWriteCreateFactory -> E_NOINTERFACE (dwrite.dll not loadable)");
   return E_NOINTERFACE_;
 }
 
