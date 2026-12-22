@@ -232,6 +232,24 @@ bool g_proto_pending = false;
 std::string g_proto_game, g_proto_exe;
 // a protocol-started game is running: when it ends the app exits, back to Shelf
 bool g_proto_exit_armed = false;
+// started by Shelf: no dashboard, just "Starting <game>..." until the game is up
+bool g_proto_mode = false;
+uint64_t g_proto_fail_ms = 0;  // a Shelf request failed: show why, then go back
+// leave for Shelf: open shelf-home: (Shelf's own scheme), then close this app
+void back_to_shelf(const char* why) {
+  longan::log_line((std::string("protocol: ") + why + " - back to Shelf").c_str());
+  try {
+    winrt::Windows::System::Launcher::LaunchUriAsync(winrt::Windows::Foundation::Uri(L"shelf-home:"))
+        .Completed([](auto const& op, auto) {
+          bool ok = false;
+          try { ok = op.GetResults(); } catch (...) {}
+          longan::log_line(ok ? "protocol: shelf-home: opened" : "protocol: shelf-home: did not open");
+          CoreApplication::Exit();
+        });
+  } catch (...) {
+    CoreApplication::Exit();
+  }
+}
 // Message from an emulator-app launch (completes off the UI thread).
 std::mutex g_ext_msg_mu;
 std::string g_ext_msg;
@@ -4275,11 +4293,15 @@ struct tiramisu_host
       rescan_games();
       ge = find();
     }
+    g_proto_mode = true;
+    if (longan::boot_anim_is_active()) longan::boot_anim_skip();
     if (!ge) {
       longan::log_line(("protocol: error: game not found: " + game).c_str());
-      longan::ui_toast(u82ws("Shelf asked for " + game + ", which is not in the game library"), 5.0f);
+      longan::ui_set_splash(u82ws(game + " isn't in the game library (D:\\DevelopmentFiles\\TiramisuGames)"));
+      g_proto_fail_ms = GetTickCount64();
       return;
     }
+    longan::ui_set_splash(u82ws("Starting " + ge->name + "\u2026"));
     std::string use_exe;
     if (!exe.empty()) {
       std::string want = exe;
@@ -5344,8 +5366,12 @@ struct tiramisu_host
         }
         if (g_proto_exit_armed && !g_guest_running.load() && g_pending_launch.name.empty()) {
           g_proto_exit_armed = false;
-          longan::log_line("protocol: the game ended - closing, back to Shelf");
-          CoreApplication::Exit();
+          longan::ui_set_splash(L"Back to Shelf\u2026");
+          back_to_shelf("the game ended");
+        }
+        if (g_proto_fail_ms && GetTickCount64() - g_proto_fail_ms > 4000) {
+          g_proto_fail_ms = 0;
+          back_to_shelf("the requested game could not start");
         }
         std::string webname;
         if (longan::webxfer_poll_launch(&webname)) {

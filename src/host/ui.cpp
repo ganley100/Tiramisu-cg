@@ -2932,6 +2932,9 @@ int ui_settings_next_section() {
 }
 
 
+// Shelf launch: a plain black screen with one line instead of the dashboard
+std::wstring g_splash;
+void ui_set_splash(std::wstring text) { g_splash = std::move(text); }
 void ui_toast(std::wstring message, float duration_sec) {
   g_toast_msg = std::move(message);
   g_toast_max = std::max(0.5f, duration_sec);
@@ -3520,7 +3523,12 @@ void ui_render() {
     // Draw dashboard underneath whenever boot animation isn't 100% opaque
     // (gives a silky 0.45s crossfade dissolve straight into the choreographed entrance!)
     if (!boot_active || bop < 0.995f) {
-      if (g_screen == UI_QUICKMENU) {
+      if (!g_splash.empty()) {
+        g_ctx->Clear(D2D1::ColorF(0x000000));
+        text_out_line(g_f_h2, 0.0f, g_h * 0.5f - sy(30.0f), g_w, sy(60.0f), g_splash.c_str(),
+                      g_br_white, DWRITE_TEXT_ALIGNMENT_CENTER,
+                      DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+      } else if (g_screen == UI_QUICKMENU) {
         draw_quick_menu();
       } else {
         draw_ambient_background();

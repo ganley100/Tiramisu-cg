@@ -124,6 +124,8 @@ int ui_settings_next_section();
 
 // Sleek top-center glassmorphic toast banner (auto-fades after duration_sec)
 void ui_toast(std::wstring message, float duration_sec = 3.2f);
+// Non-empty: draw only this line on black (a game started from Shelf)
+void ui_set_splash(std::wstring text);
 
 // Real Xbox storage telemetry (from GetDiskFreeSpaceExA)
 void ui_set_storage(double used_gb, double total_gb);
