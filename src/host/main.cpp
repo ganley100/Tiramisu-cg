@@ -235,6 +235,11 @@ bool g_proto_exit_armed = false;
 // started by Shelf: no dashboard, just "Starting <game>..." until the game is up
 bool g_proto_mode = false;
 uint64_t g_proto_fail_ms = 0;  // a Shelf request failed: show why, then go back
+// shelfue-play:steam / shelfue-play:gog: Shelf opened just that store tab;
+// leaving it (B, LB/RB) goes back to Shelf. -1 = not in store mode.
+std::atomic<int> g_proto_store_req{-1};
+int g_proto_store = -1;
+bool g_proto_store_enter = false;
 // leave for Shelf: open shelf-home: (Shelf's own scheme), then close this app
 void back_to_shelf(const char* why) {
   longan::log_line((std::string("protocol: ") + why + " - back to Shelf").c_str());
@@ -3302,6 +3307,10 @@ struct tiramisu_host
       const std::string path = winrt::to_string(uri.Path());
       longan::log_line(("protocol: " + scheme + ":" + path + " game=" + game +
                         (exe.empty() ? std::string() : " exe=" + exe)).c_str());
+      if (path == "steam" || path == "gog") {
+        g_proto_store_req.store(path == "steam" ? (int)longan::UI_STEAM : (int)longan::UI_GOG);
+        return;
+      }
       if (path != "launch" || game.empty()) {
         longan::log_line("protocol: error: not a launch?game=... request (ignored)");
         return;
@@ -4573,6 +4582,12 @@ struct tiramisu_host
         // RB/LB cycle dashboard screens (Home -> Library -> Steam -> Tools -> Settings)
         // on the launcher; keyboard: Tab / Shift+Tab.
         auto on_screen_enter = [&](longan::ui_screen s) {
+          if (g_proto_store >= 0 && (int)s != g_proto_store) {
+            longan::ui_set_splash(L"Back to Shelf\u2026");
+            back_to_shelf("left the store tab");
+            g_proto_store = -1;
+            return;
+          }
           g_screen = s;
           longan::ui_set_screen(g_screen);
           if (g_screen == longan::UI_SETTINGS) {
@@ -4591,6 +4606,10 @@ struct tiramisu_host
               longan::gog_client_refresh([]() { g_steam_needs_rescan.store(true); });
           }
         };
+        if (g_proto_store_enter) {
+          g_proto_store_enter = false;
+          on_screen_enter((longan::ui_screen)g_proto_store);
+        }
         const bool want_rb = (b & XINPUT_GAMEPAD_RIGHT_SHOULDER) ||
                              (launcher_key(0x09 /*VK_TAB*/) &&
                               !trt_key_down(0x10 /*VK_SHIFT*/));
@@ -5363,6 +5382,20 @@ struct tiramisu_host
             }
           }
           if (have) protocol_launch(pgame, pexe);
+        }
+        {
+          const int store = g_proto_store_req.exchange(-1);
+          if (store >= 0) {
+            longan::log_line(store == (int)longan::UI_STEAM ? "protocol: opening the Steam tab for Shelf"
+                                                            : "protocol: opening the GOG tab for Shelf");
+            if (longan::boot_anim_is_active()) longan::boot_anim_skip();
+            if (g_setup_active) {
+              g_setup_active = false;
+              longan::ui_dismiss_first_run();
+            }
+            g_proto_store = store;
+            g_proto_store_enter = true;
+          }
         }
         if (g_proto_exit_armed && !g_guest_running.load() && g_pending_launch.name.empty()) {
           g_proto_exit_armed = false;
