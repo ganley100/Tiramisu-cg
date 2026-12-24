@@ -1315,10 +1315,12 @@ std::string lib_accent_platform() {
 }
 
 // ---- Library: Steam art by release date, mixed in the same rows ----
-// Games released before October 2019 (Steam's old library era) show their
-// 460x215 banner; from October 2019 on, the 600x900 portrait. The date is the
-// installed build's own (old depot downloads) or the Steam store's
-// (cover_art_release_date); unknown dates count as banners. Every tile in a
+// A build from before October 2019 (Steam's old library era) shows its
+// 460x215 banner; a build from October 2019 on, the 600x900 portrait if the
+// game has real portrait art (else its banner). The date is the installed
+// build's own (an older version downloaded by depot/manifest, e.g. Session
+// 0.0.0.1b) or the Steam store's (cover_art_release_date); unknown dates count
+// as banners. Every tile in a
 // row has the same height, so a row is a mix of wide and tall tiles.
 constexpr int kPortraitFrom = 20191001;
 struct lib_tile {
@@ -1333,7 +1335,8 @@ struct lib_flow_t {
 };
 inline bool lib_is_banner(int game) {
   if (g_games[game].icon_only) return true;
-  return cover_art_release_date(g_games[game].key_utf8) < kPortraitFrom;
+  const std::string& key = g_games[game].key_utf8;
+  return cover_art_release_date(key) < kPortraitFrom || !cover_art_has_poster(key);
 }
 lib_flow_t lib_flow(const std::vector<int>& view, int sel_pos) {
   lib_flow_t F;

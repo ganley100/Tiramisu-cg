@@ -42,6 +42,7 @@ struct cover_entry {
   unsigned h = 0;
   uint64_t version = 0;
   bool attempted_net = false;
+  bool real_poster = false;  // the art was portrait itself (not built from wide art)
   std::string disk_path;
 };
 
@@ -360,9 +361,11 @@ void store_decoded_cover(const std::string& game_name, const uint8_t* raw,
   std::vector<uint8_t> bgra;
   unsigned w = 0, h = 0;
   if (!decode_to_bgra(raw, raw_len, &bgra, &w, &h)) return;
+  const bool real_poster = (uint64_t)h * 5 >= (uint64_t)w * 6;  // taller than 5:6
   portrait_from_wide(&bgra, &w, &h);
   std::lock_guard<std::mutex> lk(g_mu);
   auto& e = g_cache[lower_key(game_name)];
+  e.real_poster = real_poster;
   e.bgra = std::move(bgra);
   e.w = w;
   e.h = h;
@@ -1358,6 +1361,7 @@ bool cover_art_save_bytes(const std::string& game_name, const uint8_t* data,
   std::vector<uint8_t> bgra;
   unsigned w = 0, h = 0;
   if (!decode_to_bgra(data, len, &bgra, &w, &h)) return false;
+  const bool real_poster = (uint64_t)h * 5 >= (uint64_t)w * 6;
   portrait_from_wide(&bgra, &w, &h);
 
   std::string save_path;
@@ -1382,6 +1386,7 @@ bool cover_art_save_bytes(const std::string& game_name, const uint8_t* data,
     e.bgra = std::move(bgra);
     e.w = w;
     e.h = h;
+    e.real_poster = real_poster;
     e.version++;
     if (!save_path.empty()) e.disk_path = save_path;
   }
@@ -1481,6 +1486,12 @@ bool cover_art_get_square_bgra(const std::string& game_name,
 
 int cover_art_release_date(const std::string& game_name) {
   return known_release_date(game_name);
+}
+
+bool cover_art_has_poster(const std::string& game_name) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  auto it = g_cache.find(lower_key(game_name));
+  return it != g_cache.end() && !it->second.bgra.empty() && it->second.real_poster;
 }
 
 std::string cover_art_disk_path(const std::string& game_name) {
