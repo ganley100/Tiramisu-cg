@@ -55,6 +55,10 @@ bool cover_art_get_square_bgra(const std::string& game_name,
                                std::vector<uint8_t>* out_bgra, unsigned* out_w,
                                unsigned* out_h, uint64_t* out_version);
 
+// Release date (YYYYMMDD) of the installed build or the Steam store listing;
+// 0 = not known yet, -1 = none found.
+int cover_art_release_date(const std::string& game_name);
+
 // Return cached cover file path on disk (for serving via webxfer /api/cover).
 std::string cover_art_disk_path(const std::string& game_name);
 

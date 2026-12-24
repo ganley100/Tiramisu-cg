@@ -148,6 +148,7 @@ void ui_render_core_frame(const uint8_t* bgra, unsigned w, unsigned h, bool new_
 void ui_release_core_frame();
 // Columns in the Library poster grid as last drawn (controller up/down step).
 int ui_library_columns();
+int ui_library_move_row(int cur, int dir);
 void ui_library_set_filter(int filter);
 // LT / RT: previous / next collection (ALL GAMES, per-platform, USB / DRIVES).
 void ui_library_cycle(int dir);

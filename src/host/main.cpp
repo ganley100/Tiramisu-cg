@@ -4987,8 +4987,8 @@ struct tiramisu_host
               if (step_lt) g_selected = longan::ui_library_move(g_selected, -1);
               if (step_rt) g_selected = longan::ui_library_move(g_selected, +1);
               // 2016 Steam grid: Up / Down move a whole row
-              if (step_up) g_selected = longan::ui_library_move(g_selected, -lib_cols);
-              if (step_dn) g_selected = longan::ui_library_move(g_selected, +lib_cols);
+              if (step_up) g_selected = longan::ui_library_move_row(g_selected, -1);
+              if (step_dn) g_selected = longan::ui_library_move_row(g_selected, +1);
             }
             static bool del_k_was = false;
             const bool want_del = !km_lock && launcher_key(0x2E /*VK_DELETE*/);

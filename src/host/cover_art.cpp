@@ -60,6 +60,39 @@ std::unordered_map<std::string, cover_entry> g_hero_cache;
 std::unordered_map<std::string, cover_entry> g_square_cache;
 // 460x215 Steam header (the 2016 Steam library grid art)
 std::unordered_map<std::string, cover_entry> g_header_cache;
+// Release date per game (YYYYMMDD; 0 = not known yet, -1 = looked, none).
+// From the installed build's date (.tiramisu\build_date.txt) or the Steam
+// store's release date; kept in covers\<key>_date.txt.
+std::unordered_map<std::string, int> g_date_cache;
+
+// "Nov 4, 2020" / "4 Nov, 2020" (Steam store) -> 20201104; 0 when unparsable
+int parse_store_date(const std::string& d) {
+  static const char* mon[] = {"jan", "feb", "mar", "apr", "may", "jun",
+                              "jul", "aug", "sep", "oct", "nov", "dec"};
+  int m = 0, day = 0, year = 0;
+  std::string tok;
+  auto take = [&]() {
+    if (tok.empty()) return;
+    if (tok.find_first_not_of("0123456789") == std::string::npos) {
+      const int v = atoi(tok.c_str());
+      if (tok.size() == 4) year = v;
+      else if (v >= 1 && v <= 31) day = v;
+    } else if (tok.size() >= 3) {
+      std::string l = tok.substr(0, 3);
+      for (auto& c : l) c = (char)tolower((unsigned char)c);
+      for (int i = 0; i < 12; ++i)
+        if (l == mon[i]) m = i + 1;
+    }
+    tok.clear();
+  };
+  for (char c : d) {
+    if (isalnum((unsigned char)c)) tok += c;
+    else take();
+  }
+  take();
+  if (!year || !m) return 0;
+  return year * 10000 + m * 100 + (day ? day : 1);
+}
 std::set<std::string> g_queued;
 std::deque<fetch_job> g_jobs;
 std::atomic<bool> g_worker_started{false};
@@ -78,6 +111,45 @@ std::string sanitize_key(const std::string& s) {
     else if (c == ' ') out.push_back('_');
   }
   return out.empty() ? "game" : out;
+}
+
+// covers\<key>_date.txt (caller holds no lock)
+std::string date_file(const std::string& game_name) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  if (g_covers_dir.empty()) return {};
+  return g_covers_dir + "\\" + sanitize_key(game_name) + "_date.txt";
+}
+void set_release_date(const std::string& game_name, int ymd) {
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_date_cache[lower_key(game_name)] = ymd;
+  }
+  const std::string f = date_file(game_name);
+  if (!f.empty())
+    if (FILE* fp = fopen(f.c_str(), "wb")) {
+      fprintf(fp, "%d\n", ymd);
+      fclose(fp);
+    }
+}
+// the date already known (memory or disk); 0 when not
+int known_release_date(const std::string& game_name) {
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    auto it = g_date_cache.find(lower_key(game_name));
+    if (it != g_date_cache.end()) return it->second;
+  }
+  const std::string f = date_file(game_name);
+  int v = 0;
+  if (!f.empty())
+    if (FILE* fp = fopen(f.c_str(), "rb")) {
+      if (fscanf(fp, "%d", &v) != 1) v = 0;
+      fclose(fp);
+    }
+  if (v) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_date_cache[lower_key(game_name)] = v;
+  }
+  return v;
 }
 
 std::wstring u8to16(const std::string& s) {
@@ -671,7 +743,12 @@ void cover_worker_loop() {
     // not worth a network round.
     const bool want_square = !have_square && !settings_get().steamgriddb_api_key.empty();
     const bool want_header = !try_load_local_header(job.game_name, job.game_dir);
-    if (have_cover && have_hero && !want_square && !want_header) continue;
+    // Release date for the Library's banner/portrait choice: the installed
+    // build's own date when known, else the Steam store's (fetched below).
+    if (!era_when.empty() && era_when != "20050101")
+      set_release_date(job.game_name, atoi(era_when.c_str()));
+    const bool need_date = known_release_date(job.game_name) == 0;
+    if (have_cover && have_hero && !want_square && !want_header && !need_date) continue;
 
     // Resolve Steam AppID (ignore 0 and Spacewar 480 placeholder)
     uint32_t resolved_id = (!gog_id && job.appid > 0 && job.appid != 480) ? job.appid : 0;
@@ -804,6 +881,14 @@ void cover_worker_loop() {
                                     : (uint32_t)v.GetNumber();
                 }
               }
+              if (need_date && data.HasKey(L"release_date")) {
+                auto rd = data.GetNamedObject(L"release_date");
+                if (rd.HasKey(L"date")) {
+                  const int ymd = parse_store_date(
+                      u16to8(std::wstring(rd.GetNamedString(L"date").c_str())));
+                  if (ymd) set_release_date(job.game_name, ymd);
+                }
+              }
               if (data.HasKey(L"header_image")) {
                 ad_header = u16to8(std::wstring(data.GetNamedString(L"header_image").c_str()));
               }
@@ -825,6 +910,13 @@ void cover_worker_loop() {
         }
       }
     };
+
+    if (need_date) {
+      if (resolved_id) query_appdetails();
+      // none on Steam (GOG, emulated, unknown): don't ask again each start;
+      // the Library shows these as banners
+      if (known_release_date(job.game_name) == 0) set_release_date(job.game_name, -1);
+    }
 
     // 1) Card cover art: the 600x900 portrait library poster first, then the
     //    wide 616x353 capsule / 460x215 header for games that have none.
@@ -1385,6 +1477,10 @@ bool cover_art_get_square_bgra(const std::string& game_name,
   if (out_h) *out_h = it->second.h;
   if (out_bgra) *out_bgra = it->second.bgra;
   return true;
+}
+
+int cover_art_release_date(const std::string& game_name) {
+  return known_release_date(game_name);
 }
 
 std::string cover_art_disk_path(const std::string& game_name) {

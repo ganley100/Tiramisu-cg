@@ -1314,68 +1314,102 @@ std::string lib_accent_platform() {
   return "pc";
 }
 
-void draw_steam_grid(const std::vector<int>& view) {
-  int sel_pos = 0;
+// ---- Library: Steam art by release date, mixed in the same rows ----
+// Games released before October 2019 (Steam's old library era) show their
+// 460x215 banner; from October 2019 on, the 600x900 portrait. The date is the
+// installed build's own (old depot downloads) or the Steam store's
+// (cover_art_release_date); unknown dates count as banners. Every tile in a
+// row has the same height, so a row is a mix of wide and tall tiles.
+constexpr int kPortraitFrom = 20191001;
+struct lib_tile {
+  float x, y, w, h;
+  int row;
+  bool banner;
+};
+struct lib_flow_t {
+  std::vector<lib_tile> t;  // one per view position; y is for top row = 0
+  int rows = 0, rows_vis = 1, top_row = 0;
+  float y0 = 0, row_h = 0, vgap = 0;
+};
+inline bool lib_is_banner(int game) {
+  return cover_art_release_date(g_games[game].key_utf8) < kPortraitFrom;
+}
+lib_flow_t lib_flow(const std::vector<int>& view, int sel_pos) {
+  lib_flow_t F;
+  const float x0 = sx(52.0f), max_x = g_w - sx(52.0f), gap = sx(14.0f);
+  F.y0 = sy(172.0f);
+  F.row_h = sy(200.0f);
+  F.vgap = sy(14.0f);
+  float x = x0;
+  int row = 0;
+  for (int pos = 0; pos < (int)view.size(); ++pos) {
+    const bool banner = lib_is_banner(view[pos]);
+    const float w = std::floor(F.row_h * (banner ? 460.0f / 215.0f : 2.0f / 3.0f));
+    if (x > x0 && x + w > max_x) {
+      x = x0;
+      ++row;
+    }
+    F.t.push_back({x, F.y0 + (float)row * (F.row_h + F.vgap), w, F.row_h, row, banner});
+    x += w + gap;
+  }
+  F.rows = F.t.empty() ? 0 : F.t.back().row + 1;
+  const float bottom = sy(640.0f);  // the title strip starts here
+  F.rows_vis = std::max(1, (int)((bottom - F.y0 + F.vgap) / (F.row_h + F.vgap)));
+  const int sel_row = (sel_pos >= 0 && sel_pos < (int)F.t.size()) ? F.t[sel_pos].row : 0;
+  int top = g_lib_grid_top;
+  if (sel_row < top) top = sel_row;
+  if (sel_row >= top + F.rows_vis) top = sel_row - F.rows_vis + 1;
+  F.top_row = std::max(0, std::min(top, std::max(0, F.rows - F.rows_vis)));
+  for (auto& t : F.t) t.y -= (float)F.top_row * (F.row_h + F.vgap);
+  return F;
+}
+int lib_sel_pos(const std::vector<int>& view) {
   for (int p = 0; p < (int)view.size(); ++p)
-    if (view[p] == g_selected) sel_pos = p;
-  const steam_grid G = steam_grid_get(sel_pos);
-  g_lib_grid_top = G.top_row;
-  g_lib_cols = G.cols;
-  const int first = G.top_row * G.cols;
-  const int last = std::min((int)view.size(), first + G.rows_vis * G.cols);
+    if (view[p] == g_selected) return p;
+  return 0;
+}
+
+void draw_steam_grid(const std::vector<int>& view) {
+  const int sel_pos = lib_sel_pos(view);
+  const lib_flow_t F = lib_flow(view, sel_pos);
+  g_lib_grid_top = F.top_row;
+  const float rad = sc(4.0f);
   for (int pass = 0; pass < 2; ++pass) {  // selected tile last, on top
-    for (int pos = first; pos < last; ++pos) {
+    for (int pos = 0; pos < (int)view.size(); ++pos) {
+      const lib_tile& T = F.t[pos];
+      if (T.row < F.top_row || T.row >= F.top_row + F.rows_vis) continue;
       const bool is_sel = pos == sel_pos;
       if ((pass == 1) != is_sel) continue;
       const int i = view[pos];
-      const int r = pos / G.cols - G.top_row, c = pos % G.cols;
-      float x = G.x0 + (float)c * (G.tile_w + G.gap);
-      float y = G.y0 + (float)r * (G.tile_h + G.vgap);
-      float w = G.tile_w, h = G.tile_h;
-      const D2D1_COLOR_F acc = platform_rgb(g_games[i].platform);
-      // Icon only: the game's own exe icon, alone and centered in its cell -
-      // no tile, no cover, no badges. Every icon is drawn the same size
-      // (32x32 icons doubled). Selection puts a small box around the icon.
-      // 4x: 128 px at 1080p (a whole multiple of 32 at any resolution).
-      const float side = 128.0f * std::max(1.0f, std::floor(g_h / 1080.0f + 0.5f));
-      const float ix = std::floor(x + (w - side) * 0.5f), iy = std::floor(y + (h - side) * 0.5f);
-      const float pad = sc(6.0f), rad = sc(8.0f);
-      if (is_sel) {
-        fill_rrect(ix - pad, iy - pad, side + pad * 2, side + pad * 2, rad, tmp_brush(acc, 0.22f));
-        for (int k = 3; k >= 1; --k)  // soft glow
-          stroke_rrect(ix - pad - sc(2.0f * k), iy - pad - sc(2.0f * k),
-                       side + pad * 2 + sc(4.0f * k), side + pad * 2 + sc(4.0f * k),
-                       rad + sc(2.0f * k), tmp_brush(acc, 0.12f * (4 - k)), sc(3.0f));
-        stroke_rrect(ix - pad, iy - pad, side + pad * 2, side + pad * 2, rad, tmp_brush(acc),
-                     sc(3.0f));
-      } else if (ptr_in(x, y, w, h)) {
-        stroke_rrect(ix - pad, iy - pad, side + pad * 2, side + pad * 2, rad,
-                     tmp_brush(acc, 0.6f), sc(1.5f));
-      }
-      if (ID2D1Bitmap* ico = get_icon_bitmap(g_games[i].key_utf8)) {
-        const D2D1_SIZE_U px = ico->GetPixelSize();
-        g_ctx->DrawBitmap(ico, D2D1::RectF(ix, iy, ix + side, iy + side), 1.0f,
-                          px.width <= 32 ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
-                                         : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+      const std::string& key = g_games[i].key_utf8;
+      // the art for this tile's shape, else the other shape cropped to fit
+      ID2D1Bitmap* bmp = T.banner ? get_header_bitmap(key) : get_cover_bitmap(key);
+      if (!bmp) bmp = T.banner ? get_cover_bitmap(key) : get_header_bitmap(key);
+      if (bmp) {
+        draw_clipped_cover(bmp, T.x, T.y, T.w, T.h, rad, 1.0f, false);
       } else {
-        // No icon in the exe (or not a Windows game): a plain stand-in icon
-        // at the same size, the game's first letter on its platform colour.
-        const float m = side * 0.08f;
-        fill_rrect(ix + m, iy + m, side - 2 * m, side - 2 * m, side * 0.18f, tmp_brush(acc, 0.85f));
-        wchar_t letter[2] = {L'?', 0};
-        for (wchar_t ch : g_games[i].name)
-          if (iswalnum(ch)) { letter[0] = (wchar_t)towupper(ch); break; }
-        text_out_line(g_f_stat, ix, iy, side, side, letter, g_br_white,
-                      DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        fill_rrect(T.x, T.y, T.w, T.h, rad, steam_brush(kSteamPanel));
+        text_out_line(g_f_body, T.x + sx(8.0f), T.y, T.w - sx(16.0f), T.h,
+                      g_games[i].name.c_str(), g_br_white, DWRITE_TEXT_ALIGNMENT_CENTER,
+                      DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+      }
+      if (is_sel) {
+        for (int k = 3; k >= 1; --k)  // soft glow
+          stroke_rrect(T.x - sc(2.0f * k), T.y - sc(2.0f * k), T.w + sc(4.0f * k),
+                       T.h + sc(4.0f * k), rad + sc(2.0f * k),
+                       tmp_brush(D2D1::ColorF(0x66c0f4), 0.15f * (4 - k)), sc(3.0f));
+        stroke_rrect(T.x, T.y, T.w, T.h, rad, steam_brush(kSteamBlue), sc(4.0f));
+      } else if (ptr_in(T.x, T.y, T.w, T.h)) {
+        stroke_rrect(T.x, T.y, T.w, T.h, rad, tmp_brush(D2D1::ColorF(0x66c0f4), 0.6f),
+                     sc(1.5f));
       }
     }
   }
   // scroll hint: rows above / below
-  const int rows_total = ((int)view.size() + G.cols - 1) / G.cols;
-  if (rows_total > G.rows_vis) {
+  if (F.rows > F.rows_vis) {
     wchar_t sb[48];
-    swprintf(sb, 48, L"%d / %d", sel_pos / G.cols + 1, rows_total);
-    text_out_line(g_f_small, g_w - sx(144.0f), G.y0 - sy(28.0f), sx(100.0f), sy(22.0f), sb,
+    swprintf(sb, 48, L"%d / %d", F.t[sel_pos].row + 1, F.rows);
+    text_out_line(g_f_small, g_w - sx(144.0f), F.y0 - sy(28.0f), sx(100.0f), sy(22.0f), sb,
                   steam_brush(kSteamGrey), DWRITE_TEXT_ALIGNMENT_TRAILING,
                   DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
   }
@@ -2994,6 +3028,27 @@ int ui_library_move(int cur, int delta) {
   if (pos < 0) return view.front();  // selection outside this collection
   return view[std::clamp(pos + delta, 0, (int)view.size() - 1)];
 }
+// Up/down in the mixed Library rows: the tile in the next row whose middle
+// is nearest this one's.
+int ui_library_move_row(int cur, int dir) {
+  const std::vector<int> view = lib_view();
+  if (view.empty()) return cur;
+  int pos = -1;
+  for (int p = 0; p < (int)view.size(); ++p)
+    if (view[p] == cur) pos = p;
+  if (pos < 0) return view.front();
+  const lib_flow_t F = lib_flow(view, pos);
+  const int want = F.t[pos].row + (dir < 0 ? -1 : 1);
+  const float mid = F.t[pos].x + F.t[pos].w * 0.5f;
+  int best = -1;
+  float best_d = 1e9f;
+  for (int p = 0; p < (int)view.size(); ++p) {
+    if (F.t[p].row != want) continue;
+    const float d = std::fabs(F.t[p].x + F.t[p].w * 0.5f - mid);
+    if (d < best_d) best_d = d, best = p;
+  }
+  return best < 0 ? cur : view[best];
+}
 int ui_usb_selected() { return g_usb_selected; }
 void ui_usb_nav_up() {
   if (g_usb_selected > 0) {
@@ -3345,14 +3400,11 @@ ui_click ui_hit_test(int x, int y) {
       int sel_pos = 0;
       for (int p = 0; p < (int)view.size(); ++p)
         if (view[p] == g_selected) sel_pos = p;
-      const steam_grid G = steam_grid_get(sel_pos);
-      const int first = G.top_row * G.cols;
-      const int last = std::min((int)view.size(), first + G.rows_vis * G.cols);
-      for (int pos = first; pos < last; ++pos) {
-        const int r = pos / G.cols - G.top_row, c = pos % G.cols;
-        const float x = G.x0 + (float)c * (G.tile_w + G.gap);
-        const float y = G.y0 + (float)r * (G.tile_h + G.vgap);
-        if (hits(x, y, G.tile_w, G.tile_h))
+      const lib_flow_t F = lib_flow(view, sel_pos);
+      for (int pos = 0; pos < (int)view.size(); ++pos) {
+        const lib_tile& T = F.t[pos];
+        if (T.row < F.top_row || T.row >= F.top_row + F.rows_vis) continue;
+        if (hits(T.x, T.y, T.w, T.h))
           return pos == sel_pos ? ui_click{ui_click_type::play, view[pos]}
                                 : ui_click{ui_click_type::select_game, view[pos]};
       }
