@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Chris Game Library for Windows 11 (ROG Xbox Ally): a full-trust desktop
+     app in an MSIX so it can be picked as the home app of Windows' full
+     screen experience (Settings > Gaming > Full screen experience > Choose
+     home app), in place of the Xbox app. The windows.gamingApp extension puts
+     it in that list; the gamingHome custom capability (CustomCapability.SCCD,
+     honored in Developer Mode) lets it run as the full screen home. -->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
+  xmlns:uap4="http://schemas.microsoft.com/appx/manifest/uap/windows10/4"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap3 uap4 rescap">
+  <Identity Name="Chris.GameLibraryWindows" Publisher="CN=TiramisuDev" Version="0.3.0.0" ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>Chris Game Library</DisplayName>
+    <PublisherDisplayName>Chris</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.22621.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+  <Applications>
+    <Application Id="App" Executable="ChrisGameLibrary.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="Chris Game Library" Description="Your Steam and imported games, full screen"
+        BackgroundColor="transparent" Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png">
+        <uap:SplashScreen Image="Assets\SplashScreen.png" BackgroundColor="#000000" />
+      </uap:VisualElements>
+      <Extensions>
+        <uap3:Extension Category="windows.appExtension">
+          <uap3:AppExtension Name="windows.gamingApp" Id="App" DisplayName="Chris Game Library"
+            Description="Chris Game Library" PublicFolder="Public" />
+        </uap3:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+  <Capabilities>
+    <Capability Name="internetClient" />
+    <rescap:Capability Name="runFullTrust" />
+    <uap4:CustomCapability Name="Microsoft.appCategory.gamingHome_8wekyb3d8bbwe" />
+  </Capabilities>
+</Package>

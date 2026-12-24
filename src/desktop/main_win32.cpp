@@ -26,6 +26,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <appmodel.h>
 #include <xinput.h>
 #include <shobjidl.h>
 #include <d3d11_1.h>
@@ -223,7 +224,14 @@ bool set_shell(bool on) {
   RegCloseKey(k);
   return r == ERROR_SUCCESS;
 }
+// Started by Windows as the full screen experience's home app (the MSIX
+// package, package/desktop): there is nothing behind it either.
+bool packaged() {
+  UINT32 n = 0;
+  return GetCurrentPackageFullName(&n, nullptr) == ERROR_INSUFFICIENT_BUFFER;
+}
 bool shell_is_us() {
+  if (packaged()) return true;
   wchar_t v[MAX_PATH] = {}, exe[MAX_PATH] = {};
   DWORD sz = sizeof(v);
   if (RegGetValueW(HKEY_CURRENT_USER, kWinlogon, L"Shell", RRF_RT_REG_SZ, nullptr, v, &sz) !=

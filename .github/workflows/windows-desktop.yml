@@ -11,6 +11,7 @@ on:
       - 'src/desktop/**'
       - 'src/host/ui.*'
       - 'src/host/cover_art.*'
+      - 'package/desktop/**'
       - '.github/workflows/windows-desktop.yml'
   workflow_dispatch:
 
@@ -104,6 +105,57 @@ jobs:
           Copy-Item "$env:LOCALAPPDATA\ChrisGameLibrary\*.log" out\desktop\ -ErrorAction SilentlyContinue
           Get-ChildItem -Recurse "$env:LOCALAPPDATA\ChrisGameLibrary" | Select-Object FullName, Length |
             Out-File out\desktop\state-files.txt
+
+      - name: Package as a full screen experience home app, install it, start it
+        shell: pwsh
+        run: |
+          $L = "out\desktop\layout"
+          New-Item -ItemType Directory -Force "$L\Assets", "$L\Public" | Out-Null
+          Copy-Item out\desktop\ChrisGameLibrary.exe $L
+          Copy-Item package\desktop\AppxManifest.xml, package\desktop\CustomCapability.SCCD $L
+          Copy-Item package\desktop\Public.txt "$L\Public\readme.txt"
+          Add-Type -AssemblyName System.Drawing
+          foreach ($a in @(@("StoreLogo.png",50), @("Square150x150Logo.png",150), @("Square44x44Logo.png",44), @("SplashScreen.png",620))) {
+            $bmp = New-Object System.Drawing.Bitmap $a[1], $a[1]
+            [System.Drawing.Graphics]::FromImage($bmp).Clear([System.Drawing.Color]::DarkGreen)
+            $bmp.Save("$L\Assets\$($a[0])")
+          }
+          $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" | Sort-Object FullName | Select-Object -Last 1
+          $bin = Split-Path $sdk.FullName
+          & "$bin\makeappx.exe" pack /o /d $L /p out\desktop\ChrisGameLibrary.msix 2>&1 | Tee-Object out\desktop\package.txt
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # a throwaway test certificate with the manifest's publisher
+          $cert = New-SelfSignedCertificate -Type Custom -Subject "CN=TiramisuDev" -KeyUsage DigitalSignature `
+            -CertStoreLocation Cert:\CurrentUser\My -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}")
+          $pwd = ConvertTo-SecureString -String "test" -Force -AsPlainText
+          Export-PfxCertificate -Cert $cert -FilePath out\desktop\test.pfx -Password $pwd | Out-Null
+          Export-Certificate -Cert $cert -FilePath out\desktop\test.cer | Out-Null
+          & "$bin\signtool.exe" sign /fd SHA256 /f out\desktop\test.pfx /p test out\desktop\ChrisGameLibrary.msix 2>&1 | Tee-Object -Append out\desktop\package.txt
+          Import-Certificate -FilePath out\desktop\test.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
+          # Developer Mode, as on the Ally
+          reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock" /t REG_DWORD /f /v AllowDevelopmentWithoutDevLicense /d 1 | Out-Null
+          try {
+            Add-AppxPackage -Path out\desktop\ChrisGameLibrary.msix -ErrorAction Stop
+            "Add-AppxPackage: installed" | Tee-Object -Append out\desktop\package.txt
+          } catch {
+            "Add-AppxPackage FAILED: $_" | Tee-Object -Append out\desktop\package.txt
+            Get-AppxLog -All | Select-Object -First 30 | Out-String | Tee-Object -Append out\desktop\package.txt
+            exit 1
+          }
+          $pkg = Get-AppxPackage Chris.GameLibraryWindows
+          "Package: $($pkg.PackageFullName)" | Tee-Object -Append out\desktop\package.txt
+          # the gamingApp extension as Windows sees it
+          (Get-AppxPackageManifest $pkg).Package.Applications.Application.Extensions.Extension.AppExtension |
+            Format-List Name, Id, DisplayName | Out-String | Tee-Object -Append out\desktop\package.txt
+          Start-Process "shell:AppsFolder\$($pkg.PackageFamilyName)!App"
+          Start-Sleep 20
+          Add-Type -AssemblyName System.Windows.Forms
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+          $bmp.Save("out\desktop\screenshot-packaged.png")
+          $running = Get-Process ChrisGameLibrary -ErrorAction SilentlyContinue
+          "packaged app running: $([bool]$running)" | Tee-Object -Append out\desktop\package.txt
 
       - uses: actions/upload-artifact@v4
         if: always()

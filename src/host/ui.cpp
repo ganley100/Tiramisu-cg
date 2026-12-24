@@ -1315,14 +1315,10 @@ std::string lib_accent_platform() {
 }
 
 // ---- Library: Steam art by release date, mixed in the same rows ----
-// A build from before October 2019 (Steam's old library era) shows its
-// 460x215 banner; a build from October 2019 on, the 600x900 portrait if the
-// game has real portrait art (else its banner). The date is the installed
-// build's own (an older version downloaded by depot/manifest, e.g. Session
-// 0.0.0.1b) or the Steam store's (cover_art_release_date); unknown dates count
-// as banners. Every tile in a
-// row has the same height, so a row is a mix of wide and tall tiles.
-constexpr int kPortraitFrom = 20191001;
+// Every game shows its 460x215 Steam banner, all the same size. An older
+// build (an older version downloaded by depot/manifest, e.g. Session 0.0.0.1)
+// shows the banner Steam had at that build's date (cover_art.cpp, from the
+// Internet Archive). Games with no banner fall back to their cover, cropped.
 struct lib_tile {
   float x, y, w, h;
   int row;
@@ -1334,15 +1330,15 @@ struct lib_flow_t {
   float y0 = 0, row_h = 0, vgap = 0;
 };
 inline bool lib_is_banner(int game) {
-  if (g_games[game].icon_only) return true;
-  const std::string& key = g_games[game].key_utf8;
-  return cover_art_release_date(key) < kPortraitFrom || !cover_art_has_poster(key);
+  (void)game;
+  return true;
 }
 lib_flow_t lib_flow(const std::vector<int>& view, int sel_pos) {
   lib_flow_t F;
   const float x0 = sx(52.0f), max_x = g_w - sx(52.0f), gap = sx(14.0f);
   F.y0 = sy(172.0f);
-  F.row_h = sy(200.0f);
+  // six 460x215 banners to a row
+  F.row_h = std::floor(((max_x - x0) - 5.0f * gap) / 6.0f * 215.0f / 460.0f);
   F.vgap = sy(14.0f);
   float x = x0;
   int row = 0;

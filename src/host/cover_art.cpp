@@ -701,6 +701,69 @@ bool try_load_local_hero(const std::string& game_name,
   return false;
 }
 
+// The Internet Archive copy of a Steam app's header.jpg for a date
+// (YYYYMMDD): the newest saved on or before it, else the closest. "" = none.
+std::string archived_header_url(uint32_t appid, const std::string& when) {
+  const std::string id_s = std::to_string(appid);
+  const std::string to = (when + "235959").substr(0, 14);
+  std::string best_ts, best_orig;
+  // 1) CDX search over every Steam image host (prefix: also ?t= variants and
+  //    the hashed .../apps/<id>/<hash>/header.jpg paths)
+  for (const char* host :
+       {"cdn.akamai.steamstatic.com/steam/apps/", "steamcdn-a.akamaihd.net/steam/apps/",
+        "cdn.cloudflare.steamstatic.com/steam/apps/", "cdn.edgecast.steamstatic.com/steam/apps/",
+        "shared.akamai.steamstatic.com/store_item_assets/steam/apps/",
+        "shared.fastly.steamstatic.com/store_item_assets/steam/apps/",
+        "shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/"}) {
+    std::vector<uint8_t> body;
+    const std::string q = "https://web.archive.org/cdx/search/cdx?url=" + std::string(host) +
+                          id_s + "/&matchType=prefix&to=" + to +
+                          "&filter=statuscode:200&filter=original:.*/header%5C.jpg.*"
+                          "&fl=timestamp,original&collapse=digest";
+    if (!http_get_bytes(q, &body)) continue;
+    std::string line;
+    for (size_t i = 0; i <= body.size(); ++i) {
+      if (i < body.size() && body[i] != '\n') {
+        line += (char)body[i];
+        continue;
+      }
+      const size_t sp = line.find(' ');
+      if (sp == 14 && line.compare(0, 14, best_ts) > 0) {
+        best_ts = line.substr(0, 14);
+        best_orig = line.substr(sp + 1);
+        while (!best_orig.empty() && (best_orig.back() == '\r' || best_orig.back() == ' '))
+          best_orig.pop_back();
+      }
+      line.clear();
+    }
+  }
+  if (!best_ts.empty()) return "https://web.archive.org/web/" + best_ts + "id_/" + best_orig;
+  // 2) no copy from before the date: the closest one (availability API)
+  std::string near_ts, near_url;
+  for (const char* host : {"cdn.akamai.steamstatic.com", "steamcdn-a.akamaihd.net",
+                           "cdn.cloudflare.steamstatic.com"}) {
+    const std::string orig = std::string(host) + "/steam/apps/" + id_s + "/header.jpg";
+    std::vector<uint8_t> js;
+    if (!http_get_bytes("https://archive.org/wayback/available?url=" + orig + "&timestamp=" + when,
+                        &js))
+      continue;
+    json::value v;
+    if (!json::parse(std::string(js.begin(), js.end()), &v)) continue;
+    const json::value& c = v["archived_snapshots"]["closest"];
+    const std::string ts = c["timestamp"].as_string();
+    if (!c["available"].as_bool() || c["status"].as_string() != "200" || ts.size() != 14) continue;
+    auto dist = [&](const std::string& t) {
+      const double x = atof(t.substr(0, 8).c_str()), y = atof(when.substr(0, 8).c_str());
+      return x > y ? x - y : y - x;
+    };
+    if (near_ts.empty() || dist(ts) < dist(near_ts)) {
+      near_ts = ts;
+      near_url = "https://web.archive.org/web/" + ts + "id_/https://" + orig;
+    }
+  }
+  return near_url;
+}
+
 void cover_worker_loop() {
   winrt::init_apartment(winrt::apartment_type::multi_threaded);
   while (true) {
@@ -745,7 +808,24 @@ void cover_worker_loop() {
     // Square tiles only come from SteamGridDB, so without a key they are
     // not worth a network round.
     const bool want_square = !have_square && !settings_get().steamgriddb_api_key.empty();
-    const bool want_header = !try_load_local_header(job.game_name, job.game_dir);
+    // the banner on disk belongs to one build: covers\<key>_header_era.txt
+    // holds that build's date ("current" for the current build), so another
+    // build installed under the same name fetches its own banner
+    std::string header_marker, header_era_now = old_version ? era_when : "current";
+    {
+      std::lock_guard<std::mutex> lk(g_mu);
+      if (!g_covers_dir.empty())
+        header_marker = g_covers_dir + "\\" + sanitize_key(job.game_name) + "_header_era.txt";
+    }
+    bool header_era_stale = false;
+    if (!header_marker.empty()) {
+      std::ifstream hm(header_marker);
+      std::string was;
+      if (!(hm >> was)) was = "current";
+      header_era_stale = was != header_era_now;
+    }
+    const bool want_header =
+        !try_load_local_header(job.game_name, job.game_dir) || header_era_stale;
     // Release date for the Library's banner/portrait choice: the installed
     // build's own date when known, else the Steam store's (fetched below).
     if (!era_when.empty() && era_when != "20050101")
@@ -1136,50 +1216,21 @@ void cover_worker_loop() {
     //     SteamGridDB 460x215 / 920x430 grid.
     if (want_header) {
       std::vector<uint8_t> hb;
-      // An old build / beta of a Steam game (installed with a
-      // .tiramisu\steam_branch.txt marker) gets the banner from back then:
-      // the Internet Archive's earliest saved copy of its Steam header
-      // (or the one closest to .tiramisu\build_date.txt, YYYYMMDD).
-      if (resolved_id > 0 && !job.game_dir.empty() &&
-          GetFileAttributesA((job.game_dir + "\\.tiramisu\\steam_branch.txt").c_str()) !=
-              INVALID_FILE_ATTRIBUTES) {
-        std::string when = "2005";
-        {
-          std::ifstream bd(job.game_dir + "\\.tiramisu\\build_date.txt");
-          std::string d;
-          if (bd >> d && d.size() >= 4 && d.size() <= 14 &&
-              d.find_first_not_of("0123456789") == std::string::npos)
-            when = d;
+      // An older build of a Steam game (a depot/manifest download, an old
+      // branch: .tiramisu\build_date.txt or steam_branch.txt) gets the banner
+      // Steam showed at that build's date: the Internet Archive's newest copy
+      // of its header.jpg saved on or before the date (any Steam image host,
+      // including the hashed store_item_assets paths Steam has used since
+      // 2024), else the copy closest to it. Session 0.0.0.1 -> its 2019
+      // banner, 1.0 -> the 2022 one; Wreckfest 2 early access -> its first.
+      if (resolved_id > 0 && old_version && !era_when.empty()) {
+        std::vector<uint8_t> got;
+        const std::string ts_url = archived_header_url(resolved_id, era_when);
+        if (!ts_url.empty() && http_get_bytes(ts_url, &got) && got.size() > 1000) {
+          hb.swap(got);
+          log_line(("cover_art: banner of " + era_when + " for the older build " + job.game_name +
+                    " <- " + ts_url).c_str());
         }
-        const std::string id_s = std::to_string(resolved_id);
-        std::string best_url, best_ts;
-        for (const char* host : {"cdn.akamai.steamstatic.com", "steamcdn-a.akamaihd.net",
-                                 "cdn.cloudflare.steamstatic.com"}) {
-          const std::string orig = std::string(host) + "/steam/apps/" + id_s + "/header.jpg";
-          std::vector<uint8_t> js;
-          if (!http_get_bytes("https://archive.org/wayback/available?url=" + orig +
-                                  "&timestamp=" + when, &js))
-            continue;
-          json::value v;
-          if (!json::parse(std::string(js.begin(), js.end()), &v)) continue;
-          const json::value& c = v["archived_snapshots"]["closest"];
-          const std::string ts = c["timestamp"].as_string();
-          if (!c["available"].as_bool() || c["status"].as_string() != "200" || ts.size() != 14)
-            continue;
-          // closest to the wanted date: the earliest when no date is known
-          auto dist = [&](const std::string& t) {
-            const double a = atof(t.substr(0, 8).c_str()), b = atof((when + "0101").substr(0, 8).c_str());
-            return a > b ? a - b : b - a;
-          };
-          if (best_ts.empty() || dist(ts) < dist(best_ts)) {
-            best_ts = ts;
-            best_url = "https://web.archive.org/web/" + ts + "id_/https://" + orig;
-          }
-        }
-        if (!best_url.empty() && http_get_bytes(best_url, &hb) && hb.size() > 1000)
-          log_line(("cover_art: old banner (" + best_ts.substr(0, 8) + ") for " + job.game_name).c_str());
-        else
-          hb.clear();
       }
       if (hb.empty() && resolved_id > 0) {
         const std::string id_s = std::to_string(resolved_id);
@@ -1231,6 +1282,10 @@ void cover_worker_loop() {
           }
         }
         store_decoded_header(job.game_name, hb.data(), hb.size(), save_path);
+        if (!header_marker.empty()) {
+          std::ofstream hm(header_marker, std::ios::trunc);
+          hm << header_era_now << '\n';
+        }
         log_line(("cover_art: 460x215 header for " + job.game_name).c_str());
       }
     }
