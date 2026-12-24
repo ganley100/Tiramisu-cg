@@ -319,7 +319,7 @@ static void portrait_from_wide(std::vector<uint8_t>* bgra, unsigned* w, unsigned
   // background: center crop to 2:3, sampled down to 30x45 (a cheap blur)
   const float crop_w = std::min((float)sw, sh * 2.0f / 3.0f);
   const float cx0 = (sw - crop_w) / 2.0f;
-  std::vector<uint8_t> small(BW * BH * 4);
+  std::vector<uint8_t> blurred(BW * BH * 4);
   for (unsigned y = 0; y < BH; ++y)
     for (unsigned x = 0; x < BW; ++x) {
       unsigned acc[4] = {0, 0, 0, 0};
@@ -330,13 +330,13 @@ static void portrait_from_wide(std::vector<uint8_t>* bgra, unsigned* w, unsigned
                       (y + (sy + 0.5f) / 4) * sh / BH, px);
           for (int c = 0; c < 4; ++c) acc[c] += px[c];
         }
-      for (int c = 0; c < 4; ++c) small[(y * BW + x) * 4 + c] = (uint8_t)(acc[c] / 16);
+      for (int c = 0; c < 4; ++c) blurred[(y * BW + x) * 4 + c] = (uint8_t)(acc[c] / 16);
     }
   std::vector<uint8_t> out((size_t)W * H * 4);
   for (unsigned y = 0; y < H; ++y)
     for (unsigned x = 0; x < W; ++x) {
       uint8_t px[4];
-      sample_bgra(small, BW, BH, (x + 0.5f) * BW / W - 0.5f, (y + 0.5f) * BH / H - 0.5f, px);
+      sample_bgra(blurred, BW, BH, (x + 0.5f) * BW / W - 0.5f, (y + 0.5f) * BH / H - 0.5f, px);
       uint8_t* o = &out[((size_t)y * W + x) * 4];
       for (int c = 0; c < 3; ++c) o[c] = (uint8_t)(px[c] * 0.45f);
       o[3] = 255;
