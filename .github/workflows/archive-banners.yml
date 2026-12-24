@@ -1,0 +1,28 @@
+name: Archived Steam banners
+
+# The Steam banners the Internet Archive saved for a few apps, by date: what
+# an older build of each would show in the Library (cover_art.cpp).
+on:
+  push:
+    paths:
+      - 'tools/archive_banners.py'
+      - '.github/workflows/archive-banners.yml'
+  workflow_dispatch:
+    inputs:
+      apps:
+        description: 'APPID:Name list'
+        default: '861650:Session 1203190:Wreckfest 2'
+
+jobs:
+  banners:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install pillow
+      - run: python3 tools/archive_banners.py banners.png ${{ github.event.inputs.apps || '861650:Session 1203190:Wreckfest-2' }} | tee banners.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archived-banners
+          path: |
+            banners.png
+            banners.txt
