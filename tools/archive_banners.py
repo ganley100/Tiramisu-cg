@@ -52,8 +52,16 @@ def banners(appid):
             seen.add(dig)
             continue
         seen.add(dig)
+        # Steam's upload time in ?t=<unix>, when the address has one
+        if "?t=" in orig:
+            try:
+                up = time.strftime("%Y%m%d%H%M%S", time.gmtime(int(orig.split("?t=")[1][:10])))
+                ts = min(ts, up)
+            except ValueError:
+                pass
         out.append((ts, small, im))
         print(f"{appid} {ts[:8]} {orig}")
+    out.sort(key=lambda b: b[0])
     return out
 
 def main():
@@ -76,7 +84,7 @@ def main():
         big = small = ImageFont.load_default()
     y = pad
     for name, bs in rows:
-        d.text((pad, y), f"{name} - banners on Steam, by date saved", fill=(255, 255, 255), font=big)
+        d.text((pad, y), f"{name} - Steam banners by date (upload time, else date saved)", fill=(255, 255, 255), font=big)
         y += 50
         if not bs:
             d.text((pad, y), "(none saved)", fill=(200, 200, 200), font=small)

@@ -20,6 +20,7 @@
 #include <winrt/Windows.Web.Http.Headers.h>
 
 #include <algorithm>
+#include <ctime>
 #include <atomic>
 #include <cctype>
 #include <cstdio>
@@ -706,7 +707,7 @@ bool try_load_local_hero(const std::string& game_name,
 std::string archived_header_url(uint32_t appid, const std::string& when) {
   const std::string id_s = std::to_string(appid);
   const std::string to = (when + "235959").substr(0, 14);
-  std::string best_ts, best_orig;
+  std::string best_ts, best_orig, best_key;
   // 1) CDX search over every Steam image host (prefix: also ?t= variants and
   //    the hashed .../apps/<id>/<hash>/header.jpg paths)
   for (const char* host :
@@ -717,7 +718,7 @@ std::string archived_header_url(uint32_t appid, const std::string& when) {
         "shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/"}) {
     std::vector<uint8_t> body;
     const std::string q = "https://web.archive.org/cdx/search/cdx?url=" + std::string(host) +
-                          id_s + "/&matchType=prefix&to=" + to +
+                          id_s + "/&matchType=prefix" +
                           "&filter=statuscode:200&filter=original:.*/header%5C.jpg.*"
                           "&fl=timestamp,original&collapse=digest";
     if (!http_get_bytes(q, &body)) continue;
@@ -728,11 +729,28 @@ std::string archived_header_url(uint32_t appid, const std::string& when) {
         continue;
       }
       const size_t sp = line.find(' ');
-      if (sp == 14 && line.compare(0, 14, best_ts) > 0) {
-        best_ts = line.substr(0, 14);
-        best_orig = line.substr(sp + 1);
-        while (!best_orig.empty() && (best_orig.back() == '\r' || best_orig.back() == ' '))
-          best_orig.pop_back();
+      if (sp == 14) {
+        std::string orig = line.substr(sp + 1);
+        while (!orig.empty() && (orig.back() == '\r' || orig.back() == ' ')) orig.pop_back();
+        // the banner's date: Steam's upload time in "?t=<unix>" when the
+        // address has one (the copy may have been saved weeks later), else
+        // the day the Archive saved it
+        std::string key = line.substr(0, 14);
+        const size_t tq = orig.find("?t=");
+        if (tq != std::string::npos) {
+          const time_t t = (time_t)strtoll(orig.c_str() + tq + 3, nullptr, 10);
+          struct tm tmv {};
+          if (t > 946684800 && gmtime_s(&tmv, &t) == 0) {
+            char b[16];
+            strftime(b, sizeof b, "%Y%m%d%H%M%S", &tmv);
+            if (std::string(b) < key) key = b;
+          }
+        }
+        if (key <= to && key > best_key) {
+          best_key = key;
+          best_ts = line.substr(0, 14);
+          best_orig = orig;
+        }
       }
       line.clear();
     }
