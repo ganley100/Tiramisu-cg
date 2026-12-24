@@ -1,0 +1,116 @@
+name: Windows desktop app
+
+# Builds Chris Game Library for Windows 11 (src/desktop) on a real Windows
+# machine, runs it with a few Steam games set up the way the Steam client
+# leaves them plus one imported zip game, takes a screenshot, and scans the
+# exe with Microsoft Defender. Everything ends up in the run's artifact.
+
+on:
+  push:
+    paths:
+      - 'src/desktop/**'
+      - 'src/host/ui.*'
+      - 'src/host/cover_art.*'
+      - '.github/workflows/windows-desktop.yml'
+  workflow_dispatch:
+
+jobs:
+  desktop:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build ChrisGameLibrary.exe (clang-cl)
+        shell: cmd
+        run: |
+          mkdir out\desktop
+          clang-cl /nologo /c /O2 /MT src\host\vendor\qrcodegen.c /Foout\desktop\qrcodegen.obj
+          if errorlevel 1 exit /b 1
+          clang-cl /nologo /std:c++20 /EHsc /O2 /MT /DUNICODE /D_UNICODE /DNOMINMAX ^
+            /D_CRT_SECURE_NO_WARNINGS /DTIRAMISU_DESKTOP=1 -Wno-everything ^
+            src\desktop\main_win32.cpp src\desktop\desktop_stubs.cpp ^
+            src\host\ui.cpp src\host\cover_art.cpp src\host\exe_icon.cpp src\host\settings.cpp ^
+            src\host\host_log.cpp src\host\audio.cpp src\host\boot_anim.cpp ^
+            out\desktop\qrcodegen.obj /Foout\desktop\ /Feout\desktop\ChrisGameLibrary.exe ^
+            /link /subsystem:windows d3d11.lib dxgi.lib d2d1.lib dwrite.lib shell32.lib ole32.lib ^
+            oleaut32.lib advapi32.lib user32.lib windowsapp.lib shcore.lib
+          if errorlevel 1 exit /b 1
+
+      - name: Microsoft Defender scan of the exe
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path out\desktop\ChrisGameLibrary.exe
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash
+          "SHA-256: $hash" | Tee-Object out\desktop\defender.txt
+          $mp = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe"
+          if (Test-Path $mp) {
+            & $mp -SignatureUpdate | Out-Null
+            & $mp -Scan -ScanType 3 -File $exe -DisableRemediation 2>&1 | Tee-Object -Append out\desktop\defender.txt
+            "MpCmdRun exit code: $LASTEXITCODE (0 = no threats, 2 = threats found)" | Tee-Object -Append out\desktop\defender.txt
+            if ($LASTEXITCODE -eq 2) { exit 1 }
+          } else {
+            "Defender's MpCmdRun.exe is not on this machine" | Tee-Object -Append out\desktop\defender.txt
+          }
+          exit 0
+
+      - name: Pretend Steam library and an imported game
+        shell: pwsh
+        run: |
+          $steam = "C:\FakeSteam"
+          New-Item -ItemType Directory -Force "$steam\steamapps\common" | Out-Null
+          New-Item -Path "HKCU:\Software\Valve\Steam" -Force | Out-Null
+          Set-ItemProperty -Path "HKCU:\Software\Valve\Steam" -Name SteamPath -Value "c:/fakesteam"
+          $games = @(
+            @{id=6220; n="FlatOut"}, @{id=1145360; n="Hades"}, @{id=413150; n="Stardew Valley"},
+            @{id=1091500; n="Cyberpunk 2077"}, @{id=504230; n="Celeste"}, @{id=1245620; n="ELDEN RING"},
+            @{id=227300; n="Euro Truck Simulator 2"}, @{id=268910; n="Cuphead"},
+            @{id=1086940; n="Baldur's Gate 3"}, @{id=620; n="Portal 2"}, @{id=962730; n="Skater XL"}
+          )
+          foreach ($g in $games) {
+            $dir = ($g.n -replace "[^A-Za-z0-9 ]", "")
+            New-Item -ItemType Directory -Force "$steam\steamapps\common\$dir" | Out-Null
+            "`"AppState`"`n{`n`t`"appid`"`t`t`"$($g.id)`"`n`t`"name`"`t`t`"$($g.n)`"`n`t`"installdir`"`t`t`"$dir`"`n}" |
+              Set-Content "$steam\steamapps\appmanifest_$($g.id).acf"
+          }
+          $imp = "$env:LOCALAPPDATA\ChrisGameLibrary\Games\Session Kickstarter Prototype"
+          New-Item -ItemType Directory -Force $imp | Out-Null
+          Copy-Item "$env:WINDIR\System32\mspaint.exe" "$imp\Session.exe" -ErrorAction SilentlyContinue
+          if (-not (Test-Path "$imp\Session.exe")) { Copy-Item "$env:WINDIR\notepad.exe" "$imp\Session.exe" }
+
+      - name: Run it and take screenshots
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          function Shot($path) {
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $bmp.Save($path)
+          }
+          $p = Start-Process -PassThru out\desktop\ChrisGameLibrary.exe
+          Start-Sleep 25
+          Shot "out\desktop\screenshot-1.png"
+          $wsh = New-Object -ComObject WScript.Shell
+          $wsh.SendKeys("{RIGHT}{RIGHT}{DOWN}")
+          Start-Sleep 5
+          Shot "out\desktop\screenshot-2.png"
+          "still running: $(-not $p.HasExited)" | Tee-Object out\desktop\run.txt
+          if (-not $p.HasExited) { Stop-Process $p.Id }
+          Copy-Item "$env:LOCALAPPDATA\ChrisGameLibrary\*.log" out\desktop\ -ErrorAction SilentlyContinue
+          Get-ChildItem -Recurse "$env:LOCALAPPDATA\ChrisGameLibrary" | Select-Object FullName, Length |
+            Out-File out\desktop\state-files.txt
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chris-game-library-windows
+          path: |
+            out/desktop/ChrisGameLibrary.exe
+            out/desktop/*.png
+            out/desktop/*.txt
+            out/desktop/*.log
