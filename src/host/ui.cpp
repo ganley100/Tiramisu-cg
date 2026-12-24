@@ -1332,6 +1332,7 @@ struct lib_flow_t {
   float y0 = 0, row_h = 0, vgap = 0;
 };
 inline bool lib_is_banner(int game) {
+  if (g_games[game].icon_only) return true;
   return cover_art_release_date(g_games[game].key_utf8) < kPortraitFrom;
 }
 lib_flow_t lib_flow(const std::vector<int>& view, int sel_pos) {
@@ -1383,9 +1384,26 @@ void draw_steam_grid(const std::vector<int>& view) {
       const int i = view[pos];
       const std::string& key = g_games[i].key_utf8;
       // the art for this tile's shape, else the other shape cropped to fit
-      ID2D1Bitmap* bmp = T.banner ? get_header_bitmap(key) : get_cover_bitmap(key);
-      if (!bmp) bmp = T.banner ? get_cover_bitmap(key) : get_header_bitmap(key);
-      if (bmp) {
+      ID2D1Bitmap* bmp = nullptr;
+      if (!g_games[i].icon_only) {
+        bmp = T.banner ? get_header_bitmap(key) : get_cover_bitmap(key);
+        if (!bmp) bmp = T.banner ? get_cover_bitmap(key) : get_header_bitmap(key);
+      }
+      if (g_games[i].icon_only) {
+        // imported game: its own exe icon on a plain tile, name underneath
+        fill_rrect(T.x, T.y, T.w, T.h, rad, steam_brush(kSteamPanel));
+        const float side = std::floor(T.h * 0.5f);
+        const float ix = std::floor(T.x + (T.w - side) * 0.5f), iy = T.y + T.h * 0.12f;
+        if (ID2D1Bitmap* ico = get_icon_bitmap(key)) {
+          const D2D1_SIZE_U px = ico->GetPixelSize();
+          g_ctx->DrawBitmap(ico, D2D1::RectF(ix, iy, ix + side, iy + side), 1.0f,
+                            px.width <= 48 ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+                                           : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        }
+        text_out_line(g_f_body, T.x + sx(10.0f), iy + side + sy(8.0f), T.w - sx(20.0f),
+                      sy(34.0f), g_games[i].name.c_str(), g_br_white,
+                      DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+      } else if (bmp) {
         draw_clipped_cover(bmp, T.x, T.y, T.w, T.h, rad, 1.0f, false);
       } else {
         fill_rrect(T.x, T.y, T.w, T.h, rad, steam_brush(kSteamPanel));

@@ -22,6 +22,7 @@ struct ui_game {
   std::string platform = "pc";  // platforms.h id: "pc", "ps3", ...
   std::wstring core_name;       // emulator core for non-PC platforms ("RPCS3")
   std::wstring version_tag;     // "Legacy", "GFWL", "Beta"... ("" = current)
+  bool icon_only = false;       // imported zip game: its exe icon, no store art
 };
 
 struct ui_usb_item {
