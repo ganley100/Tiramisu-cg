@@ -22,6 +22,9 @@
 #include "../host/host_log.h"
 #include "../host/settings.h"
 #include "../host/audio.h"
+#include "../host/steam_client.h"
+#include "../host/steam_install.h"
+#include "../host/ui_sfx.h"
 
 #include <windows.h>
 #include <shellapi.h>
@@ -36,11 +39,13 @@
 #include <winrt/base.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <fstream>
 #include <map>
 #include <sstream>
 #include <string>
+#include <cwctype>
 #include <thread>
 #include <vector>
 
@@ -163,6 +168,7 @@ std::vector<steam_game> scan_steam() {
 std::string g_games_dir;
 struct local_game {
   std::string name, dir, exe;
+  uint32_t appid = 0;  // a Steam build downloaded from the Steam tab
 };
 bool skip_exe(std::string n) {
   for (auto& c : n) c = (char)tolower((unsigned char)c);
@@ -202,8 +208,15 @@ std::vector<local_game> scan_local() {
     const std::string n = fd.cFileName;
     if (n == "." || n == ".." || !(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
     local_game g{n, g_games_dir + "\\" + n, {}};
-    ULONGLONG sz = 0;
-    find_main_exe(g.dir, 0, &g.exe, &sz);
+    const auto steam = longan::inspect_steam_install(g.dir);
+    if (steam.app_id && steam.state == longan::steam_install_state::incomplete) continue;
+    if (steam.app_id && steam.state == longan::steam_install_state::ready) {
+      g.appid = steam.app_id;
+      g.exe = g.dir + "\\" + steam.executable;
+    } else {
+      ULONGLONG sz = 0;
+      find_main_exe(g.dir, 0, &g.exe, &sz);
+    }
     if (!g.exe.empty()) out.push_back(g);
   } while (FindNextFileA(h, &fd));
   FindClose(h);
@@ -324,8 +337,17 @@ void rescan() {
   for (const auto& l : g_local) {
     longan::ui_game g;
     g.name = u8w(l.name);
-    g.key_utf8 = "zip:" + l.name;
     g.exe = u8w(l.exe);
+    if (l.appid) {  // a Steam build: its banner from the time of that build
+      g.key_utf8 = l.name;
+      g.engine_type = L"Steam build";
+      g.source_badge = L"Steam";
+      g.meta = L"App " + std::to_wstring(l.appid);
+      g_games.push_back(g);
+      longan::cover_art_request(l.name, l.dir, l.appid, "pc");
+      continue;
+    }
+    g.key_utf8 = "zip:" + l.name;
     g.engine_type = L"Imported";
     g.source_badge = L"Imported";
     g.icon_only = true;
@@ -430,7 +452,295 @@ void launch(int i) {
   g_launched = true;
 }
 
+// ---- Steam tab: sign in with the Steam app's QR code, then download any
+// game in the account - the current version, a beta, or an older build by its
+// depot manifest (as Steam's console download_depot command takes it). Each
+// download is its own folder under Games and shows in the Library. ----
+longan::ui_screen g_screen = longan::UI_LIBRARY;
+std::atomic<bool> g_steam_changed{false};
+void steam_done() { g_steam_changed.store(true); }
+
+void sync_steam() {
+  static DWORD next = 0;
+  if (GetTickCount() < next) return;
+  next = GetTickCount() + 250;
+  const auto acct = longan::steam_client_account();
+  longan::ui_set_steam_account(acct.signed_in, acct.steamid64,
+                               u8w(acct.persona.empty() ? acct.account_name : acct.persona),
+                               u8w(acct.status_line));
+  std::vector<longan::ui_steam_item> items;
+  for (const auto& r : longan::steam_client_items()) {
+    longan::ui_steam_item u;
+    u.title = u8w(r.title);
+    u.app_id = r.app_id;
+    u.size_str = u8w(r.size_str);
+    u.installed = r.installed;
+    u.downloading = r.downloading;
+    u.queued = r.queued;
+    u.download_pct = r.download_pct;
+    u.status_str = u8w(r.status_text);
+    u.install_dir = u8w(r.install_dir);
+    for (const auto& b : r.betas) u.betas.push_back(u8w(b));
+    u.betas_loaded = r.betas_loaded;
+    u.betas_loading = r.betas_loading;
+    items.push_back(std::move(u));
+  }
+  longan::ui_set_steam_items(items);
+  longan::ui_set_qr(g_screen == longan::UI_STEAM && !acct.signed_in ? acct.qr_url : std::string());
+}
+
+void set_screen(longan::ui_screen s) {
+  if (s != longan::UI_LIBRARY && s != longan::UI_STEAM) {
+    longan::ui_toast(L"Only Library and Steam are in the Windows app so far", 2.5f);
+    return;
+  }
+  g_screen = s;
+  longan::ui_set_screen(s);
+  longan::ui_sfx_move();
+  if (s == longan::UI_STEAM) {
+    const auto acct = longan::steam_client_account();
+    if (!acct.signed_in && !acct.busy && acct.qr_url.empty())
+      longan::steam_client_begin_qr(steam_done);
+  }
+}
+
+// A typed or pasted build: "download_depot 962730 962731 4406763129603688303",
+// "-app 962730 -depot 962731 -manifest 4406...", or just the numbers. More
+// depot/manifest pairs may follow.
+bool parse_depot_command(const std::wstring& text, uint32_t* app, std::string* pairs) {
+  std::vector<std::wstring> words;
+  std::wstring w;
+  for (wchar_t c : text + L" ") {
+    if (iswspace(c) || c == L',') {
+      if (!w.empty()) words.push_back(w), w.clear();
+    } else {
+      w += c;
+    }
+  }
+  std::vector<unsigned long long> app_n, depot_n, man_n, plain;
+  for (size_t i = 0; i < words.size(); ++i) {
+    std::wstring k = words[i];
+    for (auto& c : k) c = (wchar_t)towlower(c);
+    auto num = [&](size_t j, unsigned long long* v) {
+      if (j >= words.size() || words[j].empty() || words[j].size() > 20) return false;
+      for (wchar_t c : words[j])
+        if (c < L'0' || c > L'9') return false;
+      *v = wcstoull(words[j].c_str(), nullptr, 10);
+      return true;
+    };
+    unsigned long long v = 0;
+    if ((k == L"-app" || k == L"-depot" || k == L"-manifest") && num(i + 1, &v)) {
+      (k == L"-app" ? app_n : k == L"-depot" ? depot_n : man_n).push_back(v);
+      ++i;
+    } else if (num(i, &v)) {
+      plain.push_back(v);
+    }
+  }
+  std::vector<std::pair<unsigned long long, unsigned long long>> pins;
+  if (!app_n.empty()) {
+    if (depot_n.empty() || depot_n.size() != man_n.size()) return false;
+    *app = (uint32_t)app_n[0];
+    for (size_t i = 0; i < depot_n.size(); ++i) pins.push_back({depot_n[i], man_n[i]});
+  } else {
+    if (plain.size() < 3 || plain.size() % 2 != 1) return false;
+    *app = (uint32_t)plain[0];
+    for (size_t i = 1; i + 1 < plain.size(); i += 2) pins.push_back({plain[i], plain[i + 1]});
+  }
+  if (!*app || *app != (unsigned long long)(uint32_t)*app || pins.empty()) return false;
+  pairs->clear();
+  for (const auto& p : pins) {
+    if (!p.first || p.first > 0xFFFFFFFFull || !p.second) return false;
+    *pairs += (pairs->empty() ? "" : "-") + std::to_string(p.first) + "-" + std::to_string(p.second);
+  }
+  return true;
+}
+
+// A small box to type or paste the command (the clipboard is filled in when it
+// already holds one). On the Ally the touch keyboard opens with the text box.
+std::wstring g_box_text;
+bool g_box_ok = false;
+LRESULT CALLBACK box_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+  switch (m) {
+    case WM_COMMAND:
+      if (LOWORD(w) == IDOK || LOWORD(w) == IDCANCEL) {
+        if (LOWORD(w) == IDOK) {
+          wchar_t buf[512] = {};
+          GetWindowTextW(GetDlgItem(h, 100), buf, 512);
+          g_box_text = buf;
+          g_box_ok = true;
+        }
+        DestroyWindow(h);
+        return 0;
+      }
+      break;
+    case WM_CLOSE:
+      DestroyWindow(h);
+      return 0;
+  }
+  return DefWindowProcW(h, m, w, l);
+}
+std::wstring clipboard_text() {
+  std::wstring t;
+  if (!OpenClipboard(g_hwnd)) return t;
+  if (HANDLE d = GetClipboardData(CF_UNICODETEXT))
+    if (auto* p = (const wchar_t*)GlobalLock(d)) {
+      t = p;
+      GlobalUnlock(d);
+    }
+  CloseClipboard();
+  return t.size() > 400 ? std::wstring() : t;
+}
+void depot_box() {
+  if (!longan::steam_client_account().signed_in) {
+    longan::ui_toast(L"Sign in with Steam first (scan the QR code with the Steam app)", 3.0f);
+    return;
+  }
+  static bool reg = false;
+  HINSTANCE inst = GetModuleHandleW(nullptr);
+  if (!reg) {
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = box_proc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.lpszClassName = L"CGLDepotBox";
+    RegisterClassW(&wc);
+    reg = true;
+  }
+  const UINT dpi = GetDpiForWindow(g_hwnd);
+  auto px = [dpi](int v) { return MulDiv(v, (int)dpi, 96); };
+  RECT r;
+  GetWindowRect(g_hwnd, &r);
+  const int bw = px(640), bh = px(190);
+  HWND box = CreateWindowExW(WS_EX_TOPMOST | WS_EX_DLGMODALFRAME, L"CGLDepotBox",
+                             L"Download an older Steam build", WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                             r.left + (r.right - r.left - bw) / 2, r.top + (r.bottom - r.top - bh) / 3,
+                             bw, bh, g_hwnd, nullptr, inst, nullptr);
+  HFONT font = CreateFontW(-px(15), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                           CLEARTYPE_QUALITY, 0, L"Segoe UI");
+  auto child = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w,
+                   int h, int id) {
+    HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, px(x), px(y), px(w),
+                             px(h), box, (HMENU)(INT_PTR)id, inst, nullptr);
+    SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
+    return c;
+  };
+  child(L"STATIC",
+        L"Paste or type a Steam console command, for example:\n"
+        L"download_depot 962730 962731 961873864225958869",
+        0, 14, 10, 600, 40, -1);
+  std::wstring clip = clipboard_text();
+  uint32_t a = 0;
+  std::string pr;
+  HWND edit = child(L"EDIT", parse_depot_command(clip, &a, &pr) ? clip.c_str() : L"",
+                    WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 14, 56, 600, 28, 100);
+  child(L"BUTTON", L"Download", WS_TABSTOP | BS_DEFPUSHBUTTON, 394, 100, 106, 32, IDOK);
+  child(L"BUTTON", L"Cancel", WS_TABSTOP, 508, 100, 106, 32, IDCANCEL);
+  ShowWindow(box, SW_SHOW);
+  SetForegroundWindow(box);
+  SetFocus(edit);
+  SendMessageW(edit, EM_SETSEL, 0, -1);
+  g_box_ok = false;
+  EnableWindow(g_hwnd, FALSE);
+  MSG msg;
+  while (IsWindow(box) && GetMessageW(&msg, nullptr, 0, 0)) {
+    if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
+      SendMessageW(box, WM_COMMAND, IDOK, 0);
+      continue;
+    }
+    if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+      SendMessageW(box, WM_COMMAND, IDCANCEL, 0);
+      continue;
+    }
+    if (!IsDialogMessageW(box, &msg)) {
+      TranslateMessage(&msg);
+      DispatchMessageW(&msg);
+    }
+  }
+  EnableWindow(g_hwnd, TRUE);
+  SetForegroundWindow(g_hwnd);
+  DeleteObject(font);
+  if (!g_box_ok) return;
+  uint32_t app = 0;
+  std::string pairs;
+  if (!parse_depot_command(g_box_text, &app, &pairs)) {
+    longan::ui_toast(L"That doesn't look like a download_depot command", 3.5f);
+    return;
+  }
+  char line[300];
+  snprintf(line, sizeof line, "steam: old build requested: app %u, %s", app, pairs.c_str());
+  longan::log_line(line);
+  if (longan::steam_client_download_build(app, pairs, steam_done))
+    longan::ui_toast(L"Downloading that build - it will be its own game in the Library", 4.0f);
+  else
+    longan::ui_toast(L"Couldn't start it: is the game in your Steam library, and not "
+                     L"already downloading?", 4.5f);
+}
+
+void steam_action() {
+  const unsigned app = longan::ui_steam_selected_app();
+  if (!app) return;
+  const auto items = longan::steam_client_items();
+  const auto it = std::find_if(items.begin(), items.end(),
+                               [app](const auto& x) { return x.app_id == app; });
+  if (it == items.end()) return;
+  if (it->downloading || it->queued) {
+    if (longan::steam_client_cancel_download(app))
+      longan::ui_toast(L"Cancelling the download", 2.5f);
+    return;
+  }
+  if (it->installed) {  // show it in the Library
+    for (size_t i = 0; i < g_local.size(); ++i)
+      if (_stricmp(g_local[i].dir.c_str(), it->install_dir.c_str()) == 0) {
+        g_sel = (int)(g_steam.size() + i);
+        publish();
+        set_screen(longan::UI_LIBRARY);
+        return;
+      }
+    longan::ui_toast(u8w(it->title) + L" is downloaded - press Y in the Library to refresh", 3.0f);
+    return;
+  }
+  if (longan::steam_client_download_app(app, steam_done))
+    longan::ui_toast(L"Downloading " + u8w(it->title), 2.5f);
+  else
+    longan::ui_toast(L"Couldn't start the download", 2.5f);
+}
+
+void steam_betas(bool install) {
+  const unsigned app = longan::ui_steam_selected_app();
+  if (!app) return;
+  if (install) {
+    const std::wstring beta = longan::ui_steam_selected_beta();
+    if (beta.empty()) {
+      longan::ui_toast(L"Press View first to pick one of the game's betas", 2.5f);
+      return;
+    }
+    if (longan::steam_client_download_app(app, steam_done, w8(beta)))
+      longan::ui_toast(L"Downloading beta " + beta + L" as its own game", 3.0f);
+    return;
+  }
+  const auto items = longan::steam_client_items();
+  const auto it = std::find_if(items.begin(), items.end(),
+                               [app](const auto& x) { return x.app_id == app; });
+  if (it == items.end()) return;
+  if (!it->betas_loaded) {
+    if (!it->betas_loading && longan::steam_client_fetch_betas(app))
+      longan::ui_toast(L"Checking Steam betas for " + u8w(it->title) + L"\u2026", 2.5f);
+  } else if (it->betas.empty()) {
+    longan::ui_toast(u8w(it->title) + L" has no public Steam betas", 2.5f);
+  } else {
+    longan::ui_steam_next_beta();
+    longan::ui_sfx_move();
+  }
+}
+
 void move(int how) {  // 0 left, 1 right, 2 up, 3 down
+  if (g_screen == longan::UI_STEAM) {
+    if (how == 2) longan::ui_steam_nav_up();
+    else if (how == 3) longan::ui_steam_nav_down();
+    else longan::ui_steam_cycle_filter(how == 0 ? -1 : 1);
+    return;
+  }
   if (g_games.empty()) return;
   if (how < 2) g_sel = longan::ui_library_move(g_sel, how == 0 ? -1 : 1);
   else g_sel = longan::ui_library_move_row(g_sel, how == 2 ? -1 : 1);
@@ -448,9 +758,30 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case VK_RIGHT: move(1); break;
         case VK_UP: move(2); break;
         case VK_DOWN: move(3); break;
-        case VK_RETURN: launch(g_sel); break;
+        case VK_RETURN:
+          if (g_screen == longan::UI_STEAM) steam_action();
+          else launch(g_sel);
+          break;
         case VK_F5: rescan(); break;
         case 'I': pick_zip(); break;
+        case VK_TAB:
+          set_screen(g_screen == longan::UI_STEAM ? longan::UI_LIBRARY : longan::UI_STEAM);
+          break;
+        case 'D':
+          if (g_screen == longan::UI_STEAM) depot_box();
+          break;
+        case 'V':
+          if (g_screen == longan::UI_STEAM) steam_betas(false);
+          break;
+        case 'M':
+          if (g_screen == longan::UI_STEAM) steam_betas(true);
+          break;
+        case 'R':
+          if (g_screen == longan::UI_STEAM) longan::steam_client_refresh_remote(steam_done);
+          break;
+        case VK_BACK:
+          if (g_screen == longan::UI_STEAM) set_screen(longan::UI_LIBRARY);
+          break;
         case VK_ESCAPE:
           if (!shell_is_us()) g_running = false;  // as the shell there is nothing behind it
           break;
@@ -473,7 +804,9 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_LBUTTONDOWN: {
       const auto c = longan::ui_hit_test((short)LOWORD(l), (short)HIWORD(l));
-      if (c.type == longan::ui_click_type::select_game) {
+      if (c.type == longan::ui_click_type::tab) {
+        set_screen((longan::ui_screen)c.index);
+      } else if (c.type == longan::ui_click_type::select_game) {
         g_sel = c.index;
         publish();
       } else if (c.type == longan::ui_click_type::play) {
@@ -589,9 +922,30 @@ void poll_pad() {
   if (fire & XINPUT_GAMEPAD_DPAD_RIGHT) move(1);
   if (fire & XINPUT_GAMEPAD_DPAD_UP) move(2);
   if (fire & XINPUT_GAMEPAD_DPAD_DOWN) move(3);
-  if ((down & XINPUT_GAMEPAD_A) && now - g_game_started > 3000) launch(g_sel);
-  if (down & XINPUT_GAMEPAD_Y) rescan();
-  if (down & XINPUT_GAMEPAD_X) pick_zip();
+  if (down & (XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER))
+    set_screen(g_screen == longan::UI_STEAM ? longan::UI_LIBRARY : longan::UI_STEAM);
+  if (g_screen == longan::UI_STEAM) {
+    // A download / cancel / show in Library, X refresh, Y sign in again,
+    // B Library, View betas, Menu install the beta, R3 an older build
+    const bool combo = (b & XINPUT_GAMEPAD_BACK) && (b & XINPUT_GAMEPAD_START);
+    if (down & XINPUT_GAMEPAD_A) steam_action();
+    if (down & XINPUT_GAMEPAD_X) {
+      longan::steam_client_refresh_remote(steam_done);
+      longan::ui_toast(L"Refreshing Steam library\u2026", 2.0f);
+    }
+    if (down & XINPUT_GAMEPAD_Y) {
+      longan::steam_client_begin_qr(steam_done);
+      longan::ui_toast(L"Getting a Steam sign-in QR code\u2026", 2.0f);
+    }
+    if (down & XINPUT_GAMEPAD_B) set_screen(longan::UI_LIBRARY);
+    if ((down & XINPUT_GAMEPAD_BACK) && !combo) steam_betas(false);
+    if ((down & XINPUT_GAMEPAD_START) && !combo) steam_betas(true);
+    if (down & (XINPUT_GAMEPAD_RIGHT_THUMB | XINPUT_GAMEPAD_LEFT_THUMB)) depot_box();
+  } else {
+    if ((down & XINPUT_GAMEPAD_A) && now - g_game_started > 3000) launch(g_sel);
+    if (down & XINPUT_GAMEPAD_Y) rescan();
+    if (down & XINPUT_GAMEPAD_X) pick_zip();
+  }
   // Back + Start: leave (as the shell: open the Windows desktop instead)
   if ((b & XINPUT_GAMEPAD_BACK) && (b & XINPUT_GAMEPAD_START) &&
       (down & (XINPUT_GAMEPAD_BACK | XINPUT_GAMEPAD_START))) {
@@ -642,6 +996,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
   g_games_dir = dir + "\\Games";
   CreateDirectoryA(g_games_dir.c_str(), nullptr);
   longan::audio_init();
+  longan::steam_client_init(dir, g_games_dir);
 
   WNDCLASSW wc{};
   wc.lpfnWndProc = wndproc;
@@ -677,6 +1032,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
       DispatchMessageW(&msg);
     }
     poll_pad();
+    sync_steam();
+    if (g_steam_changed.exchange(false)) rescan();  // a download finished
     if (IsIconic(g_hwnd)) {
       Sleep(50);
       continue;

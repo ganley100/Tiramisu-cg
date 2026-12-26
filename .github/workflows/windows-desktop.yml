@@ -29,16 +29,21 @@ jobs:
         shell: cmd
         run: |
           mkdir out\desktop
-          clang-cl /nologo /c /O2 /MT src\host\vendor\qrcodegen.c /Foout\desktop\qrcodegen.obj
+          clang-cl /nologo /c /O2 /MT -Wno-everything src\host\vendor\qrcodegen.c ^
+            src\host\vendor\miniz.c src\host\vendor\miniz_tdef.c src\host\vendor\miniz_tinfl.c ^
+            src\host\vendor\miniz_zip.c third_party\zstddeclib.c /Foout\desktop\
           if errorlevel 1 exit /b 1
           clang-cl /nologo /std:c++20 /EHsc /O2 /MT /DUNICODE /D_UNICODE /DNOMINMAX ^
             /D_CRT_SECURE_NO_WARNINGS /D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH /DTIRAMISU_DESKTOP=1 -Wno-everything ^
             src\desktop\main_win32.cpp src\desktop\desktop_stubs.cpp ^
             src\host\ui.cpp src\host\cover_art.cpp src\host\exe_icon.cpp src\host\settings.cpp ^
             src\host\host_log.cpp src\host\audio.cpp src\host\boot_anim.cpp ^
-            out\desktop\qrcodegen.obj /Foout\desktop\ /Feout\desktop\ChrisGameLibrary.exe ^
+            src\host\steam_client.cpp src\host\steam_install.cpp src\trt\steam_auth.cpp src\trt\steam_library.cpp ^
+            out\desktop\qrcodegen.obj out\desktop\miniz.obj out\desktop\miniz_tdef.obj ^
+            out\desktop\miniz_tinfl.obj out\desktop\miniz_zip.obj out\desktop\zstddeclib.obj ^
+            /Foout\desktop\ /Feout\desktop\ChrisGameLibrary.exe ^
             /link /subsystem:windows d3d11.lib dxgi.lib d2d1.lib dwrite.lib shell32.lib ole32.lib ^
-            oleaut32.lib advapi32.lib user32.lib windowsapp.lib shcore.lib
+            oleaut32.lib advapi32.lib user32.lib windowsapp.lib shcore.lib bcrypt.lib ws2_32.lib gdi32.lib
           if errorlevel 1 exit /b 1
 
       - name: Microsoft Defender scan of the exe
@@ -103,9 +108,16 @@ jobs:
           $wsh.SendKeys("{RIGHT}{RIGHT}{DOWN}")
           Start-Sleep 5
           Shot "out\desktop\screenshot-2.png"
+          $wsh.SendKeys("{TAB}")   # the Steam tab: sign-in QR code
+          Start-Sleep 15
+          Shot "out\desktop\screenshot-steam.png"
+          $wsh.SendKeys("d")       # the older-build box
+          Start-Sleep 3
+          Shot "out\desktop\screenshot-depot.png"
+          $wsh.SendKeys("{ESC}")
           "still running: $(-not $p.HasExited)" | Tee-Object out\desktop\run.txt
           Get-Content "$env:LOCALAPPDATA\ChrisGameLibrary\tiramisu.log" -ErrorAction SilentlyContinue |
-            Select-String "steam:|focus:|pad:" | Tee-Object -Append out\desktop\run.txt
+            Select-String "steam|focus:|pad:" | Tee-Object -Append out\desktop\run.txt
           if (-not $p.HasExited) { Stop-Process $p.Id }
           Copy-Item "$env:LOCALAPPDATA\ChrisGameLibrary\*.log" out\desktop\ -ErrorAction SilentlyContinue
           Get-ChildItem -Recurse "$env:LOCALAPPDATA\ChrisGameLibrary" | Select-Object FullName, Length |
