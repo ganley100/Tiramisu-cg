@@ -65,6 +65,9 @@ jobs:
           New-Item -ItemType Directory -Force "$steam\steamapps\common" | Out-Null
           New-Item -Path "HKCU:\Software\Valve\Steam" -Force | Out-Null
           Set-ItemProperty -Path "HKCU:\Software\Valve\Steam" -Name SteamPath -Value "c:/fakesteam"
+          # as on a real PC: Steam's own folder listed again, spelled differently
+          "`"libraryfolders`"`n{`n`t`"0`"`n`t{`n`t`t`"path`"`t`t`"C:\\FakeSteam`"`n`t}`n}" |
+            Set-Content "$steam\steamapps\libraryfolders.vdf"
           $games = @(
             @{id=6220; n="FlatOut"}, @{id=1145360; n="Hades"}, @{id=413150; n="Stardew Valley"},
             @{id=1091500; n="Cyberpunk 2077"}, @{id=504230; n="Celeste"}, @{id=1245620; n="ELDEN RING"},
@@ -101,6 +104,8 @@ jobs:
           Start-Sleep 5
           Shot "out\desktop\screenshot-2.png"
           "still running: $(-not $p.HasExited)" | Tee-Object out\desktop\run.txt
+          Get-Content "$env:LOCALAPPDATA\ChrisGameLibrary\tiramisu.log" -ErrorAction SilentlyContinue |
+            Select-String "steam:|focus:|pad:" | Tee-Object -Append out\desktop\run.txt
           if (-not $p.HasExited) { Stop-Process $p.Id }
           Copy-Item "$env:LOCALAPPDATA\ChrisGameLibrary\*.log" out\desktop\ -ErrorAction SilentlyContinue
           Get-ChildItem -Recurse "$env:LOCALAPPDATA\ChrisGameLibrary" | Select-Object FullName, Length |

@@ -112,13 +112,20 @@ std::vector<steam_game> scan_steam() {
     longan::log_line("steam: Steam is not installed (no SteamPath)");
     return games;
   }
-  std::vector<std::string> libs{root};
+  // Steam's own folder is in libraryfolders.vdf too, spelled differently
+  // ("c:/program files (x86)/steam" vs "C:\\Program Files (x86)\\Steam"):
+  // compare without case and trailing slashes
+  std::vector<std::string> libs;
+  auto add_lib = [&](std::string p) {
+    std::replace(p.begin(), p.end(), '/', '\\');
+    while (p.size() > 3 && p.back() == '\\') p.pop_back();
+    for (const auto& l : libs)
+      if (_stricmp(l.c_str(), p.c_str()) == 0) return;
+    libs.push_back(p);
+  };
+  add_lib(root);
   for (auto& kv : vdf_pairs(root + "\\steamapps\\libraryfolders.vdf"))
-    if (kv.first == "path") {
-      std::string p = kv.second;
-      std::replace(p.begin(), p.end(), '/', '\\');
-      if (std::find(libs.begin(), libs.end(), p) == libs.end()) libs.push_back(p);
-    }
+    if (kv.first == "path") add_lib(kv.second);
   // tools and runtimes Steam installs that are not games
   static const uint32_t skip[] = {228980, 1070560, 1391110, 1628350, 1493710, 2180100, 250820};
   for (const auto& lib : libs) {
@@ -136,7 +143,9 @@ std::vector<steam_game> scan_steam() {
       if (!g.appid || g.name.empty()) continue;
       if (std::find(std::begin(skip), std::end(skip), g.appid) != std::end(skip)) continue;
       if (g.name.rfind("Steamworks", 0) == 0 || g.name.rfind("Proton", 0) == 0) continue;
-      games.push_back(g);
+      bool dup = false;  // one entry per game, whatever folder lists it
+      for (const auto& o : games) dup = dup || o.appid == g.appid;
+      if (!dup) games.push_back(g);
     } while (FindNextFileA(h, &fd));
     FindClose(h);
   }
@@ -293,6 +302,7 @@ std::vector<local_game> g_local;  // shown after the Steam games
 std::vector<longan::ui_game> g_games;
 int g_sel = 0;
 bool g_running = true;
+bool g_launched = false;  // a game was started from the Library this session
 DWORD g_game_started = 0;  // tick of the last launch (input pause while Steam starts it)
 
 void publish() { longan::ui_set_games(g_games, g_sel); }
@@ -403,6 +413,7 @@ void launch(int i) {
       CloseHandle(pi.hProcess);
       CloseHandle(pi.hThread);
       g_game_started = GetTickCount();
+      g_launched = true;
     } else {
       longan::ui_toast(L"Couldn't start " + u8w(l.name), 4.0f);
     }
@@ -416,6 +427,7 @@ void launch(int i) {
   longan::log_line(line);
   ShellExecuteW(nullptr, L"open", uri.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
   g_game_started = GetTickCount();
+  g_launched = true;
 }
 
 void move(int how) {  // 0 left, 1 right, 2 up, 3 down
@@ -485,22 +497,83 @@ DWORD pad_state(DWORD i, XINPUT_STATE* st) {
   return fn ? fn(i, st) : ERROR_DEVICE_NOT_CONNECTED;
 }
 
+// Should the Library take controller input now? Not while a game we started
+// has the screen; yes otherwise. In Windows' full screen experience the
+// Library's window is not always the active one (the full screen host, the
+// Game Bar...), so "is our window active" alone would ignore every button.
+std::string exe_of(HWND w) {
+  DWORD pid = 0;
+  GetWindowThreadProcessId(w, &pid);
+  std::string name;
+  if (HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+    wchar_t buf[MAX_PATH];
+    DWORD n = MAX_PATH;
+    if (QueryFullProcessImageNameW(h, 0, buf, &n)) {
+      const std::wstring f(buf, n);
+      name = w8(f.substr(f.find_last_of(L'\\') + 1));
+    }
+    CloseHandle(h);
+  }
+  return name;
+}
+bool input_for_us() {
+  HWND fg = GetForegroundWindow();
+  static HWND last_fg = (HWND)-1;
+  const std::string exe = fg ? exe_of(fg) : std::string();
+  if (fg != last_fg) {
+    last_fg = fg;
+    char cls[128] = {};
+    if (fg) GetClassNameA(fg, cls, sizeof cls);
+    char line[300];
+    snprintf(line, sizeof line, "focus: active window %s (%s)%s", exe.empty() ? "-" : exe.c_str(),
+             cls, fg == g_hwnd ? " = the Library" : "");
+    longan::log_line(line);
+  }
+  if (!fg || fg == g_hwnd) return true;
+  DWORD pid = 0;
+  GetWindowThreadProcessId(fg, &pid);
+  if (pid == GetCurrentProcessId() || !g_launched) return true;
+  // Windows' own shell and overlay windows never count as a game
+  static const char* shell[] = {"explorer.exe", "ShellHost.exe", "ShellExperienceHost.exe",
+                                "StartMenuExperienceHost.exe", "ApplicationFrameHost.exe",
+                                "GameBar.exe", "GameBarFTServer.exe", "XboxPcApp.exe",
+                                "TextInputHost.exe", "SearchHost.exe", "LockApp.exe",
+                                "ArmouryCrate.exe", "ArmourySocketServer.exe"};
+  for (const char* e : shell)
+    if (_stricmp(exe.c_str(), e) == 0) return true;
+  // a full screen window of another program: the game has the screen
+  RECT r{}, m{};
+  MONITORINFO mi{sizeof mi};
+  GetWindowRect(fg, &r);
+  if (GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mi)) m = mi.rcMonitor;
+  const bool full = r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom;
+  return !full;
+}
+
 void poll_pad() {
   static WORD prev = 0;
   static DWORD next_repeat = 0;
   XINPUT_STATE st{};
   WORD b = 0;
+  // every connected controller (the Ally's built-in one may not be slot 0)
+  static DWORD seen = 0;
   for (DWORD i = 0; i < 4; ++i)
     if (pad_state(i, &st) == ERROR_SUCCESS) {
-      b = st.Gamepad.wButtons;
+      if (!(seen & (1u << i))) {
+        seen |= 1u << i;
+        char line[64];
+        snprintf(line, sizeof line, "pad: controller in slot %lu", (unsigned long)i);
+        longan::log_line(line);
+      }
+      WORD pb = st.Gamepad.wButtons;
       const SHORT lx = st.Gamepad.sThumbLX, ly = st.Gamepad.sThumbLY;
-      if (lx < -16000) b |= XINPUT_GAMEPAD_DPAD_LEFT;
-      if (lx > 16000) b |= XINPUT_GAMEPAD_DPAD_RIGHT;
-      if (ly > 16000) b |= XINPUT_GAMEPAD_DPAD_UP;
-      if (ly < -16000) b |= XINPUT_GAMEPAD_DPAD_DOWN;
-      break;
+      if (lx < -16000) pb |= XINPUT_GAMEPAD_DPAD_LEFT;
+      if (lx > 16000) pb |= XINPUT_GAMEPAD_DPAD_RIGHT;
+      if (ly > 16000) pb |= XINPUT_GAMEPAD_DPAD_UP;
+      if (ly < -16000) pb |= XINPUT_GAMEPAD_DPAD_DOWN;
+      b |= pb;
     }
-  if (GetForegroundWindow() != g_hwnd) {  // a game has the screen
+  if (!input_for_us()) {  // a game has the screen
     prev = b;
     return;
   }
@@ -591,6 +664,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
     return 1;
   }
   DragAcceptFiles(g_hwnd, TRUE);
+  SetForegroundWindow(g_hwnd);
+  SetFocus(g_hwnd);
   longan::ui_set_screen(longan::UI_LIBRARY);
   longan::ui_dismiss_first_run();
   rescan();
