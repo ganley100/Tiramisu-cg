@@ -388,7 +388,7 @@ void rescan() {
     g.name = u8w(s.name);
     g.key_utf8 = s.name;
     g.engine_type = L"Steam";
-    g.meta = L"App " + std::to_wstring(s.appid);
+    g.meta.clear();  // (the Home screen shows meta as the input mode)
     g.source_badge = L"Steam";
     g_games.push_back(g);
     longan::cover_art_request(s.name, s.dir, s.appid, "pc");
@@ -402,7 +402,7 @@ void rescan() {
       g.key_utf8 = l.name;
       g.engine_type = L"Steam build";
       g.source_badge = L"Steam";
-      g.meta = L"App " + std::to_wstring(l.appid);
+      g.meta.clear();
       g_games.push_back(g);
       longan::cover_art_request(l.name, l.dir, l.appid, "pc");
       continue;

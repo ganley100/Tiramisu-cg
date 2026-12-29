@@ -31,6 +31,19 @@
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "dwrite.lib")
 
+// what the screens call the device the app runs on
+#if defined(TIRAMISU_DESKTOP)
+#define DEV_W L"Ally"
+#define DEV_SETTINGS_SUB L"Chris Game Library for the ROG Xbox Ally"
+#define DEV_SETTINGS_FOOT L"ROG Xbox Ally (Windows 11)\nChanges save automatically."
+#define DEV_SESSION L"ROG Xbox Ally  \u00b7  In-Game"
+#else
+#define DEV_W L"Xbox"
+#define DEV_SETTINGS_SUB L"Tiramisu UWP Runtime & Xbox Dev Mode Config"
+#define DEV_SETTINGS_FOOT L"Xbox Series X|S Dev Mode\nChanges save automatically."
+#define DEV_SESSION L"Xbox Dev Mode Session  \u00b7  In-Game"
+#endif
+
 namespace longan {
 
 namespace {
@@ -1538,7 +1551,7 @@ void draw_game_row(const home_layout& H, const std::vector<int>& view, bool libr
   const std::wstring where =
       gm.is_external ? (L"On " + (gm.source_badge.empty() ? std::wstring(L"USB drive")
                                                           : gm.source_badge))
-                     : std::wstring(L"Installed on Xbox");
+                     : std::wstring(L"Installed on " DEV_W);
   std::wstring meta = std::wstring(pc ? L"PC" : platform_label(gm.platform)) + L"  ·  " +
                       gm.engine_type + L"  ·  " + where;
   if (library_tab) meta += L"  ·  " + gm.exe;
@@ -1578,7 +1591,7 @@ void draw_game_row(const home_layout& H, const std::vector<int>& view, bool libr
         break;
       case row_btn::uninstall:
         if (gm.is_external) {
-          label = g_usb_installing ? L"Installing…" : L"⬇  Save to Xbox";
+          label = g_usb_installing ? L"Installing…" : L"⬇  Save to " DEV_W;
           text_br = g_br_accent;
           edge_br = g_br_accent;
         } else if (g_delete_confirm_idx == sel) {
@@ -1627,7 +1640,7 @@ void draw_game_row(const home_layout& H, const std::vector<int>& view, bool libr
       {L"Engine", pc ? gm.engine_type : (gm.core_name.empty() ? L"—" : gm.core_name)},
       {L"Input", input},
       {L"Location", gm.is_external ? (gm.source_badge.empty() ? L"USB" : gm.source_badge)
-                                   : L"Xbox"}};
+                                   : DEV_W}};
   float ix = H.x0;
   for (const auto& kv : info) {
     text_out_line(g_f_small, ix, H.info_y, sx(220.0f), sy(22.0f), kv[0].c_str(), g_br_dim,
@@ -1782,7 +1795,7 @@ void draw_library_screen() {
                       meta.c_str(), g_br_dim, DWRITE_TEXT_ALIGNMENT_LEADING,
                       DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
         text_out_line(g_f_small, rx + rw - sx(260.0f), ry, sx(240.0f), rh,
-                      ui.installed_internal ? L"Installed on Xbox ✓" : L"Not installed",
+                      ui.installed_internal ? L"Installed on " DEV_W L" ✓" : L"Not installed",
                       ui.installed_internal ? g_br_accent : g_br_dim,
                       DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
       }
@@ -1824,7 +1837,7 @@ void draw_library_screen() {
     }
     draw_bar_btn(1, L"↻  Rescan", g_br_white, g_br_border_hi, false, L'Y', g_br_xbox_y);
     draw_bar_btn(2, L"Pick Folder", g_br_white, g_br_border_hi, false, 0, nullptr);
-    draw_controller_footer({{L'A', L"Download to Xbox"},
+    draw_controller_footer({{L'A', L"Download to " DEV_W},
                             {L'Y', L"Rescan USB"},
                             {L'B', L"All Games"},
                             {L'⇄', L"LT / RT  Collections"}});
@@ -1983,7 +1996,7 @@ void draw_gog_screen() {
     text_out(g_f_body, L.pad_x + sx(26.0f), L.list_y0 + sy(24.0f), L.left_w - sx(52.0f),
              sy(140.0f),
              g_gog_signed_in ? L"Loading your GOG games… (X to refresh)"
-                             : L"Sign in to GOG to see your games and install them on this Xbox.",
+                             : L"Sign in to GOG to see your games and install them on this " DEV_W L".",
              g_br_dim);
   } else {
     const int start = gog_first_visible(L);
@@ -2034,7 +2047,7 @@ void draw_gog_screen() {
     const wchar_t* bt = sel.downloading || sel.queued ? L"Cancel download"
                         : sel.installed              ? L"▶  Play (in your Library)"
                         : !sel.windows               ? L"No Windows version"
-                                                     : L"Install on Xbox";
+                                                     : L"Install on " DEV_W;
     text_out(g_f_nav, L.right_x + sx(24.0f), y, bw, sy(48.0f), bt, g_br_ink,
              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     y += sy(60.0f);
@@ -2108,7 +2121,7 @@ void draw_steam_screen() {
              g_steam_filter == 2 ? L"No downloads or queued installs."
              : g_steam_filter == 1 ? L"No installed Steam games."
              : g_steam_signed_in ? L"No titles found. Refresh to reload your Steam library."
-             : L"Sign in with Steam QR to view your library and install games on Xbox.",
+             : L"Sign in with Steam QR to view your library and install games on " DEV_W L".",
              g_br_dim);
   } else {
     int start = 0;
@@ -2196,8 +2209,8 @@ void draw_steam_screen() {
     }
     std::wstring bt = sel.downloading || sel.queued
                           ? L"Cancel download"
-                          : (sel.installed ? L"▶  Launch on Xbox"
-                                           : g_steam_signed_in ? L"Install on Xbox"
+                          : (sel.installed ? L"▶  Launch on " DEV_W
+                                           : g_steam_signed_in ? L"Install on " DEV_W
                                                                   : L"Sign in to install");
     text_out(g_f_nav, right_x + sx(24.0f), by, right_w - sx(48.0f), sy(48.0f),
              bt.c_str(), action_enabled ? g_br_ink : g_br_dim, DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -2462,7 +2475,7 @@ void draw_settings_screen() {
   text_out(g_f_h2, pad_x + sx(22.0f), top_y + sy(22.0f), left_w - sx(44.0f),
            sy(34.0f), L"System Settings", g_br_white);
   text_out(g_f_small, pad_x + sx(22.0f), top_y + sy(58.0f), left_w - sx(44.0f),
-           sy(42.0f), L"Tiramisu UWP Runtime & Xbox Dev Mode Config", g_br_dim);
+           sy(42.0f), DEV_SETTINGS_SUB, g_br_dim);
 
   const int section = selected_settings_section();
   for (int i = 0; i < static_cast<int>(std::size(k_settings_sections)); ++i) {
@@ -2494,7 +2507,7 @@ void draw_settings_screen() {
 
   text_out(g_f_small, pad_x + sx(22.0f), top_y + full_h - sy(92.0f),
            left_w - sx(44.0f), sy(72.0f),
-           g_sysinfo.empty() ? L"Xbox Series X|S Dev Mode\nChanges save automatically."
+           g_sysinfo.empty() ? DEV_SETTINGS_FOOT
                              : (g_sysinfo + L"\nChanges save automatically.").c_str(),
            g_br_dim);
 
@@ -2601,7 +2614,7 @@ void draw_quick_menu() {
              g_steam_persona.empty() ? L"Steam User" : g_steam_persona.c_str(),
              (unsigned long long)g_steam_id64);
   } else {
-    swprintf(acct_buf, 160, L"Xbox Dev Mode Session  ·  In-Game");
+    swprintf(acct_buf, 160, DEV_SESSION);
   }
   text_out(g_f_small, px + sx(28.0f), py + sy(56.0f), pw * 0.55f, sy(22.0f),
            acct_buf, g_br_accent);
@@ -2777,7 +2790,7 @@ void draw_found_prompt(float dt) {
                 DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
   text_out(g_f_small, tx, py + sy(140.0f), tw, sy(48.0f),
            L"Play it straight from the drive, or copy it to D:\\DevelopmentFiles so it stays "
-           L"on your Xbox.",
+           L"on your " DEV_W L".",
            g_br_sub);
   const float bh = sy(44.0f), by = py + ph - bh - sy(30.0f);
   const float bw1 = sx(196.0f), bw2 = sx(196.0f), bw3 = sx(120.0f);
@@ -2789,7 +2802,7 @@ void draw_found_prompt(float dt) {
   fill_rrect(x2, by, bw2, bh, bh * 0.5f, g_br_glass2);
   stroke_rrect(x2, by, bw2, bh, bh * 0.5f, g_br_border_hi, sc(1.1f));
   draw_xbox_btn(x2 + sx(24.0f), by + bh * 0.5f, sc(11.0f), L'X', g_br_xbox_x, false);
-  text_out_line(g_f_small, x2 + sx(40.0f), by, bw2 - sx(48.0f), bh, L"Copy to Xbox",
+  text_out_line(g_f_small, x2 + sx(40.0f), by, bw2 - sx(48.0f), bh, L"Copy to " DEV_W,
                 g_br_white, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
   const float x3 = x2 + bw2 + sx(12.0f);
   fill_rrect(x3, by, bw3, bh, bh * 0.5f, g_br_pill_bg);
