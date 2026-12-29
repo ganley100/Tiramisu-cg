@@ -15,13 +15,23 @@ $L = "out\desktop\layout"
 Remove-Item -Recurse -Force $L -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force "$L\Assets", "$L\Public" | Out-Null
 Copy-Item out\desktop\ChrisGameLibrary.exe $L
-Copy-Item package\desktop\AppxManifest.xml, package\desktop\CustomCapability.SCCD $L
+Copy-Item package\desktop\CustomCapability.SCCD $L
+$ver = if ($env:DESKTOP_VERSION) { $env:DESKTOP_VERSION } else { "0.3.4.0" }
+(Get-Content package\desktop\AppxManifest.xml -Raw) -replace 'Version="0\.3\.0\.0"', "Version=`"$ver`"" |
+  Set-Content -Encoding UTF8 "$L\AppxManifest.xml"
 Copy-Item package\desktop\Public.txt "$L\Public\readme.txt"
 Add-Type -AssemblyName System.Drawing
 foreach ($a in @(@("StoreLogo.png",50), @("Square150x150Logo.png",150), @("Square44x44Logo.png",44), @("SplashScreen.png",620))) {
-  if (Test-Path "package\Assets\$($a[0])") { Copy-Item "package\Assets\$($a[0])" "$L\Assets\"; continue }
+  $logo = "package\branding\logo.png"
   $bmp = New-Object System.Drawing.Bitmap $a[1], $a[1]
-  [System.Drawing.Graphics]::FromImage($bmp).Clear([System.Drawing.Color]::DarkGreen)
+  $g = [System.Drawing.Graphics]::FromImage($bmp)
+  $g.Clear([System.Drawing.Color]::FromArgb(255, 16, 18, 24))
+  if (Test-Path $logo) {
+    $img = [System.Drawing.Image]::FromFile((Resolve-Path $logo).Path)
+    $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $m = [int]($a[1] * 0.1); $g.DrawImage($img, $m, $m, $a[1] - 2 * $m, $a[1] - 2 * $m); $img.Dispose()
+  }
+  $g.Dispose()
   $bmp.Save("$L\Assets\$($a[0])")
 }
 $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" -ErrorAction SilentlyContinue |

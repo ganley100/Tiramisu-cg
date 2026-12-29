@@ -130,12 +130,22 @@ jobs:
           $L = "out\desktop\layout"
           New-Item -ItemType Directory -Force "$L\Assets", "$L\Public" | Out-Null
           Copy-Item out\desktop\ChrisGameLibrary.exe $L
-          Copy-Item package\desktop\AppxManifest.xml, package\desktop\CustomCapability.SCCD $L
+          Copy-Item package\desktop\CustomCapability.SCCD $L
+          (Get-Content package\desktop\AppxManifest.xml -Raw) -replace 'Version="0\.3\.0\.0"', 'Version="0.3.4.0"' |
+            Set-Content -Encoding UTF8 "$L\AppxManifest.xml"
           Copy-Item package\desktop\Public.txt "$L\Public\readme.txt"
           Add-Type -AssemblyName System.Drawing
           foreach ($a in @(@("StoreLogo.png",50), @("Square150x150Logo.png",150), @("Square44x44Logo.png",44), @("SplashScreen.png",620))) {
+            $logo = "package\branding\logo.png"
             $bmp = New-Object System.Drawing.Bitmap $a[1], $a[1]
-            [System.Drawing.Graphics]::FromImage($bmp).Clear([System.Drawing.Color]::DarkGreen)
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.Clear([System.Drawing.Color]::FromArgb(255, 16, 18, 24))
+            if (Test-Path $logo) {
+              $img = [System.Drawing.Image]::FromFile((Resolve-Path $logo).Path)
+              $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+              $m = [int]($a[1] * 0.1); $g.DrawImage($img, $m, $m, $a[1] - 2 * $m, $a[1] - 2 * $m); $img.Dispose()
+            }
+            $g.Dispose()
             $bmp.Save("$L\Assets\$($a[0])")
           }
           $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" | Sort-Object FullName | Select-Object -Last 1
@@ -174,6 +184,11 @@ jobs:
           $bmp.Save("out\desktop\screenshot-packaged.png")
           $running = Get-Process ChrisGameLibrary -ErrorAction SilentlyContinue
           "packaged app running: $([bool]$running)" | Tee-Object -Append out\desktop\package.txt
+          # the zip to install on the Ally: msix, its certificate, Install.cmd, the exe
+          New-Item -ItemType Directory -Force out\desktop\zip | Out-Null
+          Copy-Item out\desktop\ChrisGameLibrary.msix, out\desktop\ChrisGameLibrary.exe, package\desktop\Install.cmd out\desktop\zip
+          Copy-Item out\desktop\test.cer out\desktop\zip\dev.cer
+          Compress-Archive -Force out\desktop\zip\* out\desktop\ChrisGameLibrary-Windows.zip
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -181,6 +196,7 @@ jobs:
           name: chris-game-library-windows
           path: |
             out/desktop/ChrisGameLibrary.exe
+            out/desktop/ChrisGameLibrary-Windows.zip
             out/desktop/*.png
             out/desktop/*.txt
             out/desktop/*.log
