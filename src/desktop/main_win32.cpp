@@ -202,15 +202,61 @@ void find_main_exe(const std::string& dir, int depth, std::string* best, ULONGLO
   } while (FindNextFileA(h, &fd));
   FindClose(h);
 }
-std::vector<local_game> scan_local() {
-  std::vector<local_game> out;
+// ---- where games live: this PC, or another drive such as the SD card ----
+// The choice is a drive root ("D:\\") kept in <state>\\games_drive.txt; games
+// then go to <drive>\\ChrisGameLibrary\\Games. Any drive's own \\Games folder
+// (games copied onto the card by hand) is listed too.
+struct drive_info {
+  std::string root;  // "D:\\"
+  std::wstring label;
+  bool removable = false;
+};
+std::vector<drive_info> other_drives() {
+  std::vector<drive_info> out;
+  wchar_t sysdir[MAX_PATH] = L"C:\\";
+  GetWindowsDirectoryW(sysdir, MAX_PATH);
+  const DWORD mask = GetLogicalDrives();
+  for (int i = 0; i < 26; ++i) {
+    if (!(mask & (1u << i))) continue;
+    const char letter = (char)('A' + i);
+    if (toupper(letter) == toupper((char)sysdir[0])) continue;
+    const std::string root = std::string(1, letter) + ":\\";
+    const UINT t = GetDriveTypeA(root.c_str());
+    if (t != DRIVE_REMOVABLE && t != DRIVE_FIXED) continue;
+    wchar_t name[MAX_PATH] = {};
+    if (!GetVolumeInformationA(root.c_str(), nullptr, 0, nullptr, nullptr, nullptr, nullptr, 0))
+      continue;  // no media (an empty card slot)
+    GetVolumeInformationW(u8w(root).c_str(), name, MAX_PATH, nullptr, nullptr, nullptr, nullptr, 0);
+    drive_info d{root, name, t == DRIVE_REMOVABLE};
+    out.push_back(d);
+  }
+  return out;
+}
+std::wstring drive_label(const std::string& root) {
+  if (root.empty()) return L"This PC (C:)";
+  for (const auto& d : other_drives())
+    if (_stricmp(d.root.c_str(), root.c_str()) == 0) {
+      std::wstring l = d.removable ? L"SD card" : (d.label.empty() ? L"Drive" : d.label);
+      return l + L" (" + u8w(root.substr(0, 2)) + L")";
+    }
+  return u8w(root.substr(0, 2)) + L" (not connected)";
+}
+std::string g_games_drive;  // "" = this PC
+std::string games_dir_for(const std::string& state, const std::string& drive) {
+  return drive.empty() ? state + "\\Games" : drive + "ChrisGameLibrary\\Games";
+}
+
+void scan_root(const std::string& root, std::vector<local_game>& out) {
   WIN32_FIND_DATAA fd;
-  HANDLE h = FindFirstFileA((g_games_dir + "\\*").c_str(), &fd);
-  if (h == INVALID_HANDLE_VALUE) return out;
+  HANDLE h = FindFirstFileA((root + "\\*").c_str(), &fd);
+  if (h == INVALID_HANDLE_VALUE) return;
   do {
     const std::string n = fd.cFileName;
     if (n == "." || n == ".." || !(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-    local_game g{n, g_games_dir + "\\" + n, {}};
+    bool dup = false;
+    for (const auto& o : out) dup = dup || _stricmp(o.name.c_str(), n.c_str()) == 0;
+    if (dup) continue;
+    local_game g{n, root + "\\" + n, {}};
     const auto steam = longan::inspect_steam_install(g.dir);
     if (steam.app_id && steam.state == longan::steam_install_state::incomplete) continue;
     if (steam.app_id && steam.state == longan::steam_install_state::ready) {
@@ -223,6 +269,17 @@ std::vector<local_game> scan_local() {
     if (!g.exe.empty()) out.push_back(g);
   } while (FindNextFileA(h, &fd));
   FindClose(h);
+}
+std::vector<local_game> scan_local() {
+  std::vector<local_game> out;
+  scan_root(g_games_dir, out);
+  // the app's Games folder on this PC when games now go elsewhere, and any
+  // drive's own Games folder (an SD card filled on another PC)
+  scan_root(g_state_dir + "\\Games", out);
+  for (const auto& d : other_drives()) {
+    scan_root(d.root + "Games", out);
+    scan_root(d.root + "ChrisGameLibrary\\Games", out);
+  }
   std::sort(out.begin(), out.end(), [](const local_game& a, const local_game& b) {
     return _stricmp(a.name.c_str(), b.name.c_str()) < 0;
   });
@@ -854,7 +911,7 @@ void run_tool(int i) {
 }
 
 // ---- Settings tab ----
-longan::ui_setting g_set[5];
+longan::ui_setting g_set[6];
 int g_set_sel = 0;
 bool shell_is_us();
 bool set_shell(bool on);
@@ -874,10 +931,70 @@ void sync_settings() {
   row(3, L"GOG account", longan::gog_client_account().signed_in ? L"Signed in" : L"Not signed in", false);
   row(4, L"App version", u8w(longan::settings_app_version().empty() ? "dev" : longan::settings_app_version()),
       false);
-  longan::ui_set_settings(g_set, 5, g_set_sel);
+  row(5, L"Where new games go", drive_label(g_games_drive), false);
+  longan::ui_set_settings(g_set, 6, g_set_sel);
 }
+void relaunch() {
+  // packaged (the home app): start it again through its app id; else this exe
+  UINT32 len = 0;
+  std::wstring target;
+  if (GetCurrentPackageFamilyName(&len, nullptr) == ERROR_INSUFFICIENT_BUFFER) {
+    std::wstring pfn(len, L'\0');
+    if (GetCurrentPackageFamilyName(&len, pfn.data()) == ERROR_SUCCESS) {
+      pfn.resize(wcslen(pfn.c_str()));
+      target = L"shell:AppsFolder\\" + pfn + L"!App";
+    }
+  }
+  if (target.empty()) {
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    target = exe;
+  }
+  ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+  g_running = false;
+}
+void choose_games_drive() {
+  // cycle: this PC -> each other drive (SD card first) -> this PC
+  auto drives = other_drives();
+  std::stable_sort(drives.begin(), drives.end(),
+                   [](const drive_info& a, const drive_info& b) { return a.removable && !b.removable; });
+  std::vector<std::string> opts{""};
+  for (const auto& d : drives) opts.push_back(d.root);
+  size_t cur = 0;
+  for (size_t i = 0; i < opts.size(); ++i)
+    if (_stricmp(opts[i].c_str(), g_games_drive.c_str()) == 0) cur = i;
+  if (opts.size() == 1) {
+    longan::ui_toast(L"No SD card or other drive found - is the card in?", 3.0f);
+    return;
+  }
+  const std::string next = opts[(cur + 1) % opts.size()];
+  const std::string dir = games_dir_for(g_state_dir, next);
+  if (!next.empty()) {
+    CreateDirectoryA((next + "ChrisGameLibrary").c_str(), nullptr);
+    CreateDirectoryA(dir.c_str(), nullptr);
+    if (GetFileAttributesA(dir.c_str()) == INVALID_FILE_ATTRIBUTES) {
+      longan::ui_toast(L"Can't write to " + drive_label(next), 3.0f);
+      return;
+    }
+  }
+  std::ofstream(g_state_dir + "\\games_drive.txt", std::ios::trunc) << next;
+  char line[300];
+  snprintf(line, sizeof line, "games folder: new games go to %s (restarting)", dir.c_str());
+  longan::log_line(line);
+  longan::ui_toast(L"New games will go to " + drive_label(next) + L" - restarting\u2026", 2.5f);
+  g_games_drive = next;
+  sync_settings();
+  // downloads, the web portal and GOG pick their folder at start
+  static bool pending = false;
+  if (!pending) {
+    pending = true;
+    SetTimer(g_hwnd, 77, 1500, nullptr);
+  }
+}
+
 void settings_activate() {
   switch (g_set_sel) {
+    case 5: choose_games_drive(); return;
     case 0: {
       const bool on = !shell_is_us();
       longan::ui_toast(set_shell(on) ? (on ? L"The Library will start instead of the desktop next sign-in"
@@ -957,6 +1074,12 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
   switch (m) {
     case WM_CLOSE:
       g_running = false;
+      return 0;
+    case WM_TIMER:
+      if (w == 77) {
+        KillTimer(h, 77);
+        relaunch();
+      }
       return 0;
     case WM_KEYDOWN:
       switch (w) {
@@ -1219,8 +1342,23 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
   longan::log_line("Chris Game Library for Windows starting");
   longan::settings_load(dir);
   longan::cover_art_init(dir);
-  g_games_dir = dir + "\\Games";
-  CreateDirectoryA(g_games_dir.c_str(), nullptr);
+  g_state_dir = dir;
+  CreateDirectoryA((dir + "\\Games").c_str(), nullptr);
+  {
+    std::ifstream f(dir + "\\games_drive.txt");
+    std::getline(f, g_games_drive);
+    while (!g_games_drive.empty() && isspace((unsigned char)g_games_drive.back())) g_games_drive.pop_back();
+  }
+  g_games_dir = games_dir_for(dir, g_games_drive);
+  if (!g_games_drive.empty()) {
+    CreateDirectoryA((g_games_drive + "ChrisGameLibrary").c_str(), nullptr);
+    CreateDirectoryA(g_games_dir.c_str(), nullptr);
+    if (GetFileAttributesA(g_games_dir.c_str()) == INVALID_FILE_ATTRIBUTES) {
+      longan::log_line(("games folder: " + g_games_drive + " is not connected; using this PC").c_str());
+      g_games_dir = dir + "\\Games";
+    }
+  }
+  longan::log_line(("games folder: " + g_games_dir).c_str());
   longan::audio_init();
   longan::steam_client_init(dir, g_games_dir);
   longan::gog_client_init(dir, g_games_dir);

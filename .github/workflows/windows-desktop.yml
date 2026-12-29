@@ -117,9 +117,22 @@ jobs:
             Shot "out\desktop\screenshot-$t.png"
           }
           "still running: $(-not $p.HasExited)" | Tee-Object out\desktop\run.txt
+          # Settings > Where new games go: this PC -> D: (the runner's second drive
+          # stands in for an SD card); the app restarts with the new folder
+          $wsh.SendKeys("{TAB}{TAB}{TAB}{TAB}{TAB}"); Start-Sleep 3
+          $wsh.SendKeys("{DOWN}{DOWN}"); Start-Sleep 1
+          Shot "out\desktop\screenshot-games-drive.png"
+          $wsh.SendKeys("{ENTER}"); Start-Sleep 12
+          Shot "out\desktop\screenshot-after-restart.png"
+          "games_drive.txt: $(Get-Content "$env:LOCALAPPDATA\ChrisGameLibrary\games_drive.txt" -ErrorAction SilentlyContinue)" |
+            Tee-Object -Append out\desktop\run.txt
+          "D: folder exists: $(Test-Path D:\ChrisGameLibrary\Games)" | Tee-Object -Append out\desktop\run.txt
+          "running after restart: $([bool](Get-Process ChrisGameLibrary -ErrorAction SilentlyContinue))" |
+            Tee-Object -Append out\desktop\run.txt
+          Get-Process ChrisGameLibrary -ErrorAction SilentlyContinue | Stop-Process -ErrorAction SilentlyContinue
+          Remove-Item "$env:LOCALAPPDATA\ChrisGameLibrary\games_drive.txt" -ErrorAction SilentlyContinue
           Get-Content "$env:LOCALAPPDATA\ChrisGameLibrary\tiramisu.log" -ErrorAction SilentlyContinue |
-            Select-String "steam|focus:|pad:" | Tee-Object -Append out\desktop\run.txt
-          if (-not $p.HasExited) { Stop-Process $p.Id }
+            Select-String "steam|focus:|pad:|games folder" | Tee-Object -Append out\desktop\run.txt
           Copy-Item "$env:LOCALAPPDATA\ChrisGameLibrary\*.log" out\desktop\ -ErrorAction SilentlyContinue
           Get-ChildItem -Recurse "$env:LOCALAPPDATA\ChrisGameLibrary" | Select-Object FullName, Length |
             Out-File out\desktop\state-files.txt

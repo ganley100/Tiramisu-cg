@@ -120,7 +120,7 @@ struct settings_section {
 #if defined(TIRAMISU_DESKTOP)
 // The Windows app (ROG Xbox Ally): its own short list, rows from main_win32.cpp
 const settings_section k_settings_sections[] = {
-    {L"Ally", L"How the Library starts on this PC.", {0, 1}},
+    {L"Ally", L"How the Library starts and where games are kept.", {0, 1, 5}},
     {L"Accounts", L"The Steam and GOG accounts used for downloads.", {2, 3}},
     {L"About", L"This build of Chris Game Library.", {4}},
 };
@@ -150,6 +150,8 @@ constexpr const wchar_t* k_setting_help[] = {
     L"A signs out of Steam, or gets a new sign-in QR code on the Steam tab.",
     L"A signs out of GOG. Sign in from the web portal's GOG page.",
     L"The version of the Windows app.",
+    L"A switches between this PC and the SD card (or another drive); the app restarts. "
+    L"Games already on either stay in the Library, and so do games in a Games folder on the card.",
 };
 #else
 constexpr const wchar_t* k_setting_help[] = {
