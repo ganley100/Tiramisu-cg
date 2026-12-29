@@ -110,7 +110,7 @@ jobs:
           $wsh.SendKeys("d")       # the older-build box
           Start-Sleep 3
           Shot "out\desktop\screenshot-depot.png"
-          $wsh.SendKeys("{ESC}")
+          # (not signed in there, so no box opens: no Esc, which would close the app)
           Start-Sleep 2
           foreach ($t in @("gog","tools","settings","home")) {
             $wsh.SendKeys("{TAB}"); Start-Sleep 4
