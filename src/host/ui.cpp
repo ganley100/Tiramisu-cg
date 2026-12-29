@@ -117,6 +117,14 @@ struct settings_section {
   const wchar_t* description;
   std::vector<int> rows;
 };
+#if defined(TIRAMISU_DESKTOP)
+// The Windows app (ROG Xbox Ally): its own short list, rows from main_win32.cpp
+const settings_section k_settings_sections[] = {
+    {L"Ally", L"How the Library starts on this PC.", {0, 1}},
+    {L"Accounts", L"The Steam and GOG accounts used for downloads.", {2, 3}},
+    {L"About", L"This build of Chris Game Library.", {4}},
+};
+#else
 const settings_section k_settings_sections[] = {
     {L"Input", L"Default controls, cursor speed and controller response.", {0, 1, 2, 3, 15}},
     {L"Display", L"Frame pacing, render targets and on-screen indicators.", {12, 13, 18, 19, 9, 10}},
@@ -124,6 +132,7 @@ const settings_section k_settings_sections[] = {
     {L"Console", L"Steam, the LAN dashboard and the in-game overlay.", {7, 8, 11}},
     {L"Compatibility", L"Guest OS, memory budget and engine compatibility.", {4, 5, 6, 14, 17}},
 };
+#endif
 
 int selected_settings_section() {
   for (int i = 0; i < static_cast<int>(std::size(k_settings_sections)); ++i) {
@@ -133,6 +142,16 @@ int selected_settings_section() {
   return 0;
 }
 
+#if defined(TIRAMISU_DESKTOP)
+constexpr const wchar_t* k_setting_help[] = {
+    L"On: the Library replaces the Windows desktop when you sign in (Back+Start opens the desktop). "
+    L"For full screen mode, pick it under Settings > Gaming > Full screen experience instead.",
+    L"Shows the web portal's address and QR code on the Tools tab.",
+    L"A signs out of Steam, or gets a new sign-in QR code on the Steam tab.",
+    L"A signs out of GOG. Sign in from the web portal's GOG page.",
+    L"The version of the Windows app.",
+};
+#else
 constexpr const wchar_t* k_setting_help[] = {
     L"Auto exposes connected devices. Controller enables a keyboard gamepad when none is connected.",
     L"Controls movement speed when a controller drives the pointer.",
@@ -156,6 +175,7 @@ constexpr const wchar_t* k_setting_help[] = {
     L"Sets the texture preference used by compatible graphics paths.",
     L"Enables the runtime's FSB5 decoding path.",
 };
+#endif
 
 std::vector<std::wstring> g_log_tail;
 int g_log_scroll_offset = 0;

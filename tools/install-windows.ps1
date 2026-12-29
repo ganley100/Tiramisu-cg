@@ -49,12 +49,15 @@ if ($NoInstall) { exit 0 }
 
 # trust the certificate (administrator) and turn on Developer Mode, once
 $cerFull = (Resolve-Path $cer).Path
+$rule = Get-NetFirewallRule -DisplayName "Chris Game Library web portal" -ErrorAction SilentlyContinue
 $trusted = Get-ChildItem Cert:\LocalMachine\TrustedPeople |
   Where-Object { $_.Thumbprint -eq (New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 $cerFull).Thumbprint }
-if (-not $trusted) {
+if (-not $trusted -or -not $rule) {
   Start-Process powershell -Verb RunAs -Wait -ArgumentList @("-NoProfile", "-Command",
     "Import-Certificate -FilePath '$cerFull' -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null; " +
-    "reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock /t REG_DWORD /f /v AllowDevelopmentWithoutDevLicense /d 1 | Out-Null")
+    "reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock /t REG_DWORD /f /v AllowDevelopmentWithoutDevLicense /d 1 | Out-Null; " +
+    "if (-not (Get-NetFirewallRule -DisplayName 'Chris Game Library web portal' -ErrorAction SilentlyContinue)) { " +
+    "New-NetFirewallRule -DisplayName 'Chris Game Library web portal' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 9127 -Profile Private | Out-Null }")
 }
 Get-AppxPackage Chris.GameLibraryWindows | Remove-AppxPackage -ErrorAction SilentlyContinue
 Add-AppxPackage -Path $msix

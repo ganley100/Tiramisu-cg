@@ -9,8 +9,8 @@ on:
   push:
     paths:
       - 'src/desktop/**'
-      - 'src/host/ui.*'
-      - 'src/host/cover_art.*'
+      - 'src/host/**'
+      - 'src/trt/steam_*'
       - 'package/desktop/**'
       - '.github/workflows/windows-desktop.yml'
       - 'tools/build-windows.cmd'
@@ -95,16 +95,27 @@ jobs:
           Start-Sleep 25
           Shot "out\desktop\screenshot-1.png"
           $wsh = New-Object -ComObject WScript.Shell
+          $wsh.SendKeys("{TAB}")   # Home -> Library
+          Start-Sleep 3
           $wsh.SendKeys("{RIGHT}{RIGHT}{DOWN}")
           Start-Sleep 5
           Shot "out\desktop\screenshot-2.png"
-          $wsh.SendKeys("{TAB}")   # the Steam tab: sign-in QR code
+          # the web portal answers on this PC
+          try { $r = Invoke-WebRequest -UseBasicParsing http://127.0.0.1:9127/ -TimeoutSec 10
+                "web portal: HTTP $($r.StatusCode), $($r.Content.Length) bytes" | Tee-Object out\desktop\portal.txt }
+          catch { "web portal: FAILED $_" | Tee-Object out\desktop\portal.txt }
+          $wsh.SendKeys("{TAB}")   # Library -> Steam: sign-in QR code
           Start-Sleep 15
           Shot "out\desktop\screenshot-steam.png"
           $wsh.SendKeys("d")       # the older-build box
           Start-Sleep 3
           Shot "out\desktop\screenshot-depot.png"
           $wsh.SendKeys("{ESC}")
+          Start-Sleep 2
+          foreach ($t in @("gog","tools","settings","home")) {
+            $wsh.SendKeys("{TAB}"); Start-Sleep 4
+            Shot "out\desktop\screenshot-$t.png"
+          }
           "still running: $(-not $p.HasExited)" | Tee-Object out\desktop\run.txt
           Get-Content "$env:LOCALAPPDATA\ChrisGameLibrary\tiramisu.log" -ErrorAction SilentlyContinue |
             Select-String "steam|focus:|pad:" | Tee-Object -Append out\desktop\run.txt

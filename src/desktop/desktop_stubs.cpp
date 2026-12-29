@@ -124,3 +124,48 @@ int trt_pc2xb_translate_file(const char*, const char*) { return 0; }
 extern "C" void trt_steam_set_identity(const char*, const char*) {}
 extern "C" void trt_steam_set_owned_appids(const unsigned*, int) {}
 extern "C" void trt_steam_set_friends(const trt_steam_friend_info*, int) {}
+
+// ---- the web portal and GOG on Windows -------------------------------------
+namespace longan {
+std::wstring host_u82ws(const std::string& s) {
+  if (s.empty()) return {};
+  const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+  std::wstring w((size_t)(n > 0 ? n : 0), L'\0');
+  if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
+  return w;
+}
+}  // namespace longan
+
+// GOG offline installers: the Xbox app unpacks them itself; on a PC the
+// installer runs as it is, silently, into the game's folder (Inno Setup's own
+// /VERYSILENT /DIR= switches), so it sets the game up exactly as GOG intends.
+extern "C" int inno_extract(const char* installer_utf8, const char* out_dir_utf8,
+                            void (*progress)(void*, unsigned long long, unsigned long long),
+                            void* ctx, char* err, size_t err_size, char* log, size_t log_size) {
+  auto say = [](char* buf, size_t n, const std::string& s) {
+    if (buf && n) snprintf(buf, n, "%s", s.c_str());
+  };
+  const std::wstring exe = longan::host_u82ws(installer_utf8 ? installer_utf8 : "");
+  const std::wstring dir = longan::host_u82ws(out_dir_utf8 ? out_dir_utf8 : "");
+  std::wstring cmd = L"\"" + exe + L"\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /NOICONS /DIR=\"" +
+                     dir + L"\"";
+  STARTUPINFOW si{sizeof si};
+  PROCESS_INFORMATION pi{};
+  if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+    say(err, err_size, "could not start the GOG installer (error " + std::to_string(GetLastError()) + ")");
+    return 1;
+  }
+  if (progress) progress(ctx, 0, 1);
+  WaitForSingleObject(pi.hProcess, INFINITE);
+  DWORD code = 1;
+  GetExitCodeProcess(pi.hProcess, &code);
+  CloseHandle(pi.hProcess);
+  CloseHandle(pi.hThread);
+  if (progress) progress(ctx, 1, 1);
+  say(log, log_size, "GOG installer exit code " + std::to_string(code));
+  if (code != 0) {
+    say(err, err_size, "the GOG installer stopped with code " + std::to_string(code));
+    return 1;
+  }
+  return 0;
+}

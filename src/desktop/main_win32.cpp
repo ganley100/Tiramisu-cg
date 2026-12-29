@@ -25,6 +25,8 @@
 #include "../host/steam_client.h"
 #include "../host/steam_install.h"
 #include "../host/ui_sfx.h"
+#include "../host/webxfer.h"
+#include "../host/gog_client.h"
 
 #include <windows.h>
 #include <shellapi.h>
@@ -166,6 +168,7 @@ std::vector<steam_game> scan_steam() {
 
 // ---- imported (zip) games: <state>\Games\<name>, main exe found inside ----
 std::string g_games_dir;
+std::string g_state_dir;
 struct local_game {
   std::string name, dir, exe;
   uint32_t appid = 0;  // a Steam build downloaded from the Steam tab
@@ -486,14 +489,52 @@ void sync_steam() {
     items.push_back(std::move(u));
   }
   longan::ui_set_steam_items(items);
-  longan::ui_set_qr(g_screen == longan::UI_STEAM && !acct.signed_in ? acct.qr_url : std::string());
+  const std::string portal = longan::webxfer_url();
+  if (g_screen == longan::UI_STEAM && !acct.signed_in) longan::ui_set_qr(acct.qr_url);
+  else if (longan::settings_get().show_qr && !portal.empty()) longan::ui_set_qr(portal);
+  else longan::ui_set_qr(std::string());
+  longan::ui_set_transfer(u8w(portal), u8w(longan::webxfer_status_line()));
+  uint64_t up_done = 0, up_total = 0;
+  std::string up_label;
+  longan::webxfer_upload_progress(&up_done, &up_total, &up_label);
+  longan::ui_set_upload_progress(up_done, up_total, u8w(up_label));
+  // GOG tab
+  const auto gacct = longan::gog_client_account();
+  std::vector<longan::ui_gog_item> gitems;
+  static std::vector<uint64_t> art_done;
+  for (const auto& r : longan::gog_client_items()) {
+    longan::ui_gog_item u;
+    u.id = r.id;
+    u.title = u8w(r.title);
+    u.key_utf8 = r.title;
+    u.status = u8w(r.status);
+    u.pct = r.pct;
+    u.installed = r.installed;
+    u.downloading = r.downloading;
+    u.queued = r.queued;
+    u.windows = r.windows;
+    if (std::find(art_done.begin(), art_done.end(), r.id) == art_done.end()) {
+      art_done.push_back(r.id);
+      longan::cover_art_request(r.title, r.install_dir, 0, "pc");
+    }
+    gitems.push_back(std::move(u));
+  }
+  longan::ui_set_gog(gitems, gacct.signed_in, u8w(gacct.status_line),
+                     portal.empty() ? std::string() : portal + "#gog");
+  // free space on the games drive
+  static DWORD next_disk = 0;
+  if (GetTickCount() >= next_disk) {
+    next_disk = GetTickCount() + 10000;
+    ULARGE_INTEGER freeb{}, total{};
+    if (GetDiskFreeSpaceExA(g_games_dir.c_str(), &freeb, &total, nullptr))
+      longan::ui_set_storage((total.QuadPart - freeb.QuadPart) / 1e9, total.QuadPart / 1e9);
+  }
 }
 
+void sync_tools();
+void sync_settings();
 void set_screen(longan::ui_screen s) {
-  if (s != longan::UI_LIBRARY && s != longan::UI_STEAM) {
-    longan::ui_toast(L"Only Library and Steam are in the Windows app so far", 2.5f);
-    return;
-  }
+  if ((int)s < 0 || (int)s >= (int)longan::UI_TAB_COUNT) return;
   g_screen = s;
   longan::ui_set_screen(s);
   longan::ui_sfx_move();
@@ -501,7 +542,19 @@ void set_screen(longan::ui_screen s) {
     const auto acct = longan::steam_client_account();
     if (!acct.signed_in && !acct.busy && acct.qr_url.empty())
       longan::steam_client_begin_qr(steam_done);
+  } else if (s == longan::UI_GOG) {
+    const auto g = longan::gog_client_account();
+    if (g.signed_in && !g.busy && longan::gog_client_items().empty())
+      longan::gog_client_refresh(steam_done);
+  } else if (s == longan::UI_TOOLS) {
+    sync_tools();
+  } else if (s == longan::UI_SETTINGS) {
+    sync_settings();
   }
+}
+void next_tab(int dir) {
+  set_screen((longan::ui_screen)(((int)g_screen + dir + (int)longan::UI_TAB_COUNT) %
+                                 (int)longan::UI_TAB_COUNT));
 }
 
 // A typed or pasted build: "download_depot 962730 962731 4406763129603688303",
@@ -734,7 +787,149 @@ void steam_betas(bool install) {
   }
 }
 
+// ---- GOG tab ----
+void gog_action() {
+  const unsigned long long id = longan::ui_gog_selected_id();
+  if (!id) return;
+  const auto items = longan::gog_client_items();
+  const auto it = std::find_if(items.begin(), items.end(), [id](const auto& x) { return x.id == id; });
+  if (it == items.end()) return;
+  if (it->downloading || it->queued) {
+    longan::gog_client_cancel(id);
+    longan::ui_toast(L"Cancelling " + u8w(it->title), 2.0f);
+  } else if (it->installed) {
+    rescan();
+    for (size_t i = 0; i < g_local.size(); ++i)
+      if (_stricmp(g_local[i].dir.c_str(), it->install_dir.c_str()) == 0) g_sel = (int)(g_steam.size() + i);
+    publish();
+    set_screen(longan::UI_LIBRARY);
+  } else if (!it->windows) {
+    longan::ui_toast(u8w(it->title) + L" has no Windows version on GOG", 2.5f);
+  } else if (longan::gog_client_download(id, steam_done)) {
+    longan::ui_toast(L"Installing " + u8w(it->title) + L" from GOG\u2026", 2.5f);
+  } else {
+    longan::ui_toast(L"Couldn't start the GOG install", 2.5f);
+  }
+}
+
+// ---- Tools tab ----
+std::wstring g_tool_result;
+void sync_tools() {
+  std::vector<longan::ui_tool_item> items = {
+      {L"Rescan Game Library", L"Steam libraries and the app's Games folder", L"RUN"},
+      {L"Refresh Game Cover Art", L"Fetch the banners again", L"RUN"},
+      {L"Import a Game Zip", L"Unpack a zip into the Library (X in the Library)", L"OPEN"},
+      {L"Download an Older Steam Build", L"Paste a download_depot command", L"OPEN"},
+      {L"Open the Web Portal Here", L"The phone/PC portal, in this PC's browser", L"OPEN"},
+      {L"Open the Games Folder", L"Where imports and downloads go", L"OPEN"},
+      {L"Open the Windows Desktop", L"File Explorer and the taskbar", L"OPEN"},
+  };
+  longan::ui_set_tools(items, longan::ui_tools_selected(), g_tool_result);
+}
+void pick_zip();
+void depot_box();
+void run_tool(int i) {
+  switch (i) {
+    case 0:
+      rescan();
+      g_tool_result = L"Rescanned: " + std::to_wstring(g_games.size()) + L" games";
+      break;
+    case 1:
+      longan::cover_art_reset_queue();
+      rescan();
+      g_tool_result = L"Cover art refresh queued";
+      break;
+    case 2: pick_zip(); break;
+    case 3: depot_box(); break;
+    case 4: {
+      const std::string url = longan::webxfer_url();
+      if (url.empty()) g_tool_result = L"The web portal isn't running";
+      else ShellExecuteW(nullptr, L"open", u8w(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+      break;
+    }
+    case 5: ShellExecuteW(nullptr, L"open", u8w(g_games_dir).c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
+    case 6: ShellExecuteW(nullptr, L"open", L"explorer.exe", nullptr, nullptr, SW_SHOW); break;
+  }
+  sync_tools();
+}
+
+// ---- Settings tab ----
+longan::ui_setting g_set[5];
+int g_set_sel = 0;
+bool shell_is_us();
+bool set_shell(bool on);
+void sync_settings() {
+  auto row = [](int i, const wchar_t* label, const std::wstring& v, bool is_bool) {
+    wcsncpy(g_set[i].label, label, 63);
+    wcsncpy(g_set[i].value, v.c_str(), 63);
+    g_set[i].is_bool = is_bool;
+    g_set[i].is_choice = !is_bool;
+    g_set[i].is_int = false;
+  };
+  row(0, L"Start instead of the Windows desktop", shell_is_us() ? L"1" : L"0", true);
+  row(1, L"Show the web portal QR code", longan::settings_get().show_qr ? L"1" : L"0", true);
+  const auto st = longan::steam_client_account();
+  row(2, L"Steam account", st.signed_in ? u8w(st.persona.empty() ? st.account_name : st.persona)
+                                        : L"Not signed in", false);
+  row(3, L"GOG account", longan::gog_client_account().signed_in ? L"Signed in" : L"Not signed in", false);
+  row(4, L"App version", u8w(longan::settings_app_version().empty() ? "dev" : longan::settings_app_version()),
+      false);
+  longan::ui_set_settings(g_set, 5, g_set_sel);
+}
+void settings_activate() {
+  switch (g_set_sel) {
+    case 0: {
+      const bool on = !shell_is_us();
+      longan::ui_toast(set_shell(on) ? (on ? L"The Library will start instead of the desktop next sign-in"
+                                           : L"The Windows desktop is back at sign-in")
+                                     : L"Couldn't change the sign-in shell", 3.5f);
+      break;
+    }
+    case 1: {
+      auto hs = longan::settings_get_global();
+      hs.show_qr = !hs.show_qr;
+      longan::settings_store(hs, g_state_dir);
+      break;
+    }
+    case 2:
+      if (longan::steam_client_account().signed_in) {
+        longan::steam_client_sign_out();
+        longan::ui_toast(L"Signed out of Steam", 2.5f);
+      } else {
+        set_screen(longan::UI_STEAM);
+      }
+      break;
+    case 3:
+      if (longan::gog_client_account().signed_in) {
+        longan::gog_client_sign_out();
+        longan::ui_toast(L"Signed out of GOG", 2.5f);
+      } else {
+        longan::ui_toast(L"Sign in to GOG from the web portal's GOG page", 3.0f);
+      }
+      break;
+  }
+  sync_settings();
+}
+
 void move(int how) {  // 0 left, 1 right, 2 up, 3 down
+  if (g_screen == longan::UI_GOG) {
+    if (how == 2) longan::ui_gog_nav_up();
+    else if (how == 3) longan::ui_gog_nav_down();
+    return;
+  }
+  if (g_screen == longan::UI_TOOLS) {
+    if (how == 2) longan::ui_tools_nav_up();
+    else if (how == 3) longan::ui_tools_nav_down();
+    sync_tools();
+    return;
+  }
+  if (g_screen == longan::UI_SETTINGS) {
+    if (how == 2 || how == 3) g_set_sel = longan::ui_settings_step(how == 2 ? -1 : 1);
+    else if (how == 1) g_set_sel = longan::ui_settings_next_section();
+    sync_settings();
+    return;
+  }
+  if (g_screen == longan::UI_SHELF && how >= 2) return;  // Home: one row
   if (g_screen == longan::UI_STEAM) {
     if (how == 2) longan::ui_steam_nav_up();
     else if (how == 3) longan::ui_steam_nav_down();
@@ -745,6 +940,17 @@ void move(int how) {  // 0 left, 1 right, 2 up, 3 down
   if (how < 2) g_sel = longan::ui_library_move(g_sel, how == 0 ? -1 : 1);
   else g_sel = longan::ui_library_move_row(g_sel, how == 2 ? -1 : 1);
   publish();
+}
+
+void press_a() {
+  switch (g_screen) {
+    case longan::UI_STEAM: steam_action(); break;
+    case longan::UI_GOG: gog_action(); break;
+    case longan::UI_TOOLS: run_tool(longan::ui_tools_selected()); break;
+    case longan::UI_SETTINGS: settings_activate(); break;
+    default:
+      if (GetTickCount() - g_game_started > 3000) launch(g_sel);
+  }
 }
 
 LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -758,15 +964,10 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case VK_RIGHT: move(1); break;
         case VK_UP: move(2); break;
         case VK_DOWN: move(3); break;
-        case VK_RETURN:
-          if (g_screen == longan::UI_STEAM) steam_action();
-          else launch(g_sel);
-          break;
+        case VK_RETURN: press_a(); break;
         case VK_F5: rescan(); break;
         case 'I': pick_zip(); break;
-        case VK_TAB:
-          set_screen(g_screen == longan::UI_STEAM ? longan::UI_LIBRARY : longan::UI_STEAM);
-          break;
+        case VK_TAB: next_tab(GetKeyState(VK_SHIFT) < 0 ? -1 : 1); break;
         case 'D':
           if (g_screen == longan::UI_STEAM) depot_box();
           break;
@@ -780,7 +981,7 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
           if (g_screen == longan::UI_STEAM) longan::steam_client_refresh_remote(steam_done);
           break;
         case VK_BACK:
-          if (g_screen == longan::UI_STEAM) set_screen(longan::UI_LIBRARY);
+          if (g_screen != longan::UI_SHELF) set_screen(longan::UI_SHELF);
           break;
         case VK_ESCAPE:
           if (!shell_is_us()) g_running = false;  // as the shell there is nothing behind it
@@ -811,6 +1012,21 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         publish();
       } else if (c.type == longan::ui_click_type::play) {
         launch(c.index);
+      } else if (c.type == longan::ui_click_type::steam_action) {
+        steam_action();
+      } else if (c.type == longan::ui_click_type::gog_action) {
+        gog_action();
+      } else if (c.type == longan::ui_click_type::run_tool) {
+        run_tool(c.index);
+      } else if (c.type == longan::ui_click_type::select_setting) {
+        if (g_set_sel == c.index) settings_activate();
+        g_set_sel = c.index;
+        sync_settings();
+      } else if (c.type == longan::ui_click_type::select_settings_section) {
+        g_set_sel = c.index;
+        sync_settings();
+      } else if (c.type == longan::ui_click_type::open_transfer) {
+        set_screen(longan::UI_TOOLS);
       }
       return 0;
     }
@@ -922,9 +1138,17 @@ void poll_pad() {
   if (fire & XINPUT_GAMEPAD_DPAD_RIGHT) move(1);
   if (fire & XINPUT_GAMEPAD_DPAD_UP) move(2);
   if (fire & XINPUT_GAMEPAD_DPAD_DOWN) move(3);
-  if (down & (XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER))
-    set_screen(g_screen == longan::UI_STEAM ? longan::UI_LIBRARY : longan::UI_STEAM);
-  if (g_screen == longan::UI_STEAM) {
+  if (down & XINPUT_GAMEPAD_LEFT_SHOULDER) next_tab(-1);
+  if (down & XINPUT_GAMEPAD_RIGHT_SHOULDER) next_tab(1);
+  const bool combo2 = (b & XINPUT_GAMEPAD_BACK) && (b & XINPUT_GAMEPAD_START);
+  if (g_screen == longan::UI_GOG || g_screen == longan::UI_TOOLS || g_screen == longan::UI_SETTINGS) {
+    if (down & XINPUT_GAMEPAD_A) press_a();
+    if (down & XINPUT_GAMEPAD_B) set_screen(longan::UI_SHELF);
+    if (g_screen == longan::UI_GOG && (down & XINPUT_GAMEPAD_X)) {
+      longan::gog_client_refresh(steam_done);
+      longan::ui_toast(L"Refreshing GOG library\u2026", 2.0f);
+    }
+  } else if (g_screen == longan::UI_STEAM) {
     // A download / cancel / show in Library, X refresh, Y sign in again,
     // B Library, View betas, Menu install the beta, R3 an older build
     const bool combo = (b & XINPUT_GAMEPAD_BACK) && (b & XINPUT_GAMEPAD_START);
@@ -937,15 +1161,17 @@ void poll_pad() {
       longan::steam_client_begin_qr(steam_done);
       longan::ui_toast(L"Getting a Steam sign-in QR code\u2026", 2.0f);
     }
-    if (down & XINPUT_GAMEPAD_B) set_screen(longan::UI_LIBRARY);
+    if (down & XINPUT_GAMEPAD_B) set_screen(longan::UI_SHELF);
     if ((down & XINPUT_GAMEPAD_BACK) && !combo) steam_betas(false);
     if ((down & XINPUT_GAMEPAD_START) && !combo) steam_betas(true);
     if (down & (XINPUT_GAMEPAD_RIGHT_THUMB | XINPUT_GAMEPAD_LEFT_THUMB)) depot_box();
   } else {
-    if ((down & XINPUT_GAMEPAD_A) && now - g_game_started > 3000) launch(g_sel);
+    if (down & XINPUT_GAMEPAD_A) press_a();
     if (down & XINPUT_GAMEPAD_Y) rescan();
     if (down & XINPUT_GAMEPAD_X) pick_zip();
+    if ((down & XINPUT_GAMEPAD_B) && g_screen == longan::UI_LIBRARY) set_screen(longan::UI_SHELF);
   }
+  (void)combo2;
   // Back + Start: leave (as the shell: open the Windows desktop instead)
   if ((b & XINPUT_GAMEPAD_BACK) && (b & XINPUT_GAMEPAD_START) &&
       (down & (XINPUT_GAMEPAD_BACK | XINPUT_GAMEPAD_START))) {
@@ -997,6 +1223,30 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
   CreateDirectoryA(g_games_dir.c_str(), nullptr);
   longan::audio_init();
   longan::steam_client_init(dir, g_games_dir);
+  longan::gog_client_init(dir, g_games_dir);
+  g_state_dir = dir;
+  // app version from the package (when installed as the MSIX)
+  {
+    UINT32 len = 0;
+    if (GetCurrentPackageId(&len, nullptr) == ERROR_INSUFFICIENT_BUFFER) {
+      std::vector<BYTE> buf(len);
+      if (GetCurrentPackageId(&len, buf.data()) == ERROR_SUCCESS) {
+        const auto* id = (const PACKAGE_ID*)buf.data();
+        const auto v = id->version;
+        longan::settings_set_app_version(std::to_string(v.Major) + "." + std::to_string(v.Minor) + "." +
+                                         std::to_string(v.Build) + "." + std::to_string(v.Revision));
+      }
+    }
+  }
+  // the web portal: upload games, the Steam depot box, GOG sign-in, from a
+  // phone or another PC on the same Wi-Fi
+  {
+    const std::string staging = dir + "\\staging";
+    CreateDirectoryA(staging.c_str(), nullptr);
+    longan::webxfer_set_games_storage(g_games_dir, std::string(), staging);
+    const std::string url = longan::webxfer_start(dir, 1920);
+    longan::log_line(("web portal: " + (url.empty() ? std::string("could not start") : url)).c_str());
+  }
 
   WNDCLASSW wc{};
   wc.lpfnWndProc = wndproc;
@@ -1021,7 +1271,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
   DragAcceptFiles(g_hwnd, TRUE);
   SetForegroundWindow(g_hwnd);
   SetFocus(g_hwnd);
-  longan::ui_set_screen(longan::UI_LIBRARY);
+  g_screen = longan::UI_SHELF;
+  longan::ui_set_screen(longan::UI_SHELF);
   longan::ui_dismiss_first_run();
   rescan();
 
@@ -1034,6 +1285,30 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
     poll_pad();
     sync_steam();
     if (g_steam_changed.exchange(false)) rescan();  // a download finished
+    {
+      std::string rg, want;
+      if (longan::webxfer_poll_rescan(&rg)) rescan();
+      if (longan::webxfer_poll_launch(&want)) {  // Play from the web portal
+        int found = -1;
+        for (int i = 0; i < (int)g_games.size(); ++i)
+          if (_stricmp(w8(g_games[i].name).c_str(), want.c_str()) == 0) found = i;
+        if (found < 0) {
+          rescan();
+          for (int i = 0; i < (int)g_games.size(); ++i)
+            if (_stricmp(w8(g_games[i].name).c_str(), want.c_str()) == 0) found = i;
+        }
+        if (found >= 0) {
+          g_sel = found;
+          publish();
+          launch(found);
+          longan::webxfer_set_running_game(want);
+          longan::webxfer_set_launch_result(want, "started");
+        } else {
+          longan::webxfer_set_launch_result(want, "not found");
+        }
+      }
+      longan::webxfer_poll_stop();
+    }
     if (IsIconic(g_hwnd)) {
       Sleep(50);
       continue;

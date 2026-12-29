@@ -37,6 +37,7 @@ clang-cl /nologo /std:c++20 /EHsc /O2 /MT /DUNICODE /D_UNICODE /DNOMINMAX ^
   src\host\ui.cpp src\host\cover_art.cpp src\host\exe_icon.cpp src\host\settings.cpp ^
   src\host\host_log.cpp src\host\audio.cpp src\host\boot_anim.cpp ^
   src\host\steam_client.cpp src\host\steam_install.cpp src\trt\steam_auth.cpp src\trt\steam_library.cpp ^
+  src\host\webxfer.cpp src\host\gog_client.cpp src\host\disc_copy.cpp src\host\crash_report.cpp ^
   out\desktop\qrcodegen.obj out\desktop\miniz.obj out\desktop\miniz_tdef.obj ^
   out\desktop\miniz_tinfl.obj out\desktop\miniz_zip.obj out\desktop\zstddeclib.obj ^
   /Foout\desktop\ /Feout\desktop\ChrisGameLibrary.exe ^
