@@ -371,8 +371,16 @@ HRESULT init_graphics() {
 
 // ---- state ----
 std::vector<steam_game> g_steam;
-std::vector<local_game> g_local;  // shown after the Steam games
+std::vector<local_game> g_local;
 std::vector<longan::ui_game> g_games;
+// g_games is one A-Z list of every game. g_order[i] says where the game in row i
+// came from: below g_steam.size() it is a Steam game, else g_local[n - g_steam.size()].
+std::vector<int> g_order;
+int row_of(int raw) {
+  for (int i = 0; i < (int)g_order.size(); ++i)
+    if (g_order[i] == raw) return i;
+  return 0;
+}
 int g_sel = 0;
 bool g_running = true;
 bool g_launched = false;  // a game was started from the Library this session
@@ -414,6 +422,16 @@ void rescan() {
     g_games.push_back(g);
     longan::cover_art_request_icon(g.key_utf8, l.exe);
   }
+  // One list, A-Z, whatever the game came from (Steam, a Steam build, an import).
+  g_order.resize(g_games.size());
+  for (int i = 0; i < (int)g_order.size(); ++i) g_order[i] = i;
+  std::stable_sort(g_order.begin(), g_order.end(), [](int a, int b) {
+    return _wcsicmp(g_games[a].name.c_str(), g_games[b].name.c_str()) < 0;
+  });
+  std::vector<longan::ui_game> sorted;
+  sorted.reserve(g_games.size());
+  for (int raw : g_order) sorted.push_back(g_games[raw]);
+  g_games.swap(sorted);
   if (g_sel >= (int)g_games.size()) g_sel = 0;
   publish();
 }
@@ -478,7 +496,9 @@ void pick_zip() {
   }
 }
 
-void launch(int i) {
+void launch(int row) {
+  if (row < 0 || row >= (int)g_order.size()) return;
+  const int i = g_order[row];
   if (i >= (int)g_steam.size() && i < (int)(g_steam.size() + g_local.size())) {
     const local_game& l = g_local[i - g_steam.size()];
     std::wstring exe = u8w(l.exe), cwd = exe.substr(0, exe.find_last_of(L'\\'));
@@ -853,7 +873,7 @@ void steam_action() {
   if (it->installed) {  // show it in the Library
     for (size_t i = 0; i < g_local.size(); ++i)
       if (_stricmp(g_local[i].dir.c_str(), it->install_dir.c_str()) == 0) {
-        g_sel = (int)(g_steam.size() + i);
+        g_sel = row_of((int)(g_steam.size() + i));
         publish();
         set_screen(longan::UI_LIBRARY);
         return;
@@ -908,7 +928,7 @@ void gog_action() {
   } else if (it->installed) {
     rescan();
     for (size_t i = 0; i < g_local.size(); ++i)
-      if (_stricmp(g_local[i].dir.c_str(), it->install_dir.c_str()) == 0) g_sel = (int)(g_steam.size() + i);
+      if (_stricmp(g_local[i].dir.c_str(), it->install_dir.c_str()) == 0) g_sel = row_of((int)(g_steam.size() + i));
     publish();
     set_screen(longan::UI_LIBRARY);
   } else if (!it->windows) {
