@@ -957,7 +957,32 @@ void run_tool(int i) {
       else ShellExecuteW(nullptr, L"open", u8w(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
       break;
     }
-    case 6: ShellExecuteW(nullptr, L"open", u8w(g_games_dir).c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
+    case 6: {
+      // Installed as the app package, Windows keeps the app's AppData files in
+      // the package's own folder (...\\Packages\\<app>\\LocalCache\\Local);
+      // File Explorer only finds them there.
+      std::wstring dir = u8w(g_games_dir);
+      UINT32 len = 0;
+      if (GetCurrentPackageFamilyName(&len, nullptr) == ERROR_INSUFFICIENT_BUFFER) {
+        std::wstring pfn(len, L'\0');
+        wchar_t* la = nullptr;
+        if (GetCurrentPackageFamilyName(&len, pfn.data()) == ERROR_SUCCESS &&
+            SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &la))) {
+          pfn.resize(wcslen(pfn.c_str()));
+          const std::wstring local = la;
+          const std::wstring mine = local + L"\\ChrisGameLibrary";
+          if (_wcsnicmp(dir.c_str(), mine.c_str(), mine.size()) == 0) {
+            const std::wstring real = local + L"\\Packages\\" + pfn + L"\\LocalCache\\Local\\ChrisGameLibrary" +
+                                      dir.substr(mine.size());
+            if (GetFileAttributesW(real.c_str()) != INVALID_FILE_ATTRIBUTES) dir = real;
+          }
+        }
+        CoTaskMemFree(la);
+      }
+      ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"\"" + dir + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+      g_tool_result = L"Games folder: " + dir;
+      break;
+    }
     case 7: ShellExecuteW(nullptr, L"open", L"explorer.exe", nullptr, nullptr, SW_SHOW); break;
   }
   sync_tools();

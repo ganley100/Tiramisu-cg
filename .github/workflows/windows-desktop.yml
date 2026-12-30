@@ -197,6 +197,9 @@ jobs:
           $bmp.Save("out\desktop\screenshot-packaged.png")
           $running = Get-Process ChrisGameLibrary -ErrorAction SilentlyContinue
           "packaged app running: $([bool]$running)" | Tee-Object -Append out\desktop\package.txt
+          $lc = "$env:LOCALAPPDATA\Packages\$($pkg.PackageFamilyName)\LocalCache\Local\ChrisGameLibrary"
+          "packaged app files in LocalCache: $(Test-Path $lc) ($lc)" | Tee-Object -Append out\desktop\package.txt
+          Get-ChildItem $lc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name | Tee-Object -Append out\desktop\package.txt
           # the zip to install on the Ally: msix, its certificate, Install.cmd, the exe
           New-Item -ItemType Directory -Force out\desktop\zip | Out-Null
           Copy-Item out\desktop\ChrisGameLibrary.msix, out\desktop\ChrisGameLibrary.exe, package\desktop\Install.cmd out\desktop\zip
