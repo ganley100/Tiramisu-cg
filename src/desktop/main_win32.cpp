@@ -700,11 +700,10 @@ std::wstring clipboard_text() {
   CloseClipboard();
   return t.size() > 400 ? std::wstring() : t;
 }
-void depot_box() {
-  if (!longan::steam_client_account().signed_in) {
-    longan::ui_toast(L"Sign in with Steam first (scan the QR code with the Steam app)", 3.0f);
-    return;
-  }
+// A small text box over the Library (the touch keyboard opens with it on
+// the Ally). Returns false when cancelled.
+bool ask_text(const wchar_t* title, const wchar_t* hint, const wchar_t* button,
+              const std::wstring& prefill, std::wstring* out) {
   static bool reg = false;
   HINSTANCE inst = GetModuleHandleW(nullptr);
   if (!reg) {
@@ -722,8 +721,8 @@ void depot_box() {
   RECT r;
   GetWindowRect(g_hwnd, &r);
   const int bw = px(640), bh = px(190);
-  HWND box = CreateWindowExW(WS_EX_TOPMOST | WS_EX_DLGMODALFRAME, L"CGLDepotBox",
-                             L"Download an older Steam build", WS_POPUP | WS_CAPTION | WS_SYSMENU,
+  HWND box = CreateWindowExW(WS_EX_TOPMOST | WS_EX_DLGMODALFRAME, L"CGLDepotBox", title,
+                             WS_POPUP | WS_CAPTION | WS_SYSMENU,
                              r.left + (r.right - r.left - bw) / 2, r.top + (r.bottom - r.top - bh) / 3,
                              bw, bh, g_hwnd, nullptr, inst, nullptr);
   HFONT font = CreateFontW(-px(15), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
@@ -735,16 +734,9 @@ void depot_box() {
     SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
     return c;
   };
-  child(L"STATIC",
-        L"Paste or type a Steam console command, for example:\n"
-        L"download_depot 962730 962731 961873864225958869",
-        0, 14, 10, 600, 40, -1);
-  std::wstring clip = clipboard_text();
-  uint32_t a = 0;
-  std::string pr;
-  HWND edit = child(L"EDIT", parse_depot_command(clip, &a, &pr) ? clip.c_str() : L"",
-                    WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 14, 56, 600, 28, 100);
-  child(L"BUTTON", L"Download", WS_TABSTOP | BS_DEFPUSHBUTTON, 394, 100, 106, 32, IDOK);
+  child(L"STATIC", hint, 0, 14, 10, 600, 40, -1);
+  HWND edit = child(L"EDIT", prefill.c_str(), WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 14, 56, 600, 28, 100);
+  child(L"BUTTON", button, WS_TABSTOP | BS_DEFPUSHBUTTON, 394, 100, 106, 32, IDOK);
   child(L"BUTTON", L"Cancel", WS_TABSTOP, 508, 100, 106, 32, IDCANCEL);
   ShowWindow(box, SW_SHOW);
   SetForegroundWindow(box);
@@ -770,10 +762,29 @@ void depot_box() {
   EnableWindow(g_hwnd, TRUE);
   SetForegroundWindow(g_hwnd);
   DeleteObject(font);
-  if (!g_box_ok) return;
+  if (g_box_ok) *out = g_box_text;
+  return g_box_ok;
+}
+
+bool steam_signed_in_or_say() {
+  if (longan::steam_client_account().signed_in) return true;
+  longan::ui_toast(L"Sign in with Steam first (scan the QR code on the Steam tab)", 3.0f);
+  return false;
+}
+
+void depot_box() {
+  if (!steam_signed_in_or_say()) return;
+  std::wstring clip = clipboard_text(), text;
+  uint32_t a = 0;
+  std::string pr;
+  if (!ask_text(L"Download an older Steam build",
+                L"Paste or type a Steam console command, for example:\n"
+                L"download_depot 962730 962731 961873864225958869",
+                L"Download", parse_depot_command(clip, &a, &pr) ? clip : std::wstring(), &text))
+    return;
   uint32_t app = 0;
   std::string pairs;
-  if (!parse_depot_command(g_box_text, &app, &pairs)) {
+  if (!parse_depot_command(text, &app, &pairs)) {
     longan::ui_toast(L"That doesn't look like a download_depot command", 3.5f);
     return;
   }
@@ -785,6 +796,46 @@ void depot_box() {
   else
     longan::ui_toast(L"Couldn't start it: is the game in your Steam library, and not "
                      L"already downloading?", 4.5f);
+}
+
+// A Steam app id or store link ("store.steampowered.com/app/1234/...",
+// "steam://install/1234", or just "1234").
+uint32_t parse_app_id(const std::wstring& t) {
+  size_t p = t.find(L"/app/");
+  if (p != std::wstring::npos) p += 5;
+  else if ((p = t.find(L"steam://install/")) != std::wstring::npos) p += 16;
+  else if ((p = t.find(L"steam://run/")) != std::wstring::npos) p += 12;
+  else p = t.find_first_of(L"0123456789");
+  if (p == std::wstring::npos || p >= t.size()) return 0;
+  unsigned long long v = 0;
+  size_t n = 0;
+  while (p < t.size() && iswdigit(t[p]) && n < 11) v = v * 10 + (t[p++] - L'0'), ++n;
+  return (n == 0 || n > 10 || v > 0xFFFFFFFFull) ? 0 : (uint32_t)v;
+}
+
+// Free games, free weekends' games, demos and playtests: Steam adds the free
+// licence to the account (as the store's "Download Demo" / "Add to Library"
+// does; paid games are refused by Steam), then it downloads like any game.
+void free_game_box() {
+  if (!steam_signed_in_or_say()) return;
+  std::wstring clip = clipboard_text(), text;
+  if (!ask_text(L"Add a free game or demo",
+                L"Paste the game's Steam store link, or type its app id.\n"
+                L"Demos have their own app id: on the store page, use the \"Download Demo\" link.",
+                L"Add", parse_app_id(clip) ? clip : std::wstring(), &text))
+    return;
+  const uint32_t app = parse_app_id(text);
+  if (!app) {
+    longan::ui_toast(L"No Steam app id in that", 3.0f);
+    return;
+  }
+  char line[96];
+  snprintf(line, sizeof line, "steam: free game/demo requested: app %u", app);
+  longan::log_line(line);
+  if (longan::steam_client_add_free(app, steam_done))
+    longan::ui_toast(L"Asking Steam to add it, then downloading - watch its row on the Steam tab", 4.0f);
+  else
+    longan::ui_toast(L"Couldn't add it (already downloading?)", 3.0f);
 }
 
 void steam_action() {
@@ -876,7 +927,8 @@ void sync_tools() {
       {L"Rescan Game Library", L"Steam libraries and the app's Games folder", L"RUN"},
       {L"Refresh Game Cover Art", L"Fetch the banners again", L"RUN"},
       {L"Import a Game Zip", L"Unpack a zip into the Library (X in the Library)", L"OPEN"},
-      {L"Download an Older Steam Build", L"Paste a download_depot command", L"OPEN"},
+      {L"Download an Older Steam Build", L"Paste a download_depot command (R3 on the Steam tab)", L"OPEN"},
+      {L"Add a Free Game or Demo", L"A Steam store link or app id (L3 on the Steam tab)", L"OPEN"},
       {L"Open the Web Portal Here", L"The phone/PC portal, in this PC's browser", L"OPEN"},
       {L"Open the Games Folder", L"Where imports and downloads go", L"OPEN"},
       {L"Open the Windows Desktop", L"File Explorer and the taskbar", L"OPEN"},
@@ -898,14 +950,15 @@ void run_tool(int i) {
       break;
     case 2: pick_zip(); break;
     case 3: depot_box(); break;
-    case 4: {
+    case 4: free_game_box(); break;
+    case 5: {
       const std::string url = longan::webxfer_url();
       if (url.empty()) g_tool_result = L"The web portal isn't running";
       else ShellExecuteW(nullptr, L"open", u8w(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
       break;
     }
-    case 5: ShellExecuteW(nullptr, L"open", u8w(g_games_dir).c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
-    case 6: ShellExecuteW(nullptr, L"open", L"explorer.exe", nullptr, nullptr, SW_SHOW); break;
+    case 6: ShellExecuteW(nullptr, L"open", u8w(g_games_dir).c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
+    case 7: ShellExecuteW(nullptr, L"open", L"explorer.exe", nullptr, nullptr, SW_SHOW); break;
   }
   sync_tools();
 }
@@ -1094,6 +1147,9 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case 'D':
           if (g_screen == longan::UI_STEAM) depot_box();
           break;
+        case 'F':
+          if (g_screen == longan::UI_STEAM) free_game_box();
+          break;
         case 'V':
           if (g_screen == longan::UI_STEAM) steam_betas(false);
           break;
@@ -1273,7 +1329,8 @@ void poll_pad() {
     }
   } else if (g_screen == longan::UI_STEAM) {
     // A download / cancel / show in Library, X refresh, Y sign in again,
-    // B Library, View betas, Menu install the beta, R3 an older build
+    // B Home, View betas, Menu install the beta, R3 an older build, L3 a free
+    // game or demo
     const bool combo = (b & XINPUT_GAMEPAD_BACK) && (b & XINPUT_GAMEPAD_START);
     if (down & XINPUT_GAMEPAD_A) steam_action();
     if (down & XINPUT_GAMEPAD_X) {
@@ -1287,7 +1344,8 @@ void poll_pad() {
     if (down & XINPUT_GAMEPAD_B) set_screen(longan::UI_SHELF);
     if ((down & XINPUT_GAMEPAD_BACK) && !combo) steam_betas(false);
     if ((down & XINPUT_GAMEPAD_START) && !combo) steam_betas(true);
-    if (down & (XINPUT_GAMEPAD_RIGHT_THUMB | XINPUT_GAMEPAD_LEFT_THUMB)) depot_box();
+    if (down & XINPUT_GAMEPAD_RIGHT_THUMB) depot_box();
+    if (down & XINPUT_GAMEPAD_LEFT_THUMB) free_game_box();
   } else {
     if (down & XINPUT_GAMEPAD_A) press_a();
     if (down & XINPUT_GAMEPAD_Y) rescan();

@@ -16,7 +16,7 @@ Remove-Item -Recurse -Force $L -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force "$L\Assets", "$L\Public" | Out-Null
 Copy-Item out\desktop\ChrisGameLibrary.exe $L
 Copy-Item package\desktop\CustomCapability.SCCD $L
-$ver = if ($env:DESKTOP_VERSION) { $env:DESKTOP_VERSION } else { "0.3.5.0" }
+$ver = if ($env:DESKTOP_VERSION) { $env:DESKTOP_VERSION } else { "0.3.6.0" }
 (Get-Content package\desktop\AppxManifest.xml -Raw) -replace 'Version="0\.3\.0\.0"', "Version=`"$ver`"" |
   Set-Content -Encoding UTF8 "$L\AppxManifest.xml"
 Copy-Item package\desktop\Public.txt "$L\Public\readme.txt"
