@@ -1349,11 +1349,12 @@ std::string lib_accent_platform() {
   return "pc";
 }
 
-// ---- Library: Steam art by release date, mixed in the same rows ----
-// Every game shows its 460x215 Steam banner, all the same size. An older
+// ---- Library: Steam 600x900 covers ----
+// Every game shows its 600x900 portrait cover, all the same size. An older
 // build (an older version downloaded by depot/manifest, e.g. Session 0.0.0.1)
-// shows the banner Steam had at that build's date (cover_art.cpp, from the
-// Internet Archive). Games with no banner fall back to their cover, cropped.
+// shows the cover Steam had at that build's date (cover_art.cpp, from the
+// Internet Archive); before Steam had covers (2019) it is that day's banner
+// made into a portrait card. Games with no cover fall back to the banner.
 struct lib_tile {
   float x, y, w, h;
   int row;
@@ -1366,14 +1367,14 @@ struct lib_flow_t {
 };
 inline bool lib_is_banner(int game) {
   (void)game;
-  return true;
+  return false;  // every game: its 600x900 portrait cover
 }
 lib_flow_t lib_flow(const std::vector<int>& view, int sel_pos) {
   lib_flow_t F;
   const float x0 = sx(52.0f), max_x = g_w - sx(52.0f), gap = sx(14.0f);
   F.y0 = sy(172.0f);
-  // six 460x215 banners to a row
-  F.row_h = std::floor(((max_x - x0) - 5.0f * gap) / 6.0f * 215.0f / 460.0f);
+  // seven 600x900 covers to a row
+  F.row_h = std::floor(((max_x - x0) - 6.0f * gap) / 7.0f * 900.0f / 600.0f);
   F.vgap = sy(14.0f);
   float x = x0;
   int row = 0;

@@ -816,7 +816,7 @@ void cover_worker_loop() {
       if (old_version && era_when.empty()) era_when = "20050101";
       std::lock_guard<std::mutex> lk(g_mu);
       if (old_version && !g_covers_dir.empty())
-        era_marker = g_covers_dir + "\\" + sanitize_key(job.game_name) + "_era.txt";
+        era_marker = g_covers_dir + "\\" + sanitize_key(job.game_name) + "_era2.txt";
     }
     const bool era_pending = !era_marker.empty() &&
         GetFileAttributesA(era_marker.c_str()) == INVALID_FILE_ATTRIBUTES;
@@ -1056,44 +1056,97 @@ void cover_worker_loop() {
       //    store_decoded_cover turns into a portrait card
       if (era_pending && era_appid) {
         const std::string id_s = std::to_string(era_appid);
-        auto wayback = [&](const char* file) -> bool {
-          std::string best_url, best_ts;
-          for (const char* host : {"cdn.akamai.steamstatic.com", "steamcdn-a.akamaihd.net",
-                                   "shared.fastly.steamstatic.com/store_item_assets",
-                                   "cdn.cloudflare.steamstatic.com"}) {
-            const std::string orig = std::string(host) + "/steam/apps/" + id_s + "/" + file;
+        // Find the saved copy of a Steam art file closest to the build date.
+        // The full snapshot index (CDX) lists every copy, including the
+        // "?t=<upload time>" variants Steam's store linked to; the quick
+        // "available" lookup gives one copy per address, often years off.
+        auto day_dist = [&](const std::string& t) {
+          auto days = [](const std::string& d) {
+            const int y = atoi(d.substr(0, 4).c_str()), m = atoi(d.substr(4, 2).c_str()),
+                      dd = atoi(d.substr(6, 2).c_str());
+            return y * 372 + m * 31 + dd;
+          };
+          const int a = days(t), b = days(era_when);
+          // a copy from after the build is a little worse than one from before
+          return a > b ? (a - b) * 1.25 : (double)(b - a);
+        };
+        auto find_copy = [&](const char* stem, std::string* url, std::string* ts) -> bool {
+          url->clear();
+          ts->clear();
+          const char* hosts[] = {"cdn.akamai.steamstatic.com", "steamcdn-a.akamaihd.net",
+                                 "cdn.cloudflare.steamstatic.com", "cdn.edgecast.steamstatic.com",
+                                 "shared.akamai.steamstatic.com/store_item_assets",
+                                 "shared.fastly.steamstatic.com/store_item_assets",
+                                 "shared.cloudflare.steamstatic.com/store_item_assets"};
+          auto consider = [&](const std::string& t, const std::string& orig) {
+            if (t.size() != 14) return;
+            if (ts->empty() || day_dist(t) < day_dist(*ts)) {
+              *ts = t;
+              *url = "https://web.archive.org/web/" + t + "id_/" + orig;
+            }
+          };
+          for (const char* host : hosts) {
+            const std::string base = std::string(host) + "/steam/apps/" + id_s + "/" + stem;
             std::vector<uint8_t> js;
-            if (!http_get_bytes("https://archive.org/wayback/available?url=" + orig +
-                                    "&timestamp=" + era_when, &js))
-              continue;
-            json::value v;
-            if (!json::parse(std::string(js.begin(), js.end()), &v)) continue;
-            const json::value& c = v["archived_snapshots"]["closest"];
-            const std::string ts = c["timestamp"].as_string();
-            if (!c["available"].as_bool() || c["status"].as_string() != "200" || ts.size() != 14)
-              continue;
-            auto dist = [&](const std::string& t) {
-              const double a = atof(t.substr(0, 8).c_str()), b = atof(era_when.c_str());
-              return a > b ? a - b : b - a;
-            };
-            if (best_ts.empty() || dist(ts) < dist(best_ts)) {
-              best_ts = ts;
-              best_url = "https://web.archive.org/web/" + ts + "id_/https://" + orig;
+            if (http_get_bytes("https://web.archive.org/cdx/search/cdx?url=" + base +
+                                   "*&output=json&fl=timestamp,original&filter=statuscode:200"
+                                   "&collapse=digest&limit=400",
+                               &js)) {
+              json::value v;
+              if (json::parse(std::string(js.begin(), js.end()), &v) && v.is_array()) {
+                for (size_t r = 1; r < v.size(); ++r) {  // row 0 is the header
+                  const std::string orig = v[r][size_t(1)].as_string();
+                  // the file itself (any ?t=), not a different file with the same start
+                  const std::string tail = orig.substr(std::min(orig.size(), orig.rfind('/') + 1));
+                  if (tail.rfind(stem, 0) != 0) continue;
+                  const std::string rest = tail.substr(strlen(stem));
+                  if (rest != ".jpg" && rest.rfind(".jpg?", 0) != 0 && rest != "_2x.jpg" &&
+                      rest.rfind("_2x.jpg?", 0) != 0)
+                    continue;
+                  consider(v[r][size_t(0)].as_string(), orig.rfind("http", 0) == 0 ? orig : "https://" + orig);
+                }
+                continue;
+              }
+            }
+            // no index answer: the quick lookup, for this address only
+            for (const char* ext : {"_2x.jpg", ".jpg"}) {
+              const std::string orig = base + ext;
+              js.clear();
+              if (!http_get_bytes("https://archive.org/wayback/available?url=" + orig +
+                                      "&timestamp=" + era_when, &js))
+                continue;
+              json::value v;
+              if (!json::parse(std::string(js.begin(), js.end()), &v)) continue;
+              const json::value& c = v["archived_snapshots"]["closest"];
+              if (c["available"].as_bool() && c["status"].as_string() == "200")
+                consider(c["timestamp"].as_string(), "https://" + orig);
             }
           }
-          if (best_url.empty() || !http_get_bytes(best_url, &img_bytes) || img_bytes.size() < 1000) {
+          return !url->empty();
+        };
+        auto fetch_copy = [&](const std::string& url, const std::string& ts, const char* what) {
+          if (!http_get_bytes(url, &img_bytes) || img_bytes.size() < 1000) {
             img_bytes.clear();
             return false;
           }
-          log_line(("cover_art: " + std::string(file) + " from " + best_ts.substr(0, 8) +
+          log_line(("cover_art: " + std::string(what) + " from " + ts.substr(0, 8) +
                     " for the older version " + job.game_name + " (built " + era_when + ")")
                        .c_str());
           return true;
         };
-        const bool poster_era = atoi(era_when.substr(0, 4).c_str()) >= 2019;
-        got_poster = (poster_era && (wayback("library_600x900_2x.jpg") ||
-                                     wayback("library_600x900.jpg"))) ||
-                     wayback("header.jpg");
+        // The 600x900 cover from closest to the build date; if the archive's
+        // nearest cover is much further away than its nearest banner (a
+        // build from before Steam had covers, 2019, or one the archive
+        // missed), the banner of that day, made into a portrait card.
+        std::string p_url, p_ts, h_url, h_ts;
+        const bool have_p = find_copy("library_600x900", &p_url, &p_ts);
+        const bool have_h = find_copy("header", &h_url, &h_ts);
+        const bool use_poster =
+            have_p && (!have_h || day_dist(p_ts) <= day_dist(h_ts) + 180.0);
+        if (use_poster) got_poster = fetch_copy(p_url, p_ts, "600x900 cover");
+        if (img_bytes.empty() && have_h) fetch_copy(h_url, h_ts, "banner");
+        if (img_bytes.empty() && have_p && !use_poster)
+          got_poster = fetch_copy(p_url, p_ts, "600x900 cover");
       }
       // a) Steam's own 600x900 poster
       for (size_t i = 0; img_bytes.empty() && i < poster_urls; ++i) {
