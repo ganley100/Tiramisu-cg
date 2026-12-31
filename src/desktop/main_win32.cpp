@@ -740,7 +740,7 @@ bool ask_text(const wchar_t* title, const wchar_t* hint, const wchar_t* button,
   auto px = [dpi](int v) { return MulDiv(v, (int)dpi, 96); };
   RECT r;
   GetWindowRect(g_hwnd, &r);
-  const int bw = px(640), bh = px(190);
+  const int bw = px(640), bh = px(226);
   HWND box = CreateWindowExW(WS_EX_TOPMOST | WS_EX_DLGMODALFRAME, L"CGLDepotBox", title,
                              WS_POPUP | WS_CAPTION | WS_SYSMENU,
                              r.left + (r.right - r.left - bw) / 2, r.top + (r.bottom - r.top - bh) / 3,
@@ -754,10 +754,10 @@ bool ask_text(const wchar_t* title, const wchar_t* hint, const wchar_t* button,
     SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
     return c;
   };
-  child(L"STATIC", hint, 0, 14, 10, 600, 40, -1);
-  HWND edit = child(L"EDIT", prefill.c_str(), WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 14, 56, 600, 28, 100);
-  child(L"BUTTON", button, WS_TABSTOP | BS_DEFPUSHBUTTON, 394, 100, 106, 32, IDOK);
-  child(L"BUTTON", L"Cancel", WS_TABSTOP, 508, 100, 106, 32, IDCANCEL);
+  child(L"STATIC", hint, 0, 14, 10, 600, 76, -1);
+  HWND edit = child(L"EDIT", prefill.c_str(), WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 14, 92, 600, 28, 100);
+  child(L"BUTTON", button, WS_TABSTOP | BS_DEFPUSHBUTTON, 394, 136, 106, 32, IDOK);
+  child(L"BUTTON", L"Cancel", WS_TABSTOP, 508, 136, 106, 32, IDCANCEL);
   ShowWindow(box, SW_SHOW);
   SetForegroundWindow(box);
   SetFocus(edit);
@@ -841,7 +841,9 @@ void free_game_box() {
   std::wstring clip = clipboard_text(), text;
   if (!ask_text(L"Add a free game or demo",
                 L"Paste the game's Steam store link, or type its app id.\n"
-                L"Demos have their own app id: on the store page, use the \"Download Demo\" link.",
+                L"Demos have their own app id: on the store page, use the \"Download Demo\" link.\n"
+                L"Old demos that are off the store work too if you type their app id: "
+                L"if your account ever had one, it downloads.",
                 L"Add", parse_app_id(clip) ? clip : std::wstring(), &text))
     return;
   const uint32_t app = parse_app_id(text);

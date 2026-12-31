@@ -2257,6 +2257,7 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
         }
       }
 
+      bool free_refused = false;
       if (is_free) {
         // ClientRequestFreeLicense (5572): the store's "Add to Library".
         set_item_state(true, 0.04f, "steam: adding the free game to your library…");
@@ -2284,9 +2285,13 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
         }
         log_line(("steam_dl[" + std::to_string(app_id) + "]: free licence eresult=" +
                   std::to_string(eresult) + " grants=" + std::to_string(granted)).c_str());
-        if (eresult != 1)
-          return fail("Steam would not add this game for free (eresult " +
-                      std::to_string(eresult) + ") - is it free right now?");
+        if (eresult != 1) {
+          // Steam refuses new licences for demos it has taken off the store,
+          // but an account that picked one up years ago still owns it. So
+          // carry on: the depot keys decide whether this account can have it.
+          free_refused = true;
+          set_item_state(true, 0.05f, "steam: not on the store any more - checking whether you already have it…");
+        }
       }
 
       set_item_state(true, 0.06f, "steam: fetching Windows depot list…");
@@ -2429,7 +2434,10 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
       if (!trt_steam_parse_app_content(appinfo.at(app_id), &content,
                                        is_beta ? branch : std::string("public"),
                                        is_lang ? lang : std::string("english")))
-        return fail("no supported public Windows depots found in Steam appinfo");
+        return fail(free_refused
+                        ? "Steam won't give out this one any more (it was taken off the store, "
+                          "and your account never had it)"
+                        : "no supported public Windows depots found in Steam appinfo");
       if (is_pin) {
         // Download exactly the pinned depots at the pinned manifests.
         if (pins.empty()) return fail("old build: no depot / manifest ids given");
@@ -2675,7 +2683,11 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
 
         downloads.push_back(std::move(download));
       }
-      if (downloads.empty()) return fail("Steam did not grant a usable game depot");
+      if (downloads.empty())
+        return fail(free_refused
+                        ? "Steam won't give out this one any more (it was taken off the store, "
+                          "and your account never had it)"
+                        : "Steam did not grant a usable game depot");
 
       // Index Windows paths once across all manifests. Only the winning
       // version of an overlapping path is downloaded and written.

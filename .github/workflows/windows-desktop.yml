@@ -144,7 +144,7 @@ jobs:
           New-Item -ItemType Directory -Force "$L\Assets", "$L\Public" | Out-Null
           Copy-Item out\desktop\ChrisGameLibrary.exe $L
           Copy-Item package\desktop\CustomCapability.SCCD $L
-          (Get-Content package\desktop\AppxManifest.xml -Raw) -replace 'Version="0\.3\.0\.0"', 'Version="0.3.7.0"' |
+          (Get-Content package\desktop\AppxManifest.xml -Raw) -replace 'Version="0\.3\.0\.0"', 'Version="0.3.8.0"' |
             Set-Content -Encoding UTF8 "$L\AppxManifest.xml"
           Copy-Item package\desktop\Public.txt "$L\Public\readme.txt"
           Add-Type -AssemblyName System.Drawing
