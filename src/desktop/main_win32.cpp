@@ -408,7 +408,18 @@ void rescan() {
     g.exe = u8w(l.exe);
     if (l.appid) {  // a Steam build: its cover from the time of that build
       g.key_utf8 = l.name;
-      g.engine_type = L"Steam build";
+      // A copy you renamed with "mod" in the name (e.g. "Skater XL Modded")
+      // is your modded install, not a plain Steam build.
+      // (whole words only, so "Modern Warfare" stays a Steam build)
+      bool modded = false;
+      std::string word;
+      for (size_t k = 0; k <= l.name.size(); ++k) {
+        const char c = k < l.name.size() ? (char)tolower((unsigned char)l.name[k]) : ' ';
+        if (isalnum((unsigned char)c)) { word += c; continue; }
+        if (word == "mod" || word == "mods" || word == "modded") modded = true;
+        word.clear();
+      }
+      g.engine_type = modded ? L"Modded" : L"Steam build";
       g.source_badge = L"Steam";
       g.meta.clear();
       g_games.push_back(g);
