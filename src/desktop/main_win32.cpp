@@ -947,7 +947,7 @@ std::wstring g_tool_result;
 void sync_tools() {
   std::vector<longan::ui_tool_item> items = {
       {L"Rescan Game Library", L"Steam libraries and the app's Games folder", L"RUN"},
-      {L"Refresh Game Cover Art", L"Fetch the covers again", L"RUN"},
+      {L"Refresh Game Cover Art", L"Fetch the banners again", L"RUN"},
       {L"Import a Game Zip", L"Unpack a zip into the Library (X in the Library)", L"OPEN"},
       {L"Download an Older Steam Build", L"Paste a download_depot command (R3 on the Steam tab)", L"OPEN"},
       {L"Add a Free Game or Demo", L"A Steam store link or app id (L3 on the Steam tab)", L"OPEN"},

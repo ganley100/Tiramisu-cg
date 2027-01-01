@@ -1367,14 +1367,14 @@ struct lib_flow_t {
 };
 inline bool lib_is_banner(int game) {
   (void)game;
-  return false;  // every game: its 600x900 portrait cover
+  return true;  // every game: its 460x215 Steam banner (Chris prefers these to covers)
 }
 lib_flow_t lib_flow(const std::vector<int>& view, int sel_pos) {
   lib_flow_t F;
   const float x0 = sx(52.0f), max_x = g_w - sx(52.0f), gap = sx(14.0f);
   F.y0 = sy(172.0f);
-  // seven 600x900 covers to a row
-  F.row_h = std::floor(((max_x - x0) - 6.0f * gap) / 7.0f * 900.0f / 600.0f);
+  // six 460x215 banners to a row
+  F.row_h = std::floor(((max_x - x0) - 5.0f * gap) / 6.0f * 215.0f / 460.0f);
   F.vgap = sy(14.0f);
   float x = x0;
   int row = 0;
