@@ -507,12 +507,26 @@ void pick_zip() {
   }
 }
 
-void launch(int row) {
-  if (row < 0 || row >= (int)g_order.size()) return;
-  const int i = g_order[row];
-  if (i >= (int)g_steam.size() && i < (int)(g_steam.size() + g_local.size())) {
-    const local_game& l = g_local[i - g_steam.size()];
-    std::wstring exe = u8w(l.exe), cwd = exe.substr(0, exe.find_last_of(L'\\'));
+// Steam is running and signed in (what a Steam game checks when it starts).
+bool steam_ready() {
+  DWORD pid = 0, user = 0, sz = sizeof(DWORD);
+  if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", L"pid",
+                   RRF_RT_REG_DWORD, nullptr, &pid, &sz) != ERROR_SUCCESS || !pid)
+    return false;
+  sz = sizeof(DWORD);
+  RegGetValueW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", L"ActiveUser",
+               RRF_RT_REG_DWORD, nullptr, &user, &sz);
+  HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid);
+  if (!h) return false;
+  const bool alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+  CloseHandle(h);
+  return alive && user != 0;
+}
+
+std::atomic<bool> g_waiting_for_steam{false};
+
+void start_local(const local_game& l) {
+  std::wstring exe = u8w(l.exe), cwd = exe.substr(0, exe.find_last_of(L'\\'));
     std::wstring cmd = L"\"" + exe + L"\"";
     STARTUPINFOW si{sizeof si};
     PROCESS_INFORMATION pi{};
@@ -530,6 +544,36 @@ void launch(int row) {
     } else {
       longan::ui_toast(L"Couldn't start " + u8w(l.name), 4.0f);
     }
+}
+
+void launch(int row) {
+  if (row < 0 || row >= (int)g_order.size()) return;
+  const int i = g_order[row];
+  if (i >= (int)g_steam.size() && i < (int)(g_steam.size() + g_local.size())) {
+    const local_game l = g_local[i - g_steam.size()];
+    // A downloaded Steam build (or your modded copy of one) needs Steam
+    // running and signed in; started without it, the game opens Steam and
+    // quits, which is why it used to take a second press. So start Steam
+    // first (in the background), wait for it, then start the game.
+    if (l.appid && !steam_ready() && !steam_root().empty()) {
+      if (g_waiting_for_steam.exchange(true)) return;  // already on its way
+      longan::ui_toast(L"Starting Steam first, then " + u8w(l.name) + L"...", 5.0f);
+      longan::log_line(("launch " + l.name + ": starting Steam first").c_str());
+      g_game_started = GetTickCount();
+      std::thread([l]() {
+        const std::wstring steam = u8w(steam_root()) + L"\\steam.exe";
+        ShellExecuteW(nullptr, L"open", steam.c_str(), L"-silent", nullptr, SW_SHOWMINNOACTIVE);
+        const DWORD t0 = GetTickCount();
+        while (!steam_ready() && GetTickCount() - t0 < 90000) Sleep(500);
+        longan::log_line(steam_ready() ? "steam: ready, starting the game"
+                                       : "steam: still not ready after 90 s, starting the game anyway");
+        Sleep(2000);  // let Steam finish signing in
+        start_local(l);
+        g_waiting_for_steam = false;
+      }).detach();
+      return;
+    }
+    start_local(l);
     return;
   }
   if (i < 0 || i >= (int)g_steam.size()) return;
